@@ -139,6 +139,8 @@
 .st-panes {
   flex: 1;
   min-width: 0;
+  /* 窄視窗時 .st-shell 變直排，flex 子項預設 min-height: auto 會被內容撐高，.st-pane 就沒有可捲的高度差，底部的備份／還原操作被 overflow: hidden 裁掉 */
+  min-height: 0;
   display: flex;
 }
 

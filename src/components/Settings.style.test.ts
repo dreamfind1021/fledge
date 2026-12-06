@@ -52,6 +52,11 @@ describe("設定視窗：方塊、輸入框、按鈕（spec D3、D4、D5）", ()
     expect(lastDecl(set, ".st-nav-item", "border")).toBe("none");
   });
 
+  // 窄視窗直排時要靠 min-height: 0 才能讓 pane 自己捲動（jsdom 沒有版面，只能守宣告）
+  it(".st-panes 寫 min-height: 0，窄視窗下 pane 才捲得動", () => {
+    expect(lastDecl(set, ".st-panes", "min-height")).toBe("0");
+  });
+
   // spec §5.5：提示字坐在輸入框自己的底上，兩個顏色都從 CSS 讀
   it.each(THEMES)("%s：輸入框的提示字對輸入框底至少 4.5:1", (theme) => {
     expect(worst(token(S.paintToken(".settings-input::placeholder", "color"), theme), cssRules(set, theme).paintColor(".settings-input", "background"))).toBeGreaterThanOrEqual(4.5);
