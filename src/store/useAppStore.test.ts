@@ -300,6 +300,32 @@ describe("useAppStore", () => {
     expect(without.errorCode).toBeUndefined();
   });
 
+  it("去重不認 error 分頁：重試時換掉舊的錯誤分頁，不被帶回舊分頁（票 49）", async () => {
+    vi.mocked(sidecar.createSession)
+      .mockRejectedValueOnce(Object.assign(new Error("createSession failed: 400"), { code: "agent_not_found" }))
+      .mockResolvedValueOnce("p-ok");
+    await useAppStore.getState().openTab(proj("/p/retry"), undefined, "claude", false, "pi");
+    const oldId = useAppStore.getState().tabs[0].id;
+    expect(useAppStore.getState().tabs[0].status).toBe("error");
+    // 使用者照文案裝好 pi 後再點一次
+    await useAppStore.getState().openTab(proj("/p/retry"), undefined, "claude", false, "pi");
+    const { tabs, activeTabId } = useAppStore.getState();
+    expect(sidecar.createSession).toHaveBeenCalledTimes(2);
+    expect(tabs).toHaveLength(1);
+    expect(tabs[0].id).not.toBe(oldId);
+    expect(tabs[0].status).toBe("ready");
+    expect(tabs[0].sessionId).toBe("p-ok");
+    expect(activeTabId).toBe(tabs[0].id);
+  });
+
+  it("去重仍照舊：非 error 的同專案分頁（含 creating／ready）照樣聚焦既有", async () => {
+    vi.mocked(sidecar.createSession).mockResolvedValue("s-keep");
+    await useAppStore.getState().openTab(proj("/p/keep"));
+    await useAppStore.getState().openTab(proj("/p/keep"));
+    expect(useAppStore.getState().tabs).toHaveLength(1);
+    expect(sidecar.createSession).toHaveBeenCalledTimes(1);
+  });
+
   it("openDashboard 單例：第二次只 focus 不重開", () => {
     useAppStore.getState().openDashboard();
     useAppStore.getState().openDashboard();

@@ -216,13 +216,17 @@ export const useAppStore = create<AppState>((set, get) => ({
     // 去重 key 含 agent：否則同專案開 Pi 會搶走既有的 Claude 分頁（Pi spec §6.2 #14）。
     // forceNew（右鍵「開新 claude 視窗」/重啟）跳過去重，強制建新分頁與新 session。
     if (kind === "claude" && !forceNew) {
-      const existing = tabs.find(
-        (t) => t.kind === "claude" && t.projectPath === project.path && t.account === account
-          && (t.agent ?? "claude") === agent,
-      );
+      const sameKey = (t: Tab) => t.kind === "claude" && t.projectPath === project.path
+        && t.account === account && (t.agent ?? "claude") === agent;
+      // error 分頁不算「既有」：帶回去只會看到同一句舊錯誤，使用者裝好 pi 重試卻像沒效（票 49）
+      const existing = tabs.find((t) => sameKey(t) && t.status !== "error");
       if (existing) {
         set({ activeTabId: existing.id });
         return;
+      }
+      // 同 key 的 error 分頁沒有 session，直接拿掉，由下面新開的分頁取代
+      if (tabs.some((t) => sameKey(t) && t.status === "error")) {
+        set((s) => ({ tabs: s.tabs.filter((t) => !(sameKey(t) && t.status === "error")) }));
       }
     }
     const id = crypto.randomUUID();
