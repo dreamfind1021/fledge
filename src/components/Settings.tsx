@@ -172,12 +172,13 @@ export function Settings({ onClose, onRerunOnboarding, onResumeMigration }: Sett
                 type="button"
                 className={active === id ? "st-nav-item is-on" : "st-nav-item"}
                 data-nav={id}
+                title={t(`settings.${key}`)}  // 左欄放不下時名稱會被省略號截斷，滑鼠移上去要看得到全名
                 aria-current={active === id ? "page" : undefined}
                 ref={id === "general" ? firstNavRef : undefined}
                 onClick={() => setActive(id)}
               >
                 <Icon size={15} strokeWidth={1.9} />
-                <span>{t(`settings.${key}`)}</span>
+                <span className="st-nav-label">{t(`settings.${key}`)}</span>
                 {/* 「環境與備份」的標記：執行中優先（關掉設定會中斷它，比待處理數急），其次待處理數，都沒有就不放 */}
                 {id === "ops" && opBusy && (
                   <span className="settings-busy-mark">{t("settings.busyMark")}</span>

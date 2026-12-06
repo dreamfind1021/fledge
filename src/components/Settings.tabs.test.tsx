@@ -89,6 +89,13 @@ beforeEach(async () => {
 afterEach(cleanup);
 
 describe("設定視窗的左側分類", () => {
+  it("每顆分類按鈕帶 title＝全名（名稱被省略號截斷時仍看得到）", () => {
+    const container = mount();
+    const nav = [...container.querySelectorAll(".st-nav-item")];
+    expect(nav.length).toBe(5);
+    for (const b of nav) expect(b.getAttribute("title")).toBe(b.querySelector(".st-nav-label")?.textContent);
+    expect(nav[4].getAttribute("title")).toBe("環境與備份");
+  });
   it("左側依序是 5 個分類，預設選中「一般」", () => {
     const container = mount();
     const nav = [...container.querySelectorAll(".st-nav-item")];

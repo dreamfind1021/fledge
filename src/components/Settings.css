@@ -131,9 +131,23 @@
   outline-offset: 1px;
 }
 
+/* 左欄內寬只有約 132px，圖示＋文字＋標記放不下時（英文版尤其）：圖示與標記不縮不換行，
+   放不下的由文字讓位，改用省略號，不讓圖示被擠小、文字被拆成兩三行 */
+.st-nav-item svg {
+  flex-shrink: 0;
+}
+
+.st-nav-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* 「環境與備份」按鈕右側預留給待處理數 chip，靠右對齊 */
 .st-nav-item .b4-chip {
   margin-left: auto;
+  flex-shrink: 0;
 }
 
 .st-panes {
@@ -512,6 +526,7 @@
 /* 「環境與備份」分類按鈕上的進行中標記：大小比照 .b4-chip，靠右對齊（同待處理數的位置） */
 .settings-busy-mark {
   margin-left: auto;
+  flex-shrink: 0;
   font-size: 11px;
   font-weight: 600;
   border-radius: 99px;

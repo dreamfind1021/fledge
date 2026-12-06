@@ -57,6 +57,15 @@ describe("設定視窗：方塊、輸入框、按鈕（spec D3、D4、D5）", ()
     expect(lastDecl(set, ".st-panes", "min-height")).toBe("0");
   });
 
+  // 左欄放不下時由文字讓位（省略號），圖示與標記不縮（驗收抓到英文版圖示被擠成 5px）
+  it("分類按鈕：圖示與標記不縮，文字不換行並用省略號", () => {
+    expect(lastDecl(set, ".st-nav-item svg", "flex-shrink")).toBe("0");
+    expect(lastDecl(set, ".st-nav-item .b4-chip", "flex-shrink")).toBe("0");
+    expect(lastDecl(set, ".settings-busy-mark", "flex-shrink")).toBe("0");
+    expect(lastDecl(set, ".st-nav-label", "white-space")).toBe("nowrap");
+    expect(lastDecl(set, ".st-nav-label", "text-overflow")).toBe("ellipsis");
+  });
+
   // spec §5.5：提示字坐在輸入框自己的底上，兩個顏色都從 CSS 讀
   it.each(THEMES)("%s：輸入框的提示字對輸入框底至少 4.5:1", (theme) => {
     expect(worst(token(S.paintToken(".settings-input::placeholder", "color"), theme), cssRules(set, theme).paintColor(".settings-input", "background"))).toBeGreaterThanOrEqual(4.5);
