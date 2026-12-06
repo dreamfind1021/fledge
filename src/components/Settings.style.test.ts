@@ -28,7 +28,12 @@ describe("設定視窗：大卡片與分隔線（spec D1、D2）", () => {
 
   it("標題列、底部列、開發環境摺疊區沒有線", () => {
     expect(hasDecl(set, ".settings-head", "border-bottom")).toBe(false);
-    expect(hasDecl(set, ".settings-foot", "border-top")).toBe(false);
+    // 底部列已拿掉（2026-12-06 改成左側分類）；不准有線的防線搬到分類列與 pane 上
+    expect(hasDecl(set, ".st-nav", "border")).toBe(false);
+    expect(hasDecl(set, ".st-nav", "border-right")).toBe(false);
+    expect(hasDecl(set, ".st-pane", "border")).toBe(false);
+    expect(hasDecl(set, ".st-pane", "border-left")).toBe(false);
+    expect(hasDecl(set, ".st-shell", "border-top")).toBe(false);
     expect(hasDecl(set, ".st-fold", "border")).toBe(false);
     expect(hasDecl(set, ".st-fold-body", "border-top")).toBe(false);
   });
@@ -44,6 +49,7 @@ describe("設定視窗：方塊、輸入框、按鈕（spec D3、D4、D5）", ()
     expect(lastDecl(set, ".settings-input", "border")).toBe("none");
     expect(lastDecl(set, ".settings-add-select", "border")).toBe("none");
     expect(lastDecl(set, ".settings-btn-ghost", "border")).toBe("none");
+    expect(lastDecl(set, ".st-nav-item", "border")).toBe("none");
   });
 
   // spec §5.5：提示字坐在輸入框自己的底上，兩個顏色都從 CSS 讀
@@ -155,7 +161,7 @@ describe("設定與精靈的 CSS 不再引用分隔線 token（spec §1.5、§5.
     ]);
     // 期望清單非空：掃描迴圈失效時 hits 變空、toEqual 會紅，不另外斷言 scanned（spec §5.6）
     expect(hits).toEqual([
-      "/src/components/Settings.css .settings-body::-webkit-scrollbar-thumb → background: var(--border)",
+      "/src/components/Settings.css .st-pane::-webkit-scrollbar-thumb → background: var(--border)",
       "/src/components/Onboarding.css .ob-step-bar → background: var(--border)",
     ]);
   });

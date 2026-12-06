@@ -13,13 +13,14 @@ describe("設定視窗的外觀區", () => {
   });
   afterEach(() => cleanup());
 
-  it("第一個區塊是「外觀」，裡面是六個主題選項", () => {
+  it("一般分類第一個區塊是「外觀」、第二個是「語言」，裡面是六個主題選項", () => {
     const { container } = render(<Settings onClose={() => {}} onRerunOnboarding={() => {}} onResumeMigration={() => {}} />);
-    const titles = [...container.querySelectorAll(".settings-body .settings-sec-title")];
+    const titles = [...container.querySelectorAll('.st-pane[data-pane="general"] .settings-sec-title')];
     expect(titles[0].textContent).toBe("外觀");
     expect(titles[0].className).toContain("settings-sec-title--first");
-    // 其他區塊不再是第一個
-    expect(titles.slice(1).every((t) => !t.className.includes("settings-sec-title--first"))).toBe(true);
+    // 同一個 pane 裡的第二個區塊（語言）不是第一個
+    expect(titles[1].textContent).toBe("語言");
+    expect(titles[1].className).not.toContain("settings-sec-title--first");
     const tile = titles[0].nextElementSibling;
     expect(tile?.className).toBe("settings-rrow");
     expect([...(tile?.querySelectorAll("button") ?? [])].map((b) => b.textContent)).toEqual(["午夜藍", "濃巧棕", "深鐵黑", "冷調灰", "柔潤黃", "櫻花粉"]);

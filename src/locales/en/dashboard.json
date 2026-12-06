@@ -28,5 +28,15 @@
   "settings": { "subsTitle": "Subscriptions", "subsHint": "Used for Net ROI (API value − subscription fees)",
                 "name": "Name", "monthlyCost": "Monthly cost (USD)", "add": "Add subscription", "remove": "Remove",
                 "save": "Save", "errName": "Name is required", "errCost": "Monthly cost must be a non-negative number",
-                "errSave": "Save failed: {{msg}}" }
+                "errSave": "Save failed: {{msg}}",
+                "navGeneral": "General", "navProjects": "Projects", "navAccounts": "Accounts & fees",
+                "navMemory": "Memory", "navOps": "Setup & backup",
+                "paneGeneralSub": "Appearance and language. Changes apply immediately.",
+                "paneProjectsSub": "Where Fledge looks for your projects.",
+                "paneAccountsSub": "Account isolation; fees feed Net ROI on the usage panel.",
+                "paneMemorySub": "Where the cross-project link layer reads your knowledge base.",
+                "paneOpsSub": "Environment setup, backup and restore — rarely used, but easy to find when you need them.",
+                "langTitle": "Language",
+                "rootsNote": "Pick a folder; each subfolder becomes a project.",
+                "manualNote": "A single project outside any root. Add it on its own." }
 }

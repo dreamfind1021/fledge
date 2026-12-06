@@ -74,21 +74,135 @@
   outline-offset: 1px;
 }
 
-/* ── 捲動主體 ── */
-.settings-body {
-  padding: 8px 22px 12px;
-  overflow-y: auto;
+/* ══════════ 左側分類版面（2026-12-06 改版，spec docs/superpowers/specs/2026-12-06-settings-tabs-design.md）══════════ */
+/* 固定高度而不是 max-height：切分類時視窗不跟著內容長短跳動 */
+.settings-modal--tabs {
+  width: min(780px, 92vw);
+  height: min(80vh, 600px);
+  max-height: none;
+}
+
+/* 標題列以下：左側分類 + 右側 pane；min-height: 0 讓 pane 自己捲動而不是撐高視窗 */
+.st-shell {
+  display: flex;
   flex: 1;
   min-height: 0;
 }
 
-.settings-body::-webkit-scrollbar {
+/* 左側分類列：不畫分隔線，靠選中項的實心底區分（使用者的視覺偏好：不用線條分隔） */
+.st-nav {
+  flex: 0 0 176px;
+  padding: 4px 10px 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  overflow-y: auto;
+}
+
+/* 分類是 <button>：border 明寫 none，免得冒出瀏覽器預設外框 */
+.st-nav-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: none;
+  border: none;
+  color: var(--dim);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+}
+
+.st-nav-item:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.st-nav-item.is-on {
+  background: var(--active);
+  color: var(--text);
+}
+
+.st-nav-item:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+/* 「環境與備份」按鈕右側預留給待處理數 chip，靠右對齊 */
+.st-nav-item .b4-chip {
+  margin-left: auto;
+}
+
+.st-panes {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+}
+
+/* 每個 pane 自己捲動；hidden 的 pane 靠瀏覽器對 [hidden] 預設的 display: none 不佔版面，這裡不寫 display 以免蓋掉它 */
+.st-pane {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 22px 16px 10px;
+  overflow-y: auto;
+}
+
+.st-pane::-webkit-scrollbar {
   width: 8px;
 }
 
-.settings-body::-webkit-scrollbar-thumb {
+.st-pane::-webkit-scrollbar-thumb {
   background: var(--border);
   border-radius: 4px;
+}
+
+/* pane 標題與副標 */
+.st-pane-h {
+  font-size: 15px;
+  font-weight: 700;
+  margin: 4px 0;
+}
+
+.st-pane-sub {
+  font-size: 12px;
+  color: var(--faint);
+  margin: 0 0 14px;
+}
+
+/* 區塊標題下的一行說明（根目錄、手動專案） */
+.st-note {
+  font-size: 12px;
+  color: var(--faint);
+  margin: -4px 0 10px;
+  line-height: 1.55;
+}
+
+/* 窄視窗：分類改成頂部橫排、可左右捲（比縮成純圖示好認，五個分類的字也不長） */
+@media (max-width: 640px) {
+  .st-shell {
+    flex-direction: column;
+  }
+
+  .st-nav {
+    flex: 0 0 auto;
+    flex-direction: row;
+    overflow-x: auto;
+    overflow-y: hidden;
+    padding: 0 14px 8px;
+  }
+
+  .st-nav-item {
+    flex: 0 0 auto;
+    white-space: nowrap;
+  }
+
+  /* 分類不在左邊了，pane 左右留白對稱 */
+  .st-pane {
+    padding-left: 22px;
+  }
 }
 
 /* ── 全域 error 提示（addRoot/addManual 失敗）── */
@@ -308,22 +422,6 @@
   opacity: 0.5;
   cursor: default;
   filter: none;
-}
-
-/* ── 底部 footer：「完成」按鈕靠右 ── */
-/* Settings 自動儲存——無「取消」；「完成」= 關閉 */
-.settings-foot {
-  display: flex;
-  justify-content: flex-end;
-  padding: 16px 22px;
-  flex-shrink: 0;
-}
-
-/* footer 「完成」按鈕用較大 padding 對應 demo .btn-primary */
-.settings-foot .settings-btn-primary {
-  padding: 9px 18px;
-  font-size: 13.5px;
-  border-radius: 9px;
 }
 
 /* ── 訂閱費用 section ── */
