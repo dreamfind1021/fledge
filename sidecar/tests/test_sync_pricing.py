@@ -466,6 +466,22 @@ def test_price_change_line_shows_old_and_new_values(monkeypatch, tmp_path, capsy
 
 
 
+def test_added_models_print_their_base_prices(monkeypatch, tmp_path, capsys):
+    """票 51：新增款印出基本價，核對官方頁不必自己抽上游 JSON。
+
+    Claude 五欄、Codex 三欄；已存在的款不得出現在「新增」。"""
+    monkeypatch.setattr(sync, "fetch_upstream", lambda local: UPSTREAM)
+    monkeypatch.setattr(sync, "TABLE_PATH", tmp_path / "pricing_table.py")
+    monkeypatch.setattr(sync.current, "CLAUDE_PRICING", {})
+    monkeypatch.setattr(sync.current, "CODEX_PRICING", {"gpt-5.9": (5.0, 0.5, 30.0)})
+    monkeypatch.setattr(sys, "argv", ["sync_pricing.py", "--no-check-local", "--dry-run"])
+    assert sync.main() == 0
+    out = capsys.readouterr().out
+    assert "新增 claude-opus-9：(5.0, 25.0, 6.25, 10.0, 0.5)" in out
+    assert "新增 gpt-5.9-mini：(0.75, 0.075, 4.5)" in out
+    assert "新增 gpt-5.9：" not in out.replace("新增 gpt-5.9-", "")
+
+
 def test_new_long_context_is_printed_with_threshold_and_prices(monkeypatch, tmp_path, capsys):
     """這張票的起因：收錄 Haiku 5.5 時 dry-run 對分段一個字都沒提，少算是靜默的。
     新增時就印出數值——這是人第一次看到這組價。"""

@@ -411,9 +411,12 @@ def main() -> int:
     previous = {**current.CLAUDE_PRICING, **current.CODEX_PRICING}
     latest = {**claude, **codex}
     changed = [k for k, v in latest.items() if k in previous and previous[k] != v]
-    for label, keys in (("新增", added), ("移除", removed)):
-        for k in keys:
-            print(f"  {label} {k}")
+    # 新增時就印出基本價：這是人第一次看到這組價，核對官方頁不必再自己抽上游 JSON（票 51）。
+    # 欄位順序同 pricing_table.py 的註解（Claude 五欄、Codex 三欄），與「改價」同一種寫法
+    for k in added:
+        print(f"  新增 {k}：{latest[k]}")
+    for k in removed:
+        print(f"  移除 {k}")
     # 改價印出舊值→新值。砍掉比例猜測後，擋「上游把價寫壞」的防線就是寫檔前的人工審查
     # （下面那句「請審 git diff 後 commit」）；只印模型名的話，12 倍的錯價與四捨五入的
     # 差異長得一模一樣，人審不出來。這不是新增護欄，是讓既有的人工關卡真的可用。
