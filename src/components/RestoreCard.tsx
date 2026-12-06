@@ -72,11 +72,14 @@ export function RestoreCard({
   port,
   accounts,
   onResumeMigration,
+  onBusyChange,
 }: {
   port: number | null;
   accounts: Record<string, AccountInfo>;
   /** 按下「繼續移機」時往上通知（modal 狀態在 App）。未提供＝不顯示按鈕。 */
   onResumeMigration?: (resume: MigrationResume) => void;
+  /** 執行中（請求在途或 PTY 未 EOF）與否；掛載後立即報一次，之後只在值改變時報。 */
+  onBusyChange?: (busy: boolean) => void;
 }) {
   const { t } = useTranslation("restore");
   const [status, setStatus] = useState<BackupStatus | null>(null);
@@ -235,6 +238,15 @@ export function RestoreCard({
         </div>
       );
 
+  // 「有 session 掛著」不等於「還在跑」。必須宣告在下面的提早 return 之前：hook 不能放在條件 return 之後
+  const busy = starting || (running !== null && !finished);
+
+  // 設定視窗的分類會把卡片藏起來（切走分類＝卸載或隱藏），卡內的 leaveHint 就看不到，
+  // 所以「執行中」要往上報，讓外層在使用者離開時仍能提示。掛載後立即報一次目前值。
+  useEffect(() => {
+    onBusyChange?.(busy);
+  }, [busy, onBusyChange]);
+
   // 讀不到備份狀態時整張卡不出現：這裡沒有使用者能採取的行動，留一個空殼只是噪音。
   // **但續作提示要留著**（票 07）：它與備份位置設定無關（續作看的是展開目錄），而移機
   // 卡在半路的人正好可能有一份讀不出來的 config——那時整張卡消失就等於續作入口也消失。
@@ -244,7 +256,6 @@ export function RestoreCard({
   }
 
   const blocked = restoreBlocking(status);
-  const busy = starting || (running !== null && !finished);
   // **plan 必須綁在它是為哪一份備份包算出來的**：換備份包後新預覽回來之前，舊 plan 還在
   // state 裡，`canRun` 會維持啟用而 `onRun` 會把**新** bundle 配上**舊** dest 送出去——
   // 後端分別驗 bundle 與 dest 都合法，於是新的備份包被解進一個以另一份時間戳命名的目錄。

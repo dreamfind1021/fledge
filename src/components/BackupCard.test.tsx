@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import i18n from "../i18n";
 import zh from "../locales/zh-TW/backup.json";
 import {
@@ -351,5 +351,53 @@ describe("BackupCard 離開提示", () => {
     fireEvent.click(await screen.findByRole("button", { name: zh.runNow }));
     fireEvent.click(await screen.findByTestId("end-session"));
     await waitFor(() => expect(screen.queryByText(zh.leaveHint)).toBeNull());
+  });
+});
+
+describe("BackupCard onBusyChange", () => {
+  it("請求在途與 PTY 執行中都回報 true，只有 EOF 後才回報 false", async () => {
+    mockStatus();
+    let resolveSession!: (id: string) => void;
+    createSession.mockReturnValue(new Promise<string>((r) => { resolveSession = r; }));
+    const onBusyChange = vi.fn<(busy: boolean) => void>();
+    render(<BackupCard port={1} onBusyChange={onBusyChange} />);
+    fireEvent.click(await screen.findByRole("button", { name: zh.runNow }));
+    await waitFor(() => expect(onBusyChange).toHaveBeenLastCalledWith(true));   // 請求在途
+    await act(async () => { resolveSession("session-1"); });
+    await screen.findByTestId("terminal");                                      // PTY 已建立
+    expect(onBusyChange).toHaveBeenLastCalledWith(true);                         // 執行中仍是 true（只回報 starting 的變異會在這裡紅）
+    fireEvent.click(screen.getByTestId("end-session"));
+    await waitFor(() => expect(onBusyChange).toHaveBeenLastCalledWith(false));
+  });
+
+  it("狀態先讀不到、之後才讀到：不拋 hook 順序錯誤，全程只回報 false", async () => {
+    let resolveStatus!: (s: BackupStatus) => void;
+    fetchBackupStatus.mockReturnValue(new Promise<BackupStatus>((r) => { resolveStatus = r; }));
+    const onBusyChange = vi.fn<(busy: boolean) => void>();
+    render(<BackupCard port={1} onBusyChange={onBusyChange} />);
+    expect(onBusyChange).toHaveBeenLastCalledWith(false);   // 卡片還沒畫（status 為 null）時也已回報
+    await act(async () => { resolveStatus(OK); });           // null → 有值：hook 順序放錯會在這次 render 拋錯
+    await screen.findByRole("button", { name: zh.runNow });
+    expect(onBusyChange.mock.calls.every(([v]) => v === false)).toBe(true);
+  });
+
+  it("建立失敗後的狀態回讀也失敗：卡片消失，最後回報是 false", async () => {
+    // BackupCard 在建立失敗（!created）後會 await refresh()；讓第一次探測成功、第二次（回讀）失敗，
+    // 才會走到 setStatus(null) 使卡片消失那條路徑
+    fetchBackupStatus.mockResolvedValueOnce(OK).mockRejectedValue(new Error("down"));
+    createSession.mockRejectedValue(new Error("boom"));
+    const onBusyChange = vi.fn<(busy: boolean) => void>();
+    render(<BackupCard port={1} onBusyChange={onBusyChange} />);
+    fireEvent.click(await screen.findByRole("button", { name: zh.runNow }));
+    await waitFor(() => expect(onBusyChange).toHaveBeenCalledWith(true));
+    await waitFor(() => expect(fetchBackupStatus).toHaveBeenCalledTimes(2));   // 回讀確實發生且失敗
+    await waitFor(() => expect(screen.queryByRole("button", { name: zh.runNow })).toBeNull());   // 卡片消失
+    expect(onBusyChange).toHaveBeenLastCalledWith(false);
+  });
+
+  it("沒傳 onBusyChange 照常運作", async () => {
+    mockStatus();
+    render(<BackupCard port={1} />);
+    await screen.findByRole("button", { name: zh.runNow });
   });
 });

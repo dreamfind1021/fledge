@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import i18n from "../i18n";
 import zh from "../locales/zh-TW/restore.json";
 import {
@@ -353,5 +353,53 @@ describe("RestoreCard 的移機續作提示", () => {
 
     expect(screen.queryByText(zh.migration.h)).toBeNull();
     expect(ui.container.textContent).not.toContain("MIG-SENTINEL-500");
+  });
+});
+
+describe("RestoreCard onBusyChange", () => {
+  it("請求在途與 PTY 執行中都回報 true，只有 EOF 後才回報 false", async () => {
+    mockStatus();
+    let resolveSession!: (id: string) => void;
+    createSession.mockReturnValue(new Promise<string>((r) => { resolveSession = r; }));
+    const onBusyChange = vi.fn<(busy: boolean) => void>();
+    render(<RestoreCard port={1} accounts={TWO_ACCOUNTS} onBusyChange={onBusyChange} />);
+    await ready();
+    fireEvent.click(screen.getByRole("button", { name: zh.run }));
+    await waitFor(() => expect(onBusyChange).toHaveBeenLastCalledWith(true));   // 請求在途
+    await act(async () => { resolveSession("session-1"); });
+    await screen.findByTestId("terminal");                                      // PTY 已建立
+    expect(onBusyChange).toHaveBeenLastCalledWith(true);                         // 執行中仍是 true（只回報 starting 的變異會在這裡紅）
+    fireEvent.click(screen.getByTestId("end-session"));
+    await waitFor(() => expect(onBusyChange).toHaveBeenLastCalledWith(false));
+  });
+
+  it("狀態先讀不到、之後才讀到：不拋 hook 順序錯誤，全程只回報 false", async () => {
+    let resolveStatus!: (s: BackupStatus) => void;
+    fetchBackupStatus.mockReturnValue(new Promise<BackupStatus>((r) => { resolveStatus = r; }));
+    const onBusyChange = vi.fn<(busy: boolean) => void>();
+    render(<RestoreCard port={1} accounts={TWO_ACCOUNTS} onBusyChange={onBusyChange} />);
+    expect(onBusyChange).toHaveBeenLastCalledWith(false);   // 卡片還沒畫（status 為 null）時也已回報
+    await act(async () => { resolveStatus(OK); });           // null → 有值：hook 順序放錯會在這次 render 拋錯
+    await ready();
+    expect(onBusyChange.mock.calls.every(([v]) => v === false)).toBe(true);
+  });
+
+  it("建立失敗：卡片仍在，最後回報是 false", async () => {
+    // RestoreCard 建立失敗後沒有狀態回讀路徑，卡片不會消失
+    mockStatus();
+    createSession.mockRejectedValue(new Error("boom"));
+    const onBusyChange = vi.fn<(busy: boolean) => void>();
+    render(<RestoreCard port={1} accounts={TWO_ACCOUNTS} onBusyChange={onBusyChange} />);
+    await ready();
+    fireEvent.click(screen.getByRole("button", { name: zh.run }));
+    await waitFor(() => expect(onBusyChange).toHaveBeenCalledWith(true));
+    await waitFor(() => expect(onBusyChange).toHaveBeenLastCalledWith(false));
+    expect(screen.getByRole("button", { name: zh.run })).toBeTruthy();
+  });
+
+  it("沒傳 onBusyChange 照常運作", async () => {
+    mockStatus();
+    render(<RestoreCard port={1} accounts={TWO_ACCOUNTS} />);
+    await ready();
   });
 });

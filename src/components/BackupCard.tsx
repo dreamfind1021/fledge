@@ -41,7 +41,13 @@ const CODE_KEY: Record<string, string> = {
  *
  * 卡片本身是一條**有序的決策鏈**：旗標可能同時成立，取第一個成立的阻斷原因、只顯示它，
  * 順序與後端 spawn 前擋下的順序一致——使用者看到的修復指引，就是後端下一個會擋的東西。 */
-export function BackupCard({ port }: { port: number | null }) {
+export function BackupCard({
+  port,
+  onBusyChange,
+}: {
+  port: number | null;
+  onBusyChange?: (busy: boolean) => void;
+}) {
   const { t } = useTranslation("backup");
   const [status, setStatus] = useState<BackupStatus | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -129,12 +135,20 @@ export function BackupCard({ port }: { port: number | null }) {
     void refresh();   // 天數歸零、剛產生的備份包出現在清單
   }, [refresh]);
 
+  // 「有 session 掛著」不等於「還在跑」：跑完的終端機仍留著給人看輸出。
+  // 必須宣告在下面的提早 return 之前：hook 不能放在條件 return 之後
+  const busy = starting || (running !== null && !finished);
+
+  // 設定視窗的分類會把卡片藏起來（切走分類＝卸載或隱藏），卡內的 leaveHint 就看不到，
+  // 所以「執行中」要往上報，讓外層在使用者離開時仍能提示。掛載後立即報一次目前值。
+  useEffect(() => {
+    onBusyChange?.(busy);
+  }, [busy, onBusyChange]);
+
   // 讀不到狀態時整張卡不出現：這裡沒有使用者能採取的行動，留一個空殼只是噪音
   if (status === null) return null;
 
   const blocked = blockingReason(status);
-  // 「有 session 掛著」不等於「還在跑」：跑完的終端機仍留著給人看輸出
-  const busy = starting || (running !== null && !finished);
 
   return (
     <div className="b4-card bk-card">
