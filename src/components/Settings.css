@@ -442,52 +442,8 @@
   font-family: var(--font-ui);
 }
 
-/* ══════════ 「開發環境」摺疊區（票 29）══════════ */
-/* 內容是精靈那兩張卡（b4-* 樣式住在 Onboarding.css），這裡只負責摺疊殼與設定頁專屬的兩件事 */
-
-.st-fold {
-  border-radius: 10px;
-  margin-top: 18px;
-  overflow: hidden;
-}
-
-.st-fold-h {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-  padding: 11px 13px;
-  background: var(--surface-2);
-  border: none;
-  color: var(--text);
-  font-size: 13px;
-  font-weight: 600;
-  font-family: var(--font-ui);
-  cursor: pointer;
-  text-align: left;
-}
-
-.st-fold-h:hover {
-  background: var(--hover);
-}
-
-.st-fold-h:focus-visible {
-  outline: 2px solid var(--focus);
-  outline-offset: -2px;
-}
-
-/* 收合時 caret 指向右邊（展開＝朝下，與檔案樹一致） */
-.st-fold-caret {
-  transform: rotate(-90deg);
-}
-
-.st-fold-h .b4-chip {
-  margin-left: auto;
-}
-
-.st-fold-body {
-  padding: 13px;
-}
+/* ══════════ 「環境與備份」分類的開發環境區（票 29）══════════ */
+/* 內容是精靈那兩張卡（b4-* 樣式住在 Onboarding.css），這裡只負責設定頁專屬的幾件事 */
 
 /* 逐項授權的勾選框：琥珀＝會動到既有內容，與卡片內其他警示色一致 */
 .st-check {
@@ -527,9 +483,38 @@
   filter: brightness(1.1);
 }
 
-/* 窄 modal（580px）下，卡片列的右側（chip／勾選框／按鈕）擠不下時換行而不是溢出。
+/* ops pane 寬約 570px，卡片列的右側（chip／勾選框／按鈕）擠不下時換行而不是溢出。
    只在設定頁生效——精靈的卡片寬得多，不需要改變它的版面 */
-.st-fold-body .b4-item {
+.st-pane[data-pane="ops"] .b4-item {
   flex-wrap: wrap;
   row-gap: 4px;
+}
+
+/* 備份／還原執行中：關閉設定會中斷它，所以警告放在標題列下方、不在任何 pane 內，
+   每個分類都看得到。一條淡警示底、不畫外框（使用者的視覺偏好：不用線條分隔） */
+.settings-busy-warn {
+  margin: 0 22px 8px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--warning) 14%, transparent);
+  color: var(--warning-text);
+  font-size: 12px;
+  line-height: 1.5;
+  flex-shrink: 0;
+}
+
+.settings-busy-warn p {
+  margin: 0;
+}
+
+/* 「環境與備份」分類按鈕上的進行中標記：大小比照 .b4-chip，靠右對齊（同待處理數的位置） */
+.settings-busy-mark {
+  margin-left: auto;
+  font-size: 11px;
+  font-weight: 600;
+  border-radius: 99px;
+  padding: 3px 9px;
+  white-space: nowrap;
+  background: color-mix(in srgb, var(--warning) 16%, transparent);
+  color: var(--warning-text);
 }

@@ -335,8 +335,6 @@
     "migSummaryUnknown": "移機已完成。有一輪的安裝結果沒能回報，所以這裡不列出項數——實際搬回的內容以上一頁的安裝結果為準。"
   },
   "st": {
-    "devEnv": "開發環境",
-    "pending": "{{count}} 項待處理",
     "replaceWith": "用 {{source}} 的版本取代",
     "backupHint": "勾選的項目會先改名備份為 <code>{{name}}</code> 再建立連結，不會直接刪除。",
     "apply": "套用",

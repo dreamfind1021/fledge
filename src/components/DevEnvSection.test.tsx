@@ -29,8 +29,12 @@ const accounts = {
 };
 
 const onRerun = vi.fn<() => void>();
-const renderSection = () =>
-  render(<DevEnvSection port={1234} accounts={accounts} onRerunOnboarding={onRerun} />);
+const renderSection = (onPending = vi.fn<(count: number) => void>()) => ({
+  ...render(
+    <DevEnvSection port={1234} accounts={accounts} onRerunOnboarding={onRerun} onPendingChange={onPending} />,
+  ),
+  onPending,
+});
 
 describe("DevEnvSection 設定頁「開發環境」區", () => {
   beforeEach(async () => {
@@ -63,22 +67,21 @@ describe("DevEnvSection 設定頁「開發環境」區", () => {
   });
   afterEach(cleanup); // vitest 未開 globals → testing-library 不會自動 cleanup
 
-  // 收合狀態下唯一看得到的訊號就是標題上的數字，所以卡片即使沒展開也要先偵測
-  it("預設收合，但標題已經顯示待處理項目數", async () => {
+  // 沒有摺疊殼：兩張卡直接顯示；待處理數改由 callback 往上報（Settings 掛在分類按鈕上），
+  // 分類被隱藏時使用者也看得到數字，所以卡片不必等點進分類才偵測
+  it("沒有摺疊標題，兩張卡直接顯示，並回報待處理數 2", async () => {
     const ui = renderSection();
 
-    await waitFor(() => expect(ui.getByText(zh.st.pending.replace("{{count}}", "2"))).toBeTruthy());
-    expect(ui.container.querySelector(".st-fold-body")?.hasAttribute("hidden")).toBe(true);
-    expect(ui.container.querySelector(".st-fold-h")?.getAttribute("aria-expanded")).toBe("false");
+    expect(ui.container.querySelector(".st-fold")).toBeNull();
+    await waitFor(() => expect(ui.onPending).toHaveBeenLastCalledWith(2));
+    // 不必點任何東西，逐項授權勾選框就在
+    await waitFor(() => expect(ui.container.querySelector(".st-check input")).toBeTruthy());
   });
 
-  it("展開後嵌著設定頁版共通設置卡與範本卡（同一元件，不是複製一份）", async () => {
+  it("嵌著設定頁版共通設置卡與範本卡（同一元件，不是複製一份）", async () => {
     const ui = renderSection();
     await waitFor(() => expect(commonConfigPlan).toHaveBeenCalled());
 
-    fireEvent.click(ui.getByText(zh.st.devEnv));
-
-    expect(ui.container.querySelector(".st-fold-body")?.hasAttribute("hidden")).toBe(false);
     // 設定頁版的標誌：逐項授權勾選框 + 套用鍵（精靈版是 chip + 導覽列）
     await waitFor(() => expect(ui.container.querySelector(".st-check input")).toBeTruthy());
     expect(ui.getByText(zh.st.apply)).toBeTruthy();
@@ -91,14 +94,13 @@ describe("DevEnvSection 設定頁「開發環境」區", () => {
   // 票 22 定案「中途離開不再自動彈」的配套出口：沒有這顆按鈕，中途離開的使用者就沒有回頭路
   it("「重跑引導」按鈕通知呼叫端重開精靈", async () => {
     const ui = renderSection();
-    fireEvent.click(ui.getByText(zh.st.devEnv));
 
     fireEvent.click(ui.getByText("重跑引導"));
 
     expect(onRerun).toHaveBeenCalledTimes(1);
   });
 
-  it("沒有待處理項目時不掛數字", async () => {
+  it("沒有待處理項目時回報 0", async () => {
     commonConfigPlan.mockResolvedValue({
       source_dir: "/Users/x/.claude",
       operations: [
@@ -111,6 +113,22 @@ describe("DevEnvSection 設定頁「開發環境」區", () => {
     const ui = renderSection();
 
     await waitFor(() => expect(commonConfigPlan).toHaveBeenCalled());
-    await waitFor(() => expect(ui.container.querySelector(".st-fold-h .b4-chip")).toBeNull());
+    // 舊斷言查摺疊標題上的 chip 不存在——標題一刪就永遠通過，所以改驗回報的數字
+    await waitFor(() => expect(ui.onPending).toHaveBeenLastCalledWith(0));
+  });
+
+  // 卡片的回報 effect 依賴 callback 引用；中間每 render 包一層新函式，props 不變的 rerender 也會再回報一次
+  it("同一個 callback 重新 render 不會重複回報", async () => {
+    const ui = renderSection();
+    await waitFor(() => expect(ui.onPending).toHaveBeenLastCalledWith(2));
+    expect(ui.onPending.mock.calls.length).toBeGreaterThan(0);   // 否則基線時從沒被呼叫，會變假綠
+    const before = ui.onPending.mock.calls.length;
+
+    ui.rerender(
+      <DevEnvSection port={1234} accounts={accounts} onRerunOnboarding={onRerun} onPendingChange={ui.onPending} />,
+    );
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(ui.onPending.mock.calls.length).toBe(before);
   });
 });

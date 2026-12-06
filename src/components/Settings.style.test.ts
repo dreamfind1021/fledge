@@ -26,7 +26,7 @@ describe("設定視窗：大卡片與分隔線（spec D1、D2）", () => {
     expect(hasDecl(set, ".settings-modal", "border")).toBe(false);
   });
 
-  it("標題列、底部列、開發環境摺疊區沒有線", () => {
+  it("標題列、分類列、pane、執行中警告沒有線", () => {
     expect(hasDecl(set, ".settings-head", "border-bottom")).toBe(false);
     // 底部列已拿掉（2026-12-06 改成左側分類）；不准有線的防線搬到分類列與 pane 上
     expect(hasDecl(set, ".st-nav", "border")).toBe(false);
@@ -34,8 +34,8 @@ describe("設定視窗：大卡片與分隔線（spec D1、D2）", () => {
     expect(hasDecl(set, ".st-pane", "border")).toBe(false);
     expect(hasDecl(set, ".st-pane", "border-left")).toBe(false);
     expect(hasDecl(set, ".st-shell", "border-top")).toBe(false);
-    expect(hasDecl(set, ".st-fold", "border")).toBe(false);
-    expect(hasDecl(set, ".st-fold-body", "border-top")).toBe(false);
+    // 開發環境摺疊區已拿掉（改成分類常駐顯示）；新增的執行中警告同樣不准有線
+    expect(hasDecl(set, ".settings-busy-warn", "border")).toBe(false);
   });
 });
 

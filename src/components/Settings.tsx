@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Settings as SettingsIcon, X, Folder, FolderPlus, Users, Trash2, ChartColumn, Brain, Palette, Globe, Package } from "lucide-react";
 import { useAppStore } from "../store/useAppStore";
@@ -36,6 +36,9 @@ export function Settings({ onClose, onRerunOnboarding, onResumeMigration }: Sett
   const { t } = useTranslation("dashboard");
   const { t: tMem } = useTranslation("memory");
   const { t: tTheme } = useTranslation("theme");
+  // 執行中警告沿用兩張卡既有的 leaveHint，不另立文案
+  const { t: tBackup } = useTranslation("backup");
+  const { t: tRestore } = useTranslation("restore");
   const config = useAppStore((s) => s.config);
   const port = useAppStore((s) => s.port);
   const loadConfig = useAppStore((s) => s.loadConfig);
@@ -57,6 +60,31 @@ export function Settings({ onClose, onRerunOnboarding, onResumeMigration }: Sett
   const [active, setActive] = useState<PaneId>("general");
   const firstNavRef = useRef<HTMLButtonElement>(null);
   const paneRefs = useRef<Partial<Record<PaneId, HTMLElement | null>>>({});
+
+  // 開發環境的待處理數與備份／還原的執行中狀態：卡片在別的分類（hidden）時使用者看不到它們，
+  // 所以由卡片往上報、掛在左側分類按鈕與標題列下方。setDevPending 原樣傳給 DevEnvSection
+  // （state setter 引用穩定，卡片的回報 effect 依賴它）
+  const [devPending, setDevPending] = useState(0);
+  const [busy, setBusy] = useState<{ backup: boolean; restore: boolean }>({ backup: false, restore: false });
+  // useCallback 讓引用穩定（卡片的回報 effect 依賴它，引用一變就重報）；值沒變就回傳原物件，避免多餘 render
+  const onBackupBusy = useCallback(
+    (b: boolean) => setBusy((cur) => (cur.backup === b ? cur : { ...cur, backup: b })),
+    [],
+  );
+  const onRestoreBusy = useCallback(
+    (b: boolean) => setBusy((cur) => (cur.restore === b ? cur : { ...cur, restore: b })),
+    [],
+  );
+  const opBusy = busy.backup || busy.restore;
+  // 顯示規則（順序固定）：先依忙碌狀態選句子，再把文字完全相同的去重——英文兩張卡的 leaveHint
+  // 一字不差，並列兩次沒有資訊量。不能寫成「兩個譯文不同才畫還原那句」：備份先結束、還原仍在跑時
+  // 警告會變空
+  const busyHints = [
+    ...new Set([
+      ...(busy.backup ? [tBackup("leaveHint")] : []),
+      ...(busy.restore ? [tRestore("leaveHint")] : []),
+    ]),
+  ];
 
   // 開啟時焦點交給第一個分類按鈕：App 允許從作用中的終端機按 Cmd+, 開設定，焦點若留在 xterm，
   // 之後的按鍵仍會經 Terminal.onData 送進背景 session。不做焦點陷阱、也不做關閉後還原焦點（spec §4.4）
@@ -128,6 +156,13 @@ export function Settings({ onClose, onRerunOnboarding, onResumeMigration }: Sett
           </button>
         </div>
 
+        {/* 不在任何 pane 內：Esc、✕、點遮罩仍會卸載設定視窗而中斷作業，所有分類都要看得到 */}
+        {opBusy && (
+          <div className="settings-busy-warn">
+            {busyHints.map((hint) => <p key={hint}>{hint}</p>)}
+          </div>
+        )}
+
         <div className="st-shell">
           {/* ── 左側分類 ── */}
           <nav className="st-nav">
@@ -143,7 +178,13 @@ export function Settings({ onClose, onRerunOnboarding, onResumeMigration }: Sett
               >
                 <Icon size={15} strokeWidth={1.9} />
                 <span>{t(`settings.${key}`)}</span>
-                {/* 「環境與備份」的標記位置（待處理數／進行中）由後續接線填入 */}
+                {/* 「環境與備份」的標記：執行中優先（關掉設定會中斷它，比待處理數急），其次待處理數，都沒有就不放 */}
+                {id === "ops" && opBusy && (
+                  <span className="settings-busy-mark">{t("settings.busyMark")}</span>
+                )}
+                {id === "ops" && !opBusy && devPending > 0 && (
+                  <span className="b4-chip warn">{devPending}</span>
+                )}
               </button>
             ))}
           </nav>
@@ -465,16 +506,17 @@ export function Settings({ onClose, onRerunOnboarding, onResumeMigration }: Sett
                 port={port}
                 accounts={config?.accounts ?? {}}
                 onRerunOnboarding={onRerunOnboarding}
+                onPendingChange={setDevPending}
               />
 
               {/* 備份（票 02）：常駐顯示備份位置與其狀態。刻意不自動備份、不提醒——
                   這是「有一個固定的落腳處」而不是「催使用者」。 */}
-              <BackupCard port={port} />
+              <BackupCard port={port} onBusyChange={onBackupBusy} />
 
               {/* 還原（票 09）：接在備份卡下面——選備份包、展開到獨立位置、看差異報告。
                   **不寫現役目錄**是這個功能的核心約束（ADR-0004），不是保守的預設值。 */}
               <RestoreCard port={port} accounts={config?.accounts ?? {}}
-                           onResumeMigration={onResumeMigration} />
+                           onResumeMigration={onResumeMigration} onBusyChange={onRestoreBusy} />
             </section>
           </div>
         </div>

@@ -335,8 +335,6 @@
     "migSummaryUnknown": "Migration finished. One install round never reported back, so there's no item count here — the install results page on the previous step is the accurate record."
   },
   "st": {
-    "devEnv": "Development environment",
-    "pending": "{{count}} pending",
     "replaceWith": "Replace with {{source}}'s version",
     "backupHint": "Ticked items are renamed to <code>{{name}}</code> before the link is created — nothing is deleted outright.",
     "apply": "Apply",

@@ -38,5 +38,6 @@
                 "paneOpsSub": "Environment setup, backup and restore — rarely used, but easy to find when you need them.",
                 "langTitle": "Language",
                 "rootsNote": "Pick a folder; each subfolder becomes a project.",
+                "busyMark": "Running",
                 "manualNote": "A single project outside any root. Add it on its own." }
 }
