@@ -9,6 +9,7 @@ import { ContextMenu, MenuItem } from "./ContextMenu";
 import { accountColor } from "../lib/accountColor";
 import { groupProjectsByAccount, tabKey } from "../lib/sidebarGroups";
 import { pickDirectory } from "../lib/dialog";
+import { readVaultConfig } from "../lib/appConfigGuard";
 import { scanPreview } from "../lib/sidecar";
 import { FeatherMark } from "./Logo";
 import { FileTree } from "./FileTree";
@@ -52,11 +53,15 @@ function ProjectRow({
   );
 }
 
-export function Sidebar({ onOpenPicker, onOpenSettings }: { onOpenPicker: () => void; onOpenSettings: () => void }) {
+export function Sidebar({ onOpenPicker, onOpenSettings, onSetVaultWorkspace }: {
+  onOpenPicker: () => void; onOpenSettings: () => void;
+  onSetVaultWorkspace?: (p: Project) => void;   // 保險室開關打開時，右鍵多一項「設定保險室工作區…」
+}) {
   const { t: tDash } = useTranslation("dashboard");
   const { t: tMem } = useTranslation("memory");
   const { t: tTasks } = useTranslation("tasks");
   const { t: tSide } = useTranslation("sidebar");
+  const { t: tVault } = useTranslation("vault");
   const projects = useAppStore((s) => s.projects);
   const tabs = useAppStore((s) => s.tabs);
   const activeTabId = useAppStore((s) => s.activeTabId);
@@ -111,6 +116,9 @@ export function Sidebar({ onOpenPicker, onOpenSettings }: { onOpenPicker: () => 
     items.push({ label: tSide("menu.openClaudeWindow"), onClick: () => openTab(p, p.account, "claude", true) });
     // 用 Pi 開啟（Pi spec §6.2 #18）：帳號照帶（後端對 Pi 不用它）、不 forceNew——同專案已有 Pi 分頁就聚焦它
     items.push({ label: tSide("menu.openPiWindow"), onClick: () => openTab(p, p.account, "claude", false, "pi") });
+    if (onSetVaultWorkspace && readVaultConfig(config).enabled) {
+      items.push({ label: tVault("menu.setWorkspace"), onClick: () => onSetVaultWorkspace(p) });
+    }
     // 用純終端機開啟（進專案路徑、不進 claude；可開多個）
     items.push({ label: tSide("menu.openTerminal"), onClick: () => openTab(p, p.account, "terminal") });
     // 額度臨時切換：這次用別帳號開，不搬組

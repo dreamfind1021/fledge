@@ -7,5 +7,38 @@
     "pi_route_changed": "模式剛好變了，再按一次"
   },
   "tab": { "title": "保險室 Pi：{{workspace}}", "mark": "保險室" },
-  "ended": { "hint": "保險室 Pi 已結束。上面是最後的畫面，只在記憶體裡、不存檔。", "restart": "重啟" }
+  "ended": { "hint": "保險室 Pi 已結束。上面是最後的畫面，只在記憶體裡、不存檔。", "restart": "重啟" },
+  "card": {
+    "title": "地端 AI 工作站",
+    "hint": "打開後，按 Pi 時會先問地端工作站現在是不是在保險室裡；是的話改開保險室的 Pi。沒有地端工作站就保持關閉。",
+    "enabled": "在 Fledge 用保險室",
+    "repo": "地端 AI 工作站的位置",
+    "python": "專案環境的 Python",
+    "localaiHome": "LOCALAI_HOME（空白＝用工作站的預設值）",
+    "importPanel": "從 WorkstationPanel 帶入",
+    "save": "儲存",
+    "saved": "已儲存",
+    "errors": {
+      "vault_repo_invalid": "地端 AI 工作站的位置不對：要填絕對路徑，指到工作站的資料夾。",
+      "vault_python_invalid": "Python 要填絕對路徑，而且是可以執行的檔案。",
+      "vault_localai_home_invalid": "LOCALAI_HOME 要填絕對路徑，或留空。",
+      "panel_not_found": "找不到 WorkstationPanel，或它沒有這三個設定。",
+      "save_failed": "儲存失敗：{{msg}}"
+    }
+  },
+  "menu": {
+    "setWorkspace": "設定保險室工作區…"
+  },
+  "dialog": {
+    "title": "保險室工作區：{{project}}",
+    "hint": "保險室的 Pi 用的工作區名稱：小寫英文、數字和 -，開頭是英文或數字，最長 32 字。名稱存在 Fledge 的設定檔裡，不要放敏感字眼。",
+    "save": "儲存",
+    "cancel": "取消",
+    "clear": "改回自動",
+    "errors": {
+      "workspace_invalid": "名稱不合規則：小寫英文、數字和 -，開頭是英文或數字，最長 32 字。",
+      "workspace_taken": "已經有別的專案用這個名稱。",
+      "save_failed": "儲存失敗：{{msg}}"
+    }
+  }
 }

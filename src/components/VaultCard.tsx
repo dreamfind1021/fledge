@@ -1,0 +1,110 @@
+import { useEffect, useState } from "react";
+import { useTranslation } from "react-i18next";
+import { fetchPanelPaths, VaultError } from "../lib/sidecar";
+import { readVaultConfig } from "../lib/appConfigGuard";
+import { useAppStore } from "../store/useAppStore";
+
+/** 存設定與帶入的判別碼 → catalog key。顯式表：動態組 key 會讓沒見過的碼變成畫面上的 key 原文
+ *  （CLAUDE.md §4.6.13）；表外的一律走 save_failed。 */
+const CODE_KEY: Record<string, string> = {
+  vault_repo_invalid: "card.errors.vault_repo_invalid",
+  vault_python_invalid: "card.errors.vault_python_invalid",
+  vault_localai_home_invalid: "card.errors.vault_localai_home_invalid",
+  panel_not_found: "card.errors.panel_not_found",
+};
+
+/** 設定頁的「地端 AI 工作站」卡：控制 Pi 鈕要不要先問工作站是否在保險室。
+ *  掛載時不發任何請求；「帶入」只填欄位、不存檔，要按「儲存」才生效。 */
+export function VaultCard() {
+  const { t } = useTranslation("vault");
+  const config = useAppStore((s) => s.config);
+  const port = useAppStore((s) => s.port);
+  const saveVaultConfig = useAppStore((s) => s.saveVaultConfig);
+
+  const [enabled, setEnabled] = useState(false);
+  const [repo, setRepo] = useState("");
+  const [python, setPython] = useState("");
+  const [localaiHome, setLocalaiHome] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [saved, setSaved] = useState(false);
+
+  // config 第一次就緒才灌進本地 state（同 Settings 訂閱費的寫法）：之後使用者輸入中的值不會被覆蓋
+  const [initialized, setInitialized] = useState(false);
+  useEffect(() => {
+    if (!initialized && config != null) {
+      const v = readVaultConfig(config);
+      setEnabled(v.enabled);
+      setRepo(v.repo);
+      setPython(v.python);
+      setLocalaiHome(v.localai_home);
+      setInitialized(true);
+    }
+  }, [config, initialized]);
+
+  const showError = (e: unknown) => {
+    console.error("[VaultCard] 失敗", e);
+    const code = e instanceof VaultError ? e.code : null;
+    const key = code !== null ? CODE_KEY[code] : undefined;
+    setError(key ? t(key) : t("card.errors.save_failed", { msg: e instanceof Error ? e.message : String(e) }));
+  };
+
+  const onSave = async () => {
+    setError(null);
+    setSaved(false);
+    try {
+      await saveVaultConfig({ enabled, repo: repo.trim(), python: python.trim(), localai_home: localaiHome.trim() });
+      setSaved(true);
+    } catch (e) {
+      showError(e);
+    }
+  };
+
+  const onImport = async () => {
+    if (port == null) return;
+    setError(null);
+    setSaved(false);
+    try {
+      const p = await fetchPanelPaths(port);
+      setRepo(p.repo);
+      setPython(p.python);
+      setLocalaiHome(p.localai_home);
+    } catch (e) {
+      showError(e);
+    }
+  };
+
+  const field = (label: string, value: string, set: (v: string) => void) => (
+    <label className="settings-rrow">
+      <span>{label}</span>
+      <input className="settings-input" value={value} spellCheck={false}
+             onChange={(e) => { set(e.target.value); setSaved(false); }} />
+    </label>
+  );
+
+  return (
+    <>
+      <div className="settings-sec-title">{t("card.title")}</div>
+      <div className="settings-subs-hint">{t("card.hint")}</div>
+      {error && <div className="settings-error">{error}</div>}
+      <label className="settings-rrow">
+        <input type="checkbox" checked={enabled}
+               onChange={(e) => { setEnabled(e.target.checked); setSaved(false); }} />
+        <span>{t("card.enabled")}</span>
+      </label>
+      {enabled && (
+        <>
+          {field(t("card.repo"), repo, setRepo)}
+          {field(t("card.python"), python, setPython)}
+          {field(t("card.localaiHome"), localaiHome, setLocalaiHome)}
+          <div className="settings-rrow">
+            <button type="button" className="settings-btn-ghost" onClick={() => void onImport()}>{t("card.importPanel")}</button>
+          </div>
+        </>
+      )}
+      <div className="settings-rrow">
+        <button type="button" className="settings-btn-primary" onClick={() => void onSave()}>{t("card.save")}</button>
+        {saved && <span className="settings-subs-hint">{t("card.saved")}</span>}
+      </div>
+    </>
+  );
+}

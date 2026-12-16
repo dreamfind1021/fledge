@@ -1,0 +1,78 @@
+import { useEffect, useState } from "react";
+import { useTranslation } from "react-i18next";
+import { fetchWorkspaceSuggestion, VaultError, type Project } from "../lib/sidecar";
+import { useAppStore } from "../store/useAppStore";
+
+/** 存工作區的判別碼 → catalog key（顯式表；表外走 save_failed，理由同 VaultCard） */
+const CODE_KEY: Record<string, string> = {
+  workspace_invalid: "dialog.errors.workspace_invalid",
+  workspace_taken: "dialog.errors.workspace_taken",
+};
+
+/** 專案右鍵「設定保險室工作區…」的對話框。外觀沿用 App 的 confirm-* modal；
+ *  開啟時預填建議值（取不到就空白），「改回自動」送空字串。 */
+export function VaultWorkspaceDialog({ project, onClose }: { project: Project; onClose: () => void }) {
+  const { t } = useTranslation("vault");
+  const port = useAppStore((s) => s.port);
+  const setVaultWorkspace = useAppStore((s) => s.setVaultWorkspace);
+  const [value, setValue] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (port == null) return;
+    let alive = true;
+    fetchWorkspaceSuggestion(port, project.path)
+      .then((s) => { if (alive && s) setValue((cur) => (cur === "" ? s : cur)); })
+      .catch(() => {});   // 建議只是預填，失敗就留空白
+    return () => { alive = false; };
+  }, [port, project.path]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") { e.preventDefault(); onClose(); }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  const submit = async (workspace: string) => {
+    setError(null);
+    setBusy(true);
+    try {
+      await setVaultWorkspace(project.path, workspace);
+      onClose();
+    } catch (e) {
+      console.error("[VaultWorkspaceDialog] 儲存失敗", e);
+      const code = e instanceof VaultError ? e.code : null;
+      const key = code !== null ? CODE_KEY[code] : undefined;
+      setError(key ? t(key) : t("dialog.errors.save_failed", { msg: e instanceof Error ? e.message : String(e) }));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="confirm-overlay" onClick={onClose}>
+      <div className="confirm-modal" role="dialog" aria-modal="true" aria-labelledby="vault-ws-title"
+           onClick={(e) => e.stopPropagation()}>
+        <div className="confirm-row">
+          <div className="confirm-content">
+            <div className="confirm-title" id="vault-ws-title">{t("dialog.title", { project: project.name })}</div>
+            <p className="confirm-desc">{t("dialog.hint")}</p>
+            {error && <div className="settings-error">{error}</div>}
+            <input className="settings-input" value={value} autoFocus spellCheck={false}
+                   aria-labelledby="vault-ws-title"
+                   onChange={(e) => setValue(e.target.value)}
+                   onKeyDown={(e) => { if (e.key === "Enter" && !busy) void submit(value.trim()); }} />
+          </div>
+        </div>
+        <div className="confirm-foot">
+          <button className="confirm-btn-ghost" disabled={busy} onClick={() => void submit("")}>{t("dialog.clear")}</button>
+          <button className="confirm-btn-ghost" onClick={onClose}>{t("dialog.cancel")}</button>
+          <button className="settings-btn-primary" disabled={busy} onClick={() => void submit(value.trim())}>{t("dialog.save")}</button>
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { Trans, useTranslation } from "react-i18next";
 import { AlertTriangle } from "lucide-react";
 import { DndContext, DragOverlay, PointerSensor, pointerWithin, useSensor, useSensors, type DragEndEvent, type DragStartEvent } from "@dnd-kit/core";
-import { fetchHealth, rawHealth, restartSidecar } from "./lib/sidecar";
+import { fetchHealth, rawHealth, restartSidecar, type Project } from "./lib/sidecar";
 import { getTerminal } from "./lib/terminalRegistry";
 import { formatPathsForPaste } from "./lib/dropPath";
 import { applyTermFontAction, termFontActionForKey } from "./lib/termFontSize";
@@ -12,6 +12,7 @@ import { displayTabTitle } from "./lib/tabTitle";
 import { Sidebar } from "./components/Sidebar";
 import { Workspace } from "./components/Workspace";
 import { Settings } from "./components/Settings";
+import { VaultWorkspaceDialog } from "./components/VaultWorkspaceDialog";
 import { ProjectPicker } from "./components/ProjectPicker";
 import { Onboarding } from "./components/Onboarding";
 import type { MigrationResume } from "./components/RestoreCard";
@@ -107,6 +108,7 @@ function App() {
   const [onboardingFrom, setOnboardingFrom] = useState<"startup" | "settings" | null>(null);
   const showOnboarding = onboardingFrom !== null;
   // 續作（票 07）：非 null＝這次開精靈是要接續上次沒完成的移機，直接落在安裝頁並預填
+  const [vaultWorkspaceTarget, setVaultWorkspaceTarget] = useState<Project | null>(null);   // 右鍵「設定保險室工作區…」的對話框
   const [resumeMigration, setResumeMigration] = useState<MigrationResume | null>(null);
   const closeOnboarding = () => {
     setOnboardingFrom(null);
@@ -231,11 +233,12 @@ function App() {
       if (showOnboarding) return; // 精靈開著時（不論首次啟動或從設定頁開）吃掉所有 meta 快捷鍵（Codex F-6）
       // 確認框顯示中吃掉 meta 快捷鍵（判斷見 closeConfirmOpen）；Enter/Esc 交給框自己處理
       if (closeConfirmOpen) return;
-      if (showSettings || showPicker) {
+      if (showSettings || showPicker || vaultWorkspaceTarget) {
         // modal 開啟時 Cmd+W 關掉 modal（符合「關當前東西」直覺）；其餘快捷鍵不作用
         if (e.key === "w") {
           setShowSettings(false);
           setShowPicker(false);
+          setVaultWorkspaceTarget(null);
         }
         return;
       }
@@ -263,7 +266,7 @@ function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [requestCloseTab, setActive, showSettings, showPicker, showOnboarding, closeConfirmOpen, splashDone, t]);
+  }, [requestCloseTab, setActive, showSettings, showPicker, vaultWorkspaceTarget, showOnboarding, closeConfirmOpen, splashDone, t]);
 
   // 懸空清理：pending 指向的 tab 若已消失或不再是 live session（pendingTitle 回 null，如 sidecar 重啟 markAllTabsEnded），
   // 清掉 pendingCloseTabId——否則框不顯示卻仍讓上面的守門吃掉 Cmd+W/R/1-9，造成快捷鍵被靜默鎖死（Codex Area 3）。
@@ -276,9 +279,9 @@ function App() {
   // 關閉確認框的「開啟」＝ closeConfirmOpen（與 render 顯示條件一致）。
   // 用 useLayoutEffect：paint 前同步更新旗標，避免「modal 開啟到旗標寫入」之間的 drop 漏判（Codex 階段3）。
   useLayoutEffect(() => {
-    const open = !splashDone || showSettings || showPicker || showOnboarding || closeConfirmOpen;
+    const open = !splashDone || showSettings || showPicker || vaultWorkspaceTarget !== null || showOnboarding || closeConfirmOpen;
     setModalOpen(open);
-  }, [splashDone, showSettings, showPicker, showOnboarding, closeConfirmOpen, setModalOpen]);
+  }, [splashDone, showSettings, showPicker, vaultWorkspaceTarget, showOnboarding, closeConfirmOpen, setModalOpen]);
 
   // 每 5s raw health poll → 餵 backendStatus 狀態機（suspect/down + up-hysteresis）
   useEffect(() => {
@@ -371,7 +374,8 @@ function App() {
         </div>
       )}
       <DndContext sensors={sensors} collisionDetection={pointerWithin} onDragStart={onDragStart} onDragEnd={onDragEnd}>
-        <Sidebar onOpenPicker={() => setShowPicker(true)} onOpenSettings={() => setShowSettings(true)} />
+        <Sidebar onOpenPicker={() => setShowPicker(true)} onOpenSettings={() => setShowSettings(true)}
+                 onSetVaultWorkspace={setVaultWorkspaceTarget} />
         <Workspace />
         <DragOverlay>{dragLabel ? <div className="drag-overlay-chip">{dragLabel}</div> : null}</DragOverlay>
       </DndContext>
@@ -383,6 +387,9 @@ function App() {
         />
       )}
       {showPicker && <ProjectPicker onClose={() => setShowPicker(false)} />}
+      {vaultWorkspaceTarget && (
+        <VaultWorkspaceDialog project={vaultWorkspaceTarget} onClose={() => setVaultWorkspaceTarget(null)} />
+      )}
       {closeConfirmOpen && (
         <CloseConfirm
           title={pendingTitle}

@@ -5,7 +5,9 @@ import { DndContext } from "@dnd-kit/core";
 import i18n from "../i18n";
 import enTasks from "../locales/en/tasks.json";
 import enSidebar from "../locales/en/sidebar.json";
+import enVault from "../locales/en/vault.json";
 import * as sidecar from "../lib/sidecar";
+import type { Project } from "../lib/sidecar";
 import { useAppStore } from "../store/useAppStore";
 import { Sidebar } from "./Sidebar";
 import { Workspace } from "./Workspace";
@@ -21,11 +23,11 @@ vi.mock("../lib/sidecar", async (importOriginal) => ({
 }));
 
 // 收合狀態由 localStorage 決定（Sidebar.tsx 的 collapsed 初值），故用它挑要 render 哪一套按鈕區
-function renderSidebar(collapsed: boolean) {
+function renderSidebar(collapsed: boolean, onSetVaultWorkspace?: (p: Project) => void) {
   localStorage.setItem("fledge.sidebarCollapsed", collapsed ? "1" : "0");
   return render(
     <DndContext>
-      <Sidebar onOpenPicker={() => {}} onOpenSettings={() => {}} />
+      <Sidebar onOpenPicker={() => {}} onOpenSettings={() => {}} onSetVaultWorkspace={onSetVaultWorkspace} />
       <Workspace />
     </DndContext>,
   );
@@ -83,5 +85,23 @@ describe("Sidebar 的「用 Pi 開啟」", () => {
     const tab = useAppStore.getState().tabs[0];
     expect([tab.kind, tab.agent, tab.account, tab.projectPath]).toEqual(["claude", "pi", "work", "/w/fledge"]);
     expect(sidecar.createSession).toHaveBeenCalledWith(1234, { path: "/w/fledge", account: "work", kind: "claude", agent: "pi", piRoute: { route: "normal" } });
+  });
+
+  it("保險室開關打開時，右鍵多出「設定保險室工作區…」，點下去收到該專案", () => {
+    const cur = useAppStore.getState().config!;
+    useAppStore.setState({ config: { ...cur, vault: { enabled: true } } });
+    const onSet = vi.fn();
+    renderSidebar(false, onSet);
+    fireEvent.contextMenu(screen.getByText("fledge"));
+    fireEvent.click(screen.getByText(enVault.menu.setWorkspace));
+    expect(onSet).toHaveBeenCalledTimes(1);
+    expect(onSet.mock.calls[0][0].path).toBe("/w/fledge");
+  });
+
+  it("沒設保險室（或開關關著）時不出現這一項", () => {
+    renderSidebar(false, vi.fn());
+    fireEvent.contextMenu(screen.getByText("fledge"));
+    expect(screen.queryByText(enSidebar.menu.openPiWindow)).not.toBeNull();   // 選單確實開了
+    expect(screen.queryByText(enVault.menu.setWorkspace)).toBeNull();
   });
 });

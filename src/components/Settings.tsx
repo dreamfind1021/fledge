@@ -10,6 +10,7 @@ import { DevEnvSection } from "./DevEnvSection";
 import { LangSwitch } from "./LangSwitch";
 import { ThemePicker } from "./ThemePicker";
 import { RestoreCard, type MigrationResume } from "./RestoreCard";
+import { VaultCard } from "./VaultCard";
 import { validateSubscriptions } from "../lib/subscriptionsForm";
 import "./Settings.css";
 
@@ -518,6 +519,7 @@ export function Settings({ onClose, onRerunOnboarding, onResumeMigration }: Sett
                   **不寫現役目錄**是這個功能的核心約束（ADR-0004），不是保守的預設值。 */}
               <RestoreCard port={port} accounts={config?.accounts ?? {}}
                            onResumeMigration={onResumeMigration} onBusyChange={onRestoreBusy} />
+              <VaultCard />
             </section>
           </div>
         </div>

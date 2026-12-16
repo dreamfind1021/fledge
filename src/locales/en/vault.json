@@ -7,5 +7,38 @@
     "pi_route_changed": "The mode just changed. Press again."
   },
   "tab": { "title": "Vault Pi: {{workspace}}", "mark": "Vault" },
-  "ended": { "hint": "Vault Pi has ended. The screen above is the last one, kept in memory only and not saved.", "restart": "Restart" }
+  "ended": { "hint": "Vault Pi has ended. The screen above is the last one, kept in memory only and not saved.", "restart": "Restart" },
+  "card": {
+    "title": "Local AI workstation",
+    "hint": "When on, pressing Pi first asks the local workstation whether it is in the vault; if it is, the vault's Pi opens instead. Leave off if you have no local workstation.",
+    "enabled": "Use the vault in Fledge",
+    "repo": "Local AI workstation location",
+    "python": "Project environment's Python",
+    "localaiHome": "LOCALAI_HOME (blank = the workstation's default)",
+    "importPanel": "Import from WorkstationPanel",
+    "save": "Save",
+    "saved": "Saved",
+    "errors": {
+      "vault_repo_invalid": "The workstation location is wrong: enter an absolute path to the workstation's folder.",
+      "vault_python_invalid": "Python must be an absolute path to an executable file.",
+      "vault_localai_home_invalid": "LOCALAI_HOME must be an absolute path, or blank.",
+      "panel_not_found": "WorkstationPanel wasn't found, or it doesn't have these three settings.",
+      "save_failed": "Save failed: {{msg}}"
+    }
+  },
+  "menu": {
+    "setWorkspace": "Set vault workspace…"
+  },
+  "dialog": {
+    "title": "Vault workspace: {{project}}",
+    "hint": "The workspace name the vault's Pi uses: lowercase letters, digits and -, starting with a letter or digit, up to 32 characters. The name is stored in Fledge's settings file, so avoid sensitive words.",
+    "save": "Save",
+    "cancel": "Cancel",
+    "clear": "Back to automatic",
+    "errors": {
+      "workspace_invalid": "Invalid name: lowercase letters, digits and -, starting with a letter or digit, up to 32 characters.",
+      "workspace_taken": "Another project already uses this name.",
+      "save_failed": "Save failed: {{msg}}"
+    }
+  }
 }
