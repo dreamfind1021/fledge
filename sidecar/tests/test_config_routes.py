@@ -3,6 +3,7 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
+from conftest import make_vault_env
 from fledge_sidecar.app import create_app
 
 
@@ -428,3 +429,28 @@ def test_delete_account_with_workspace_only_override_is_not_500(tmp_path: Path, 
     resp = TestClient(create_app()).request("DELETE", "/api/config/accounts/personal", json={})
     assert resp.status_code == 200
     assert resp.json()["project_overrides"] == {"/p": {"vault_workspace": "proj-a"}}
+
+
+def test_put_vault_workspace(tmp_path, monkeypatch):
+    env = make_vault_env(tmp_path, monkeypatch, projects=("proj-a", "foo", "會議"))
+    client = TestClient(create_app())
+    put = lambda name, ws: client.put("/api/config/vault-workspace",
+                                      json={"path": env.project(name), "workspace": ws})
+    resp = put("會議", " meeting ")
+    assert resp.status_code == 200
+    assert resp.json()["project_overrides"][env.project("會議")] == {"vault_workspace": "meeting"}
+    assert put("會議", "Bad Name").json() == {"error": "workspace_invalid"}
+    resp = put("會議", "foo")                              # 別的專案的自動名稱
+    assert (resp.status_code, resp.json()) == (400, {"error": "workspace_taken"})
+    assert put("foo", "foo").status_code == 200           # 自己的名稱不算撞
+    assert env.project("會議") not in put("會議", "").json()["project_overrides"]
+
+
+def test_put_vault_workspace_keeps_the_account(tmp_path, monkeypatch):
+    env = make_vault_env(tmp_path, monkeypatch)
+    client = TestClient(create_app())
+    path = env.project("proj-a")
+    client.put("/api/config/overrides", json={"path": path, "account": "work"})
+    client.put("/api/config/vault-workspace", json={"path": path, "workspace": "custom"})
+    resp = client.put("/api/config/vault-workspace", json={"path": path, "workspace": ""})
+    assert resp.json()["project_overrides"][path] == {"account": "work"}

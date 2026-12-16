@@ -13,6 +13,8 @@ from fledge_sidecar.app_config import AppConfig
 from fledge_sidecar.backup.containment import check_backup_dir, source_roots
 from fledge_sidecar.backup.script import scripts_root
 from fledge_sidecar.paths import canonicalize, expand_and_validate, probe_dir, resolve_best_effort
+from fledge_sidecar.project_scanner import scan_all
+from fledge_sidecar.vault.workspace import is_valid_workspace, workspace_taken
 
 router = APIRouter()
 
@@ -353,3 +355,30 @@ def put_backup_dir(body: BackupDirBody):
         config.set_backup_dir(raw)
         config.save()
         return {"ok": True, "backup_dir": config.backup_dir}
+
+
+class VaultWorkspaceBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    path: str
+    workspace: str = ""
+
+
+@router.put("/api/config/vault-workspace")
+def put_vault_workspace(body: VaultWorkspaceBody):
+    """設某專案的保險室工作區名稱；空字串＝清除手動值、回到自動轉。
+    撞名在存檔時擋（別的專案已用這個名稱）；錯誤只回英文判別碼，畫面再映射。"""
+    path = _canonical_or_400(body.path)
+    name = body.workspace.strip()
+    with _config_lock:
+        config = AppConfig.load()
+        if not name:
+            config.set_vault_workspace(path, None)
+        else:
+            if not is_valid_workspace(name):
+                return JSONResponse(status_code=400, content={"error": "workspace_invalid"})
+            project_paths = [p["path"] for p in scan_all(config)[0]]
+            if workspace_taken(path, name, project_paths, config.project_overrides):
+                return JSONResponse(status_code=400, content={"error": "workspace_taken"})
+            config.set_vault_workspace(path, name)
+        config.save()
+        return config.to_dict()
