@@ -66,9 +66,12 @@ interface TerminalProps {
   onEnded?: () => void;
   /** 工作區的終端機傳 true：字級跟著 Cmd+= / Cmd+- / Cmd+0 變（票 50）。設置卡不傳，固定 13（spec N2） */
   zoomable?: boolean;
+  /** 保險室 Pi 分頁傳 true：不提供 Cmd+點網址與路徑，內建 OSC 8 超連結也不開。理由：畫面上的網址可能
+   *  帶著對話內容，交給瀏覽器就會留在瀏覽紀錄或送到外面。掛載時固定，不進 effect 依賴。 */
+  isVault?: boolean;
 }
 
-export function Terminal({ port, sessionId, tabId, isActive, projectPath, onEnded, zoomable }: TerminalProps) {
+export function Terminal({ port, sessionId, tabId, isActive, projectPath, onEnded, zoomable, isVault }: TerminalProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<XTerm | null>(null);
   const isActiveRef = useRef(isActive);
@@ -78,6 +81,7 @@ export function Terminal({ port, sessionId, tabId, isActive, projectPath, onEnde
   onEndedRef.current = onEnded;
   // 掛載點決定、不會變（Workspace 傳、設置卡不傳）；走 ref 不放進 effect 依賴，免得多一個重建 xterm 的理由
   const zoomableRef = useRef(zoomable);
+  const isVaultRef = useRef(isVault);
   const forceRefreshRef = useRef<(() => void) | null>(null);
   const webglRef = useRef<WebglAddon | null>(null);
   const webglCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -177,6 +181,8 @@ export function Terminal({ port, sessionId, tabId, isActive, projectPath, onEnde
       smoothScrollDuration: 125,
       // 預設 1000 行對 claude 長對話太早丟歷史；記憶體成本見 design §5（實測於 Task 4-2-5）
       scrollback: 5000,
+      // 保險室分頁：xterm 內建 OSC 8 超連結沒給 linkHandler 時會 confirm 後 window.open，這裡換成什麼都不做
+      ...(isVaultRef.current ? { linkHandler: { activate: () => {} } } : {}),
     });
     termRef.current = term;
     // 程式狀態回報（OSC 7501）：Pi 分頁的燈改由它驅動（Pi spec §5.6／§8）。對所有 PTY 分頁註冊——
@@ -201,7 +207,7 @@ export function Terminal({ port, sessionId, tabId, isActive, projectPath, onEnde
     window.addEventListener("keyup", onLinkModUp);
     window.addEventListener("blur", onLinkModReset);
 
-    const linkProvider = term.registerLinkProvider({
+    const linkProvider = isVaultRef.current ? null : term.registerLinkProvider({
       provideLinks(y, callback) {
         if (!linkModHeldRef.current) { callback(undefined); return; } // 未按修飾鍵＝不奪點擊
         const line = term.buffer.active.getLine(y - 1);
@@ -544,7 +550,7 @@ export function Terminal({ port, sessionId, tabId, isActive, projectPath, onEnde
       window.removeEventListener("keydown", onLinkModDown);
       window.removeEventListener("keyup", onLinkModUp);
       window.removeEventListener("blur", onLinkModReset);
-      linkProvider.dispose();
+      linkProvider?.dispose();
       programStatus.dispose();
       unregisterTerminal(tabId);
       term.dispose();

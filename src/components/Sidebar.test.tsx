@@ -17,6 +17,7 @@ vi.mock("../lib/sidecar", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../lib/sidecar")>()),
   fetchTasksOverview: () => Promise.resolve({ projects: [], permission_error: false }),
   createSession: vi.fn(),   // 右鍵「用 Pi 開啟」的測試會真的 openTab：不能打到真 fetch
+  fetchPiRoute: vi.fn(() => Promise.resolve({ route: "normal" })),   // Pi 開分頁先問路：同樣不能打到真 fetch
 }));
 
 // 收合狀態由 localStorage 決定（Sidebar.tsx 的 collapsed 初值），故用它挑要 render 哪一套按鈕區
@@ -60,6 +61,7 @@ describe("Sidebar 的「用 Pi 開啟」", () => {
   beforeEach(async () => {
     await i18n.changeLanguage("en");
     vi.mocked(sidecar.createSession).mockResolvedValue("pi-sess");
+    vi.mocked(sidecar.fetchPiRoute).mockResolvedValue({ route: "normal" });
     useAppStore.setState({
       port: 1234, tabs: [], activeTabId: null,
       // recent 非 null：root 掃到且沒用過的專案會收進「自動發現」摺疊區、畫面上沒有這一列
@@ -80,6 +82,6 @@ describe("Sidebar 的「用 Pi 開啟」", () => {
     await waitFor(() => expect(useAppStore.getState().tabs).toHaveLength(1));
     const tab = useAppStore.getState().tabs[0];
     expect([tab.kind, tab.agent, tab.account, tab.projectPath]).toEqual(["claude", "pi", "work", "/w/fledge"]);
-    expect(sidecar.createSession).toHaveBeenCalledWith(1234, { path: "/w/fledge", account: "work", kind: "claude", agent: "pi" });
+    expect(sidecar.createSession).toHaveBeenCalledWith(1234, { path: "/w/fledge", account: "work", kind: "claude", agent: "pi", piRoute: { route: "normal" } });
   });
 });

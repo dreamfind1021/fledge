@@ -17,6 +17,7 @@ describe("useAppStore", () => {
   beforeEach(() => {
     useAppStore.setState({ port: 1234, projects: [], tabs: [], activeTabId: null, config: null, pendingCloseTabId: null });
     vi.clearAllMocks();
+    vi.mocked(sidecar.fetchPiRoute).mockResolvedValue({ route: "normal" });
   });
 
   it("openTab 同一專案第二次改為切換、不重複開", async () => {
@@ -265,7 +266,7 @@ describe("useAppStore", () => {
     expect(claudeTab.agent).toBeUndefined();            // 不填＝claude，舊分頁相容
     expect(piTab.agent).toBe("pi");
     expect(piTab.account).toBe("work");                 // §5.8：wire 與 store 都照帶專案的帳號
-    expect(sidecar.createSession).toHaveBeenLastCalledWith(1234, { path: "/p/pi", account: "work", kind: "claude", agent: "pi" });
+    expect(sidecar.createSession).toHaveBeenLastCalledWith(1234, { path: "/p/pi", account: "work", kind: "claude", agent: "pi", piRoute: { route: "normal" } });
     // 再開 pi → 聚焦既有 pi；再開 claude → 聚焦既有 claude（兩個方向都不互搶）
     await useAppStore.getState().openTab(proj("/p/pi"), undefined, "claude", false, "pi");
     expect(useAppStore.getState().activeTabId).toBe(piTab.id);
@@ -283,7 +284,7 @@ describe("useAppStore", () => {
     await useAppStore.getState().restartTab(useAppStore.getState().tabs[0].id);
     expect(useAppStore.getState().tabs).toHaveLength(1);
     expect(useAppStore.getState().tabs[0].agent).toBe("pi");
-    expect(sidecar.createSession).toHaveBeenLastCalledWith(1234, { path: "/p/pr", account: "work", kind: "claude", agent: "pi" });
+    expect(sidecar.createSession).toHaveBeenLastCalledWith(1234, { path: "/p/pr", account: "work", kind: "claude", agent: "pi", piRoute: { route: "normal" } });
   });
 
   it("createSession 失敗帶判別碼 → tab.errorCode；沒有判別碼 → undefined", async () => {
@@ -426,5 +427,108 @@ describe("useAppStore", () => {
     useAppStore.getState().setTabActivity("ob-install-sess-9", "working");
 
     expect(useAppStore.getState().tabs).toBe(tabs);
+  });
+  describe("Pi 先問路", () => {
+    const VAULT: sidecar.PiRoute = { route: "vault", session_id: "s-1", workspace: "pa" };
+    const openPi = (path = "/p/pa") => useAppStore.getState().openTab(proj(path), undefined, "claude", false, "pi");
+
+    it("claude 分頁不問路", async () => {
+      vi.mocked(sidecar.createSession).mockResolvedValue("c");
+      await useAppStore.getState().openTab(proj("/p/c"));
+      expect(sidecar.fetchPiRoute).not.toHaveBeenCalled();
+    });
+
+    it("normal：帶 piRoute 建 session；同專案再按聚焦；不聚焦保險室分頁", async () => {
+      vi.mocked(sidecar.createSession).mockResolvedValue("n1");
+      useAppStore.setState({ tabs: [{ id: "v", projectPath: "/p/pa", account: "work", title: "pa", sessionId: "sv",
+        status: "ended", kind: "claude", agent: "pi", vault: { sessionId: "s-0", workspace: "pa" } }] });
+      await openPi();
+      await openPi();
+      const tabs = useAppStore.getState().tabs;
+      expect(tabs).toHaveLength(2);
+      expect(tabs[1].vault).toBeUndefined();
+      expect(useAppStore.getState().activeTabId).toBe(tabs[1].id);
+      expect(sidecar.createSession).toHaveBeenCalledTimes(1);
+      expect(sidecar.createSession).toHaveBeenCalledWith(1234,
+        { path: "/p/pa", account: "work", kind: "claude", agent: "pi", piRoute: { route: "normal" } });
+    });
+
+    it("vault：分頁帶 vault；同 session 還活著就聚焦，已結束或換了 session 就開新的", async () => {
+      vi.mocked(sidecar.fetchPiRoute).mockResolvedValue(VAULT);
+      vi.mocked(sidecar.createSession).mockResolvedValueOnce("v1").mockResolvedValueOnce("v2").mockResolvedValueOnce("v3");
+      await openPi();
+      const first = useAppStore.getState().tabs[0];
+      expect(first.vault).toEqual({ sessionId: "s-1", workspace: "pa" });
+      expect(sidecar.createSession).toHaveBeenLastCalledWith(1234,
+        { path: "/p/pa", account: "work", kind: "claude", agent: "pi", piRoute: VAULT });
+      await openPi();
+      expect(useAppStore.getState().tabs).toHaveLength(1);
+      useAppStore.getState().setTabStatus(first.id, "ended");
+      await openPi();
+      expect(useAppStore.getState().tabs).toHaveLength(2);
+      vi.mocked(sidecar.fetchPiRoute).mockResolvedValue({ ...VAULT, session_id: "s-2" });
+      await openPi();
+      expect(useAppStore.getState().tabs).toHaveLength(3);
+    });
+
+    it("vault 的 session_id 是 null：每次都開新分頁", async () => {
+      vi.mocked(sidecar.fetchPiRoute).mockResolvedValue({ route: "vault", session_id: null, workspace: "pa" });
+      vi.mocked(sidecar.createSession).mockResolvedValue("x");
+      await openPi();
+      await openPi();
+      expect(useAppStore.getState().tabs).toHaveLength(2);
+    });
+
+    it("問路失敗：開錯誤分頁、不建 session；再按一次換掉舊的錯誤分頁", async () => {
+      vi.mocked(sidecar.fetchPiRoute).mockRejectedValue(Object.assign(new Error("createSession failed: 400"), { code: "workspace_unset" }));
+      await openPi();
+      await openPi();
+      const tabs = useAppStore.getState().tabs;
+      expect(tabs).toHaveLength(1);
+      expect([tabs[0].status, tabs[0].agent, tabs[0].errorCode]).toEqual(["error", "pi", "workspace_unset"]);
+      expect(sidecar.createSession).not.toHaveBeenCalled();
+    });
+
+    it("建 session 回 409 pi_route_changed：分頁轉 error、帶判別碼", async () => {
+      vi.mocked(sidecar.createSession).mockRejectedValue(Object.assign(new Error("createSession failed: 409"), { code: "pi_route_changed" }));
+      await openPi();
+      expect(useAppStore.getState().tabs[0].errorCode).toBe("pi_route_changed");
+    });
+
+    it("問路還沒回來時連按兩次：一個分頁、一次問路、一個 session", async () => {
+      let resolveRoute!: (r: sidecar.PiRoute) => void;
+      vi.mocked(sidecar.fetchPiRoute).mockReturnValue(new Promise((r) => { resolveRoute = r; }));
+      vi.mocked(sidecar.createSession).mockResolvedValue("v");
+      const a = openPi();
+      const b = openPi();
+      resolveRoute(VAULT);
+      await Promise.all([a, b]);
+      expect(useAppStore.getState().tabs).toHaveLength(1);
+      expect(sidecar.fetchPiRoute).toHaveBeenCalledTimes(1);
+      expect(sidecar.createSession).toHaveBeenCalledTimes(1);
+    });
+
+    it("重啟保險室分頁：重新問路，回 normal 就開成普通 Pi", async () => {
+      useAppStore.setState({ projects: [proj("/p/pa")], tabs: [{ id: "v", projectPath: "/p/pa", account: "work", title: "pa",
+        sessionId: "sv", status: "ended", kind: "claude", agent: "pi", vault: { sessionId: "s-1", workspace: "pa" } }] });
+      vi.mocked(sidecar.createSession).mockResolvedValue("n");
+      vi.mocked(sidecar.closeSession).mockResolvedValue();
+      await useAppStore.getState().restartTab("v");
+      const tabs = useAppStore.getState().tabs;
+      expect(tabs).toHaveLength(1);
+      expect([tabs[0].agent, tabs[0].vault]).toEqual(["pi", undefined]);
+      expect(sidecar.fetchPiRoute).toHaveBeenCalledWith(1234, "/p/pa");
+    });
+
+    it("saveVaultConfig／setVaultWorkspace 成功就換掉 config", async () => {
+      const cfg = { version: 1, roots: [], accounts: {}, manual_projects: [], project_overrides: {}, ui: { theme: "dark" } };
+      vi.mocked(sidecar.putVaultConfig).mockResolvedValue({ ...cfg, vault: { enabled: true } });
+      await useAppStore.getState().saveVaultConfig({ enabled: true, repo: "/r", python: "/p", localai_home: "" });
+      expect(sidecar.putVaultConfig).toHaveBeenCalledWith(1234, { enabled: true, repo: "/r", python: "/p", localai_home: "" });
+      expect(useAppStore.getState().config?.vault).toEqual({ enabled: true });
+      vi.mocked(sidecar.putVaultWorkspace).mockResolvedValue({ ...cfg, project_overrides: { "/p/pa": { vault_workspace: "x" } } });
+      await useAppStore.getState().setVaultWorkspace("/p/pa", "x");
+      expect(useAppStore.getState().config?.project_overrides["/p/pa"]).toEqual({ vault_workspace: "x" });
+    });
   });
 });

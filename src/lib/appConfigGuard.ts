@@ -1,4 +1,4 @@
-import type { AppConfigData } from "./sidecar";
+import type { AppConfigData, VaultConfig } from "./sidecar";
 
 // 啟動時的 config 形狀驗證（design §4.1.3）。
 //
@@ -75,4 +75,18 @@ export function isUsableConfig(raw: unknown): raw is AppConfigData {
   if (raw.backup_dir !== undefined && typeof raw.backup_dir !== "string") return false;
 
   return true;
+}
+
+/** 讀保險室設定：形狀不可信（`vault` 欄是 unknown），讀不懂的一律退回「關、路徑空」。
+ *  `enabled` 只有 `=== true` 才算開——寧可誤判成關，也不要把字串 "true" 當成開。 */
+export function readVaultConfig(config: AppConfigData | null): VaultConfig {
+  const v = config?.vault;
+  const rec = isRecord(v) ? v : {};
+  const str = (x: unknown) => (typeof x === "string" ? x : "");
+  return {
+    enabled: rec.enabled === true,
+    repo: str(rec.repo),
+    python: str(rec.python),
+    localai_home: str(rec.localai_home),
+  };
 }

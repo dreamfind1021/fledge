@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { isUsableConfig } from "./appConfigGuard";
+import { isUsableConfig, readVaultConfig } from "./appConfigGuard";
 
 // 一份合法的最小 config：每個必要欄位都在、選用欄位不給（模擬舊快取）
 const base = () => ({
@@ -152,5 +152,18 @@ describe("guard 的界線（雙向防護）", () => {
     ["選用欄位整個未提供", {}],
   ])("必須放行：%s", (_label, patch) => {
     expect(isUsableConfig({ ...base(), ...patch })).toBe(true);
+  });
+});
+
+describe("readVaultConfig", () => {
+  const off = { enabled: false, repo: "", python: "", localai_home: "" };
+  it("沒有、不是物件、型別不對都退回預設", () => {
+    expect(readVaultConfig(null)).toEqual(off);
+    expect(readVaultConfig({ ...base(), vault: "x" })).toEqual(off);
+    expect(readVaultConfig({ ...base(), vault: { enabled: "true", repo: "/r", python: 5 } })).toEqual({ ...off, repo: "/r" });
+  });
+  it("合法的照讀", () => {
+    expect(readVaultConfig({ ...base(), vault: { enabled: true, repo: "/r", python: "/p", localai_home: "/h" } }))
+      .toEqual({ enabled: true, repo: "/r", python: "/p", localai_home: "/h" });
   });
 });

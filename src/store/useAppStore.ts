@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { nextBackendState, type BackendStatus } from "../lib/backendStatus";
 import { isLiveClaudeTab } from "../lib/liveTab";
 import { reorderTabs, insertTabAdjacent } from "../lib/tabOrder";
+import { findReusablePiTab, isPiErrorTab } from "../lib/piTabs";
 import {
   Project,
   AppConfigData,
@@ -23,6 +24,11 @@ import {
   setAccountLabel,
   removeAccount,
   putSubscriptions,
+  fetchPiRoute,
+  putVaultConfig,
+  putVaultWorkspace,
+  type VaultConfig,
+  type PiRoute,
   waitForSidecarPort,
   waitForSidecarToken,
   setAuthToken,
@@ -41,6 +47,10 @@ let loadProjectsSeq = 0;
 // StrictMode 下 effect 會跑兩次，沒有它第二次呼叫會把已 ready 的狀態打回 running、splash 閃
 // 第二次。回傳「同一個 promise 物件」而非 null，兩個呼叫端才會拿到相同答案、firstRun 不會漏。
 let bootstrapInFlight: Promise<BootstrapResult | null> | null = null;
+
+// Pi 開分頁前的問路正在進行的 key（專案＋帳號）。問路要約一秒，期間分頁還沒建出來、去重看不到，
+// 連按兩下就會各自問路、各自起一個保險室 agent；已在裡面就直接放掉第二次點擊。
+const piRouteInFlight = new Set<string>();
 
 export interface BootstrapResult {
   firstRun: boolean;
@@ -63,6 +73,8 @@ export interface Tab {
   error?: string;
   /** 建立 session 失敗時後端的判別碼（`SessionError.code`）；Workspace 據此映射 i18n 文案，沒有對應文案才退回 `error` 原文 */
   errorCode?: string;
+  /** 經地端 AI 工作站開的保險室 Pi 分頁（沒有＝普通分頁）。`sessionId` 是問路時對得上的對話，null＝全新 */
+  vault?: { sessionId: string | null; workspace: string };
   activity?: "working" | "idle"; // 就緒後忙碌態（best-effort，只在 status==="ready" 有意義）
 }
 
@@ -119,6 +131,8 @@ interface AppState {
   setAccountLabel: (key: string, label: string) => Promise<void>;
   removeAccount: (key: string, reassignTo?: string) => Promise<void>;
   saveSubscriptions: (subs: SubscriptionItem[]) => Promise<void>;
+  saveVaultConfig: (cfg: VaultConfig) => Promise<void>;
+  setVaultWorkspace: (path: string, workspace: string) => Promise<void>;
 }
 
 export const useAppStore = create<AppState>((set, get) => ({
@@ -209,66 +223,115 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   openTab: async (project, accountOverride, kind = "claude", forceNew = false, agent = "claude") => {
-    const { port, tabs } = get();
+    const { port } = get();
     if (port == null) return;
     const account = accountOverride ?? project.account;
-    // claude 去重（同專案同帳號同 agent 聚焦既有）；terminal 不去重、每次都開新分頁（spec §1.3/1.4）。
-    // 去重 key 含 agent：否則同專案開 Pi 會搶走既有的 Claude 分頁（Pi spec §6.2 #14）。
-    // forceNew（右鍵「開新 claude 視窗」/重啟）跳過去重，強制建新分頁與新 session。
-    if (kind === "claude" && !forceNew) {
-      const sameKey = (t: Tab) => t.kind === "claude" && t.projectPath === project.path
-        && t.account === account && (t.agent ?? "claude") === agent;
-      // error 分頁不算「既有」：帶回去只會看到同一句舊錯誤，使用者裝好 pi 重試卻像沒效（票 49）
-      const existing = tabs.find((t) => sameKey(t) && t.status !== "error");
-      if (existing) {
-        set({ activeTabId: existing.id });
-        return;
-      }
-      // 同 key 的 error 分頁沒有 session，直接拿掉，由下面新開的分頁取代
-      if (tabs.some((t) => sameKey(t) && t.status === "error")) {
-        set((s) => ({ tabs: s.tabs.filter((t) => !(sameKey(t) && t.status === "error")) }));
-      }
+    const isPiOpen = kind === "claude" && agent === "pi";
+    // Pi 開分頁先問路（保險室開關開著時可能走地端工作站）。從問路到 session 建好都算進行中：
+    // 問路要約一秒、分頁還沒建出來，去重看不到它，連按兩下會各自問路、各自起一個保險室 agent。
+    const inFlightKey = `${project.path}\u0000${account}`;
+    if (isPiOpen) {
+      if (piRouteInFlight.has(inFlightKey)) return;
+      piRouteInFlight.add(inFlightKey);
     }
-    const id = crypto.randomUUID();
-    const tab: Tab = {
-      id,
-      projectPath: project.path,
-      account,
-      title: project.name,
-      sessionId: null,
-      status: "creating",
-      kind,
-      // 只有 Pi 分頁帶 agent；claude 不填（與舊分頁同形），wire 上也只在 pi 時送 agent
-      ...(kind === "claude" && agent === "pi" ? { agent } : {}),
-    };
-    // terminal 分頁插到同專案分頁群尾端（需求 2）；其餘（claude）維持末端
-    set((s) => ({
-      tabs: kind === "terminal" ? insertTabAdjacent(s.tabs, tab) : [...s.tabs, tab],
-      activeTabId: id,
-    }));
     try {
-      const sessionId = await createSession(port, { path: project.path, account, kind, ...(tab.agent ? { agent: tab.agent } : {}) });
-      // 若 tab 在建立期間已被關閉，補清這個剛建好的 session（防 orphan，審查 round 1 HIGH）
-      if (!get().tabs.some((t) => t.id === id)) {
-        await closeSession(port, sessionId);
-        return;
+      let route: PiRoute | undefined;
+      if (isPiOpen) {
+        try {
+          route = await fetchPiRoute(port, project.path);
+        } catch (e) {
+          // 問路失敗：不建 session，開一個帶判別碼的錯誤分頁（文案由 Workspace 依 errorCode 映射）
+          const code = (e as { code?: unknown } | null)?.code;
+          const errId = crypto.randomUUID();
+          set((s) => ({
+            tabs: [
+              ...s.tabs.filter((t) => !isPiErrorTab(t, project.path, account)),
+              { id: errId, projectPath: project.path, account, title: project.name, sessionId: null,
+                status: "error", kind: "claude", agent: "pi",
+                error: String(e), errorCode: typeof code === "string" ? code : undefined },
+            ],
+            activeTabId: errId,
+          }));
+          return;
+        }
+        if (!forceNew) {
+          const existing = findReusablePiTab(get().tabs, project.path, account, route);
+          if (existing) {
+            set((s) => ({
+              // 同時換掉舊的錯誤分頁（票 49）
+              tabs: s.tabs.filter((t) => !isPiErrorTab(t, project.path, account)),
+              activeTabId: existing.id,
+            }));
+            return;
+          }
+        }
+        // 沒有可聚焦的分頁：同專案同帳號的舊錯誤分頁沒有 session，由下面新開的分頁取代
+        set((s) => ({ tabs: s.tabs.filter((t) => !isPiErrorTab(t, project.path, account)) }));
+      } else if (kind === "claude" && !forceNew) {
+        // claude 去重（同專案同帳號同 agent 聚焦既有）；terminal 不去重、每次都開新分頁（spec §1.3/1.4）。
+        // 去重 key 含 agent：否則同專案開 Pi 會搶走既有的 Claude 分頁（Pi spec §6.2 #14）。
+        // forceNew（右鍵「開新 claude 視窗」/重啟）跳過去重，強制建新分頁與新 session。
+        const sameKey = (t: Tab) => t.kind === "claude" && t.projectPath === project.path
+          && t.account === account && (t.agent ?? "claude") === agent;
+        // error 分頁不算「既有」：帶回去只會看到同一句舊錯誤，使用者裝好 pi 重試卻像沒效（票 49）
+        const existing = get().tabs.find((t) => sameKey(t) && t.status !== "error");
+        if (existing) {
+          set({ activeTabId: existing.id });
+          return;
+        }
+        // 同 key 的 error 分頁沒有 session，直接拿掉，由下面新開的分頁取代
+        if (get().tabs.some((t) => sameKey(t) && t.status === "error")) {
+          set((s) => ({ tabs: s.tabs.filter((t) => !(sameKey(t) && t.status === "error")) }));
+        }
       }
+      const id = crypto.randomUUID();
+      const tab: Tab = {
+        id,
+        projectPath: project.path,
+        account,
+        title: project.name,
+        sessionId: null,
+        status: "creating",
+        kind,
+        // 只有 Pi 分頁帶 agent；claude 不填（與舊分頁同形），wire 上也只在 pi 時送 agent
+        ...(kind === "claude" && agent === "pi" ? { agent } : {}),
+        ...(route?.route === "vault" ? { vault: { sessionId: route.session_id, workspace: route.workspace } } : {}),
+      };
+      // terminal 分頁插到同專案分頁群尾端（需求 2）；其餘（claude）維持末端
       set((s) => ({
-        tabs: s.tabs.map((t) =>
-          t.id === id ? { ...t, sessionId, status: "ready" } : t,
-        ),
+        tabs: kind === "terminal" ? insertTabAdjacent(s.tabs, tab) : [...s.tabs, tab],
+        activeTabId: id,
       }));
-    } catch (e) {
-      // tab 還在才標 error（已關閉就無需處理）
-      if (get().tabs.some((t) => t.id === id)) {
-        // 判別碼用鴨子型別取（不用 instanceof SessionError：測試會把 ../lib/sidecar 整個 mock 掉）
-        const code = (e as { code?: unknown } | null)?.code;
+      try {
+        const sessionId = await createSession(port, {
+          path: project.path, account, kind,
+          ...(tab.agent ? { agent: tab.agent } : {}),
+          ...(route ? { piRoute: route } : {}),
+        });
+        // 若 tab 在建立期間已被關閉，補清這個剛建好的 session（防 orphan，審查 round 1 HIGH）
+        if (!get().tabs.some((t) => t.id === id)) {
+          await closeSession(port, sessionId);
+          return;
+        }
         set((s) => ({
           tabs: s.tabs.map((t) =>
-            t.id === id ? { ...t, status: "error", error: String(e), errorCode: typeof code === "string" ? code : undefined } : t,
+            t.id === id ? { ...t, sessionId, status: "ready" } : t,
           ),
         }));
+      } catch (e) {
+        // tab 還在才標 error（已關閉就無需處理）
+        if (get().tabs.some((t) => t.id === id)) {
+          // 判別碼用鴨子型別取（不用 instanceof SessionError：測試會把 ../lib/sidecar 整個 mock 掉）
+          const code = (e as { code?: unknown } | null)?.code;
+          set((s) => ({
+            tabs: s.tabs.map((t) =>
+              t.id === id ? { ...t, status: "error", error: String(e), errorCode: typeof code === "string" ? code : undefined } : t,
+            ),
+          }));
+        }
       }
+    } finally {
+      if (isPiOpen) piRouteInFlight.delete(inFlightKey);
     }
   },
 
@@ -389,6 +452,17 @@ export const useAppStore = create<AppState>((set, get) => ({
     const port = get().port;
     if (port == null) return;
     set({ config: await putSubscriptions(port, subs) });
+  },
+  // 失敗往上拋，由設定頁元件映射成畫面文字（判別碼在 VaultError.code）
+  saveVaultConfig: async (cfg) => {
+    const port = get().port;
+    if (port == null) return;
+    set({ config: await putVaultConfig(port, cfg) });
+  },
+  setVaultWorkspace: async (path, workspace) => {
+    const port = get().port;
+    if (port == null) return;
+    set({ config: await putVaultWorkspace(port, path, workspace) });
   },
 
   closeTab: async (tabId) => {

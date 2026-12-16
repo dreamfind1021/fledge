@@ -4,13 +4,21 @@ import { cleanup, render, screen } from "@testing-library/react";
 import { DndContext } from "@dnd-kit/core";
 import i18n from "../i18n";
 import enApp from "../locales/en/app.json";
-import { useAppStore } from "../store/useAppStore";
+import { useAppStore, type Tab } from "../store/useAppStore";
 import { Workspace } from "./Workspace";
 
 // xterm 進 jsdom 會炸（canvas/WebGL）；本檔只驗 kind 分派與傳給終端機的 props，終端機換成可辨識的替身
-vi.mock("./Terminal", () => ({
-  Terminal: ({ zoomable }: { zoomable?: boolean }) => <div data-testid="terminal" data-zoomable={String(zoomable === true)} />,
-}));
+const mounts = vi.hoisted(() => ({ n: 0 }));
+vi.mock("./Terminal", async () => {
+  const { useEffect } = await vi.importActual<typeof import("react")>("react");
+  return {
+    Terminal: ({ zoomable, isVault, isEnded }: { zoomable?: boolean; isVault?: boolean; isEnded?: boolean }) => {
+      useEffect(() => { mounts.n += 1; }, []);   // 掛載次數：Task 8 驗「狀態變了不重掛」
+      return <div data-testid="terminal" data-zoomable={String(zoomable === true)}
+        data-vault={String(!!isVault)} data-ended={String(!!isEnded)} />;
+    },
+  };
+});
 vi.mock("../lib/sidecar", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../lib/sidecar")>()),
   fetchTasksOverview: () => Promise.resolve({ projects: [], permission_error: false }),
@@ -99,5 +107,20 @@ describe("Workspace 的終端機", () => {
       </DndContext>,
     );
     expect(screen.getByTestId("terminal").dataset.zoomable).toBe("true");
+  });
+});
+
+describe("保險室分頁把 isVault 傳給終端機（計劃審查第 4 條）", () => {
+  const piTab = (vault: boolean): Tab => ({ id: "v", projectPath: "", account: "work", title: "fledge", sessionId: "s1",
+    status: "ready", kind: "claude", agent: "pi", ...(vault ? { vault: { sessionId: "s-1", workspace: "proj-a" } } : {}) });
+  afterEach(cleanup);
+  it("分頁活著（ready）時就傳：保險室是 true、普通 Pi 是 false", () => {
+    useAppStore.setState({ port: 1234, projects: [], config: null, activeTabId: "v", tabs: [piTab(true)] });
+    const ui = render(<DndContext><Workspace /></DndContext>);
+    expect(screen.getByTestId("terminal").dataset.vault).toBe("true");
+    ui.unmount();
+    useAppStore.setState({ tabs: [piTab(false)] });
+    render(<DndContext><Workspace /></DndContext>);
+    expect(screen.getByTestId("terminal").dataset.vault).toBe("false");
   });
 });

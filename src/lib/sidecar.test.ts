@@ -101,7 +101,12 @@ describe("auth token", () => {
     await m.fetchTemplates(1);
     await m.templatesPlan(1, "project-starter", "/p");
     await m.templatesDeploy(1, "project-starter", "/p");
-    expect(seen.length).toBeGreaterThanOrEqual(25);
+    await m.fetchPiRoute(1, "/p");
+    await m.fetchWorkspaceSuggestion(1, "/p");
+    await m.putVaultConfig(1, { enabled: false, repo: "", python: "", localai_home: "" });
+    await m.putVaultWorkspace(1, "/p", "x");
+    await m.fetchPanelPaths(1);
+    expect(seen.length).toBeGreaterThanOrEqual(30);
     for (const h of seen) expect(h["X-Fledge-Token"]).toBe("tok");
     setAuthToken(null);
   });
@@ -125,6 +130,18 @@ describe("createSession kind", () => {
     await m.createSession(1234, { path: "/x", account: "work", kind: "terminal" });
     expect(bodies[0]).toEqual({ path: "/x", account: "work", kind: "claude" });
     expect(bodies[1]).toEqual({ path: "/x", account: "work", kind: "terminal" });
+  });
+
+  it("piRoute：normal 只送 pi_route；vault 另送 session 與工作區", async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    stubFetch(bodies);
+    const m = await import("./sidecar");
+    await m.createSession(1234, { path: "/x", account: "work", agent: "pi", piRoute: { route: "normal" } });
+    await m.createSession(1234, { path: "/x", account: "work", agent: "pi",
+      piRoute: { route: "vault", session_id: null, workspace: "proj-a" } });
+    expect(bodies[0]).toEqual({ path: "/x", account: "work", kind: "claude", agent: "pi", pi_route: "normal" });
+    expect(bodies[1]).toEqual({ path: "/x", account: "work", kind: "claude", agent: "pi", pi_route: "vault",
+      pi_session_id: null, pi_workspace: "proj-a" });
   });
 
   // 安全不變式（spec §5）：安裝命令只能由後端以 install_id 查 TOOL_SPECS 取得。
@@ -659,5 +676,46 @@ describe("updateTask / deleteTask", () => {
     await expect(deleteTask(1, "/p", "a.md", "f")).rejects.toBeInstanceOf(TaskConflictError);
     vi.stubGlobal("fetch", vi.fn(async () => ({ ok: false, status: 500 }) as unknown as Response));
     await expect(updateTask(1, "/p", "a.md", "todo", "f")).rejects.not.toBeInstanceOf(TaskConflictError);
+  });
+});
+
+describe("保險室端點", () => {
+  const stubResp = (status: number, json: unknown) =>
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: status < 400, status, json: async () => json }) as unknown as Response));
+
+  it("fetchPiRoute 200 回原物件", async () => {
+    const route = { route: "vault", session_id: "s-1", workspace: "p" };
+    stubResp(200, route);
+    const m = await import("./sidecar");
+    expect(await m.fetchPiRoute(1, "/p")).toEqual(route);
+  });
+  it("fetchPiRoute 400 → SessionError 帶判別碼與狀態，判別碼不進 message", async () => {
+    stubResp(400, { error: "workspace_unset" });
+    const m = await import("./sidecar");
+    const err = await m.fetchPiRoute(1, "/p").catch((e) => e);
+    expect(err).toBeInstanceOf(m.SessionError);
+    expect([err.code, err.status]).toEqual(["workspace_unset", 400]);
+    expect(err.message).toBe("fetchPiRoute failed: 400");
+  });
+  it("fetchWorkspaceSuggestion：200 回建議；非 2xx 回 null", async () => {
+    const m = await import("./sidecar");
+    stubResp(200, { suggestion: "proj-a" });
+    expect(await m.fetchWorkspaceSuggestion(1, "/p")).toBe("proj-a");
+    stubResp(500, {});
+    expect(await m.fetchWorkspaceSuggestion(1, "/p")).toBeNull();
+  });
+  it("putVaultWorkspace 400 → VaultError 帶判別碼，message 不含它", async () => {
+    stubResp(400, { error: "workspace_taken" });
+    const m = await import("./sidecar");
+    const err = await m.putVaultWorkspace(1, "/p", "x").catch((e) => e);
+    expect(err).toBeInstanceOf(m.VaultError);
+    expect(err.code).toBe("workspace_taken");
+    expect(err.message).not.toContain("workspace_taken");
+  });
+  it("fetchPanelPaths 404 → code panel_not_found", async () => {
+    stubResp(404, { error: "panel_not_found" });
+    const m = await import("./sidecar");
+    const err = await m.fetchPanelPaths(1).catch((e) => e);
+    expect([err.code, err.status]).toEqual(["panel_not_found", 404]);
   });
 });

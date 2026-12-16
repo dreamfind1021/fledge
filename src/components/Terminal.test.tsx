@@ -13,6 +13,9 @@ const h = vi.hoisted(() => ({
   log: [] as string[],
   terms: [] as Array<{ options: { fontSize?: number }; textarea: HTMLTextAreaElement | null }>,
   resize: vi.fn(),
+  links: vi.fn((..._args: unknown[]) => ({ dispose() {} })),
+  openUrl: vi.fn(() => Promise.resolve()),
+  reveal: vi.fn(() => Promise.resolve()),
 }));
 
 vi.mock("@xterm/xterm", () => ({
@@ -44,7 +47,7 @@ vi.mock("@xterm/xterm", () => ({
       this.element.appendChild(helpers);
       parent.appendChild(this.element);
     }
-    registerLinkProvider() { return { dispose() {} }; }
+    registerLinkProvider(...a: unknown[]) { return h.links(...a); }
     onData() { return { dispose() {} }; }
     write(_data: unknown, cb?: () => void) { cb?.(); }
     refresh() {}
@@ -67,7 +70,7 @@ vi.mock("@xterm/addon-webgl", () => ({ WebglAddon: class { onContextLoss() {} di
 vi.mock("../lib/sidecar", () => ({ resizeSession: h.resize, wsUrl: () => "ws://test" }));
 vi.mock("@tauri-apps/api/webview", () => ({ getCurrentWebview: () => ({ onDragDropEvent: () => Promise.resolve(() => {}) }) }));
 vi.mock("@tauri-apps/plugin-clipboard-manager", () => ({ readText: () => Promise.resolve(""), writeText: () => Promise.resolve() }));
-vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: () => Promise.resolve(), revealItemInDir: () => Promise.resolve() }));
+vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: h.openUrl, revealItemInDir: h.reveal }));
 vi.mock("@tauri-apps/api/path", () => ({ homeDir: () => Promise.resolve("/Users/test") }));
 
 class FakeWebSocket {
@@ -110,6 +113,9 @@ beforeEach(() => {
   h.log.length = 0;
   h.terms.length = 0;
   h.resize.mockClear();
+  h.links.mockClear();
+  h.openUrl.mockClear();
+  h.reveal.mockClear();
   applyTermFontAction("reset");   // 字級是模組層狀態、跨測試留著：每條從 13 開始
 });
 afterEach(() => {
@@ -244,5 +250,23 @@ describe("Terminal 的字級", () => {
     act(() => { window.dispatchEvent(new Event("focus")); });
     act(() => flushRaf());
     expect(ghost(container).style.display).toBe("block");
+  });
+});
+
+describe("保險室分頁不開連結（設計 §6.5、計劃審查第 4 條）", () => {
+  it("isVault：不註冊連結；內建超連結交給什麼都不做的 linkHandler，opener 一次都沒被叫", () => {
+    render(<Terminal port={1} sessionId="s1" tabId="t1" isActive isVault />);
+    expect(h.links).not.toHaveBeenCalled();
+    const handler = (term().options as Record<string, unknown>).linkHandler as
+      { activate: (e: MouseEvent, uri: string) => void } | undefined;
+    expect(handler).toBeDefined();
+    handler!.activate(new MouseEvent("click"), "https://example.com/?q=x");
+    expect(h.openUrl).not.toHaveBeenCalled();
+    expect(h.reveal).not.toHaveBeenCalled();
+  });
+  it("一般分頁照舊註冊連結、不另給 linkHandler", () => {
+    render(<Terminal port={1} sessionId="s2" tabId="t2" isActive />);
+    expect(h.links).toHaveBeenCalledTimes(1);
+    expect((term().options as Record<string, unknown>).linkHandler).toBeUndefined();
   });
 });

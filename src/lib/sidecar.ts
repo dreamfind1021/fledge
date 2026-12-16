@@ -161,7 +161,12 @@ export interface CreateSessionOptions {
    *  spec §2.7）。與 `restoreBundle` **二擇一**，兩者都給後端回 400。 */
   restoreBundlePath?: string;
   restoreDest?: string;                 // kind=restore 選填；未給＝後端算的預設展開位置
+  /** Pi 分頁開之前先問路的結果；有給才送 `pi_route`（vault 另送 session 與工作區），後端會再判斷一次 */
+  piRoute?: PiRoute;
 }
+
+/** 問路的結果：普通 Pi，或經地端 AI 工作站開的保險室 Pi（`session_id` 為 null＝還沒有可接續的對話） */
+export type PiRoute = { route: "normal" } | { route: "vault"; session_id: string | null; workspace: string };
 
 /** 建立 session 失敗。`code` 是後端的英文判別碼（400 才有），呼叫端據此映射 i18n 字串。
  *
@@ -169,8 +174,8 @@ export interface CreateSessionOptions {
  * `Workspace` 直接顯示給使用者——寫進 message 等於讓判別碼繞過 i18n 映射出現在畫面上
  * （CLAUDE.md §4.6.13 / spec-b4 §5）。message 因此維持既有的 `createSession failed: <status>`。 */
 export class SessionError extends Error {
-  constructor(public readonly code: string | null, public readonly status: number) {
-    super(`createSession failed: ${status}`);
+  constructor(public readonly code: string | null, public readonly status: number, label = "createSession") {
+    super(`${label} failed: ${status}`);
     this.name = "SessionError";
   }
 }
@@ -195,7 +200,7 @@ async function readErrorPayload(
 
 export async function createSession(port: number, opts: CreateSessionOptions): Promise<string> {
   const { path, account, kind = "claude", agent, installId, loginTarget, backupMode,
-          restoreBundle, restoreBundlePath, restoreDest } = opts;
+          restoreBundle, restoreBundlePath, restoreDest, piRoute } = opts;
   // 安全不變式（spec §5）：body 只放 allowlist key（install_id），永遠不含命令字串。
   // 未給的欄位一律不放進 body——後端 extra="forbid" 只擋未知欄位，但少送等於用後端預設，
   // 也讓「安裝不帶 account」這件事在 wire 上看得出來。
@@ -208,6 +213,13 @@ export async function createSession(port: number, opts: CreateSessionOptions): P
   if (restoreBundle !== undefined) body.restore_bundle = restoreBundle;
   if (restoreBundlePath !== undefined) body.restore_bundle_path = restoreBundlePath;
   if (restoreDest !== undefined) body.restore_dest = restoreDest;
+  if (piRoute !== undefined) {
+    body.pi_route = piRoute.route;
+    if (piRoute.route === "vault") {
+      body.pi_session_id = piRoute.session_id;
+      body.pi_workspace = piRoute.workspace;
+    }
+  }
 
   const resp = await fetch(`${base(port)}/api/sessions`, {
     method: "POST",
@@ -493,7 +505,7 @@ export interface AppConfigData {
   roots: { path: string; default_account: string }[];
   accounts: Record<string, { config_dir: string; label: string }>;
   manual_projects: { path: string; account: string }[];
-  project_overrides: Record<string, { account: string }>;
+  project_overrides: Record<string, { account?: string; vault_workspace?: string }>;
   ui: { theme: string };
   // 後端 to_dict 總是回傳；標選用是為相容舊前端快取（無此欄視為未設），讀取端一律 ?? "" 兜底
   kms_root?: string;  // KMS（Obsidian 知識庫）根目錄，raw 含 ~；未設為空字串
@@ -503,6 +515,8 @@ export interface AppConfigData {
   // 其他 config write 不帶 → 寫入後此欄位為 undefined 屬正常；只在 App 啟動讀一次決定是否進
   // onboarding，之後改用獨立的 showOnboarding state，勿用於 render gate（Codex F-7）。
   is_first_run?: boolean;
+  /** 保險室 Pi 的設定；形狀不可信，一律經 `readVaultConfig` 讀 */
+  vault?: unknown;
 }
 
 export async function fetchConfig(port: number): Promise<AppConfigData> {
@@ -1329,3 +1343,59 @@ export async function updateTasksNote(port: number, project: string, content: st
   if (!resp.ok) throw new Error(`updateTasksNote failed: ${resp.status}`);
   return (await resp.json()) as TasksNote;
 }
+
+/** 開 Pi 分頁前問路（後端每次現查、不快取）。非 2xx 帶判別碼丟 `SessionError`，由呼叫端映射成錯誤分頁 */
+export async function fetchPiRoute(port: number, path: string): Promise<PiRoute> {
+  const resp = await fetch(`${base(port)}/api/pi/route`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...authHeaders() },
+    body: JSON.stringify({ path }),
+  });
+  if (!resp.ok) throw new SessionError(await readErrorCode(resp), resp.status, "fetchPiRoute");
+  return (await resp.json()) as PiRoute;
+}
+
+/** 工作區名稱的建議值，只是設定對話框的預填：任何失敗都當沒有建議（null），不打斷使用者 */
+export async function fetchWorkspaceSuggestion(port: number, path: string): Promise<string | null> {
+  const resp = await fetch(`${base(port)}/api/pi/workspace-suggestion`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...authHeaders() },
+    body: JSON.stringify({ path }),
+  });
+  if (!resp.ok) return null;
+  const data = await resp.json();
+  return typeof data?.suggestion === "string" ? data.suggestion : null;
+}
+
+export interface VaultConfig {
+  enabled: boolean;
+  repo: string;
+  python: string;
+  localai_home: string;
+}
+
+/** 保險室相關端點的失敗。判別碼只放欄位、不進 message（理由同 `SessionError`：畫面一律經 i18n 映射） */
+export class VaultError extends Error {
+  constructor(public readonly code: string | null, public readonly status: number) {
+    super(`vault request failed: ${status}`);
+    this.name = "VaultError";
+  }
+}
+
+async function vaultRequest<T>(port: number, path: string, method: string, body?: unknown): Promise<T> {
+  const resp = await fetch(`${base(port)}${path}`, {
+    method,
+    headers: { ...(body === undefined ? {} : { "Content-Type": "application/json" }), ...authHeaders() },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+  if (!resp.ok) throw new VaultError(await readErrorCode(resp), resp.status);
+  return (await resp.json()) as T;
+}
+
+export const putVaultConfig = (port: number, body: VaultConfig) =>
+  vaultRequest<AppConfigData>(port, "/api/config/vault", "PUT", body);
+export const putVaultWorkspace = (port: number, path: string, workspace: string) =>
+  vaultRequest<AppConfigData>(port, "/api/config/vault-workspace", "PUT", { path, workspace });
+/** 從地端 AI 工作站面板讀三個路徑，給設定頁「帶入」用 */
+export const fetchPanelPaths = (port: number) =>
+  vaultRequest<{ repo: string; python: string; localai_home: string }>(port, "/api/pi/panel-paths", "GET");
