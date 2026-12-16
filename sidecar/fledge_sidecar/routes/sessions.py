@@ -295,6 +295,9 @@ def _create_pi_session(req: CreateSessionRequest) -> dict | JSONResponse:
     finally:
         if not passed:
             _bridge.close_session(session.session_id)
+            if session.session_id in _bridge.live_ids():
+                # 只記錄、不重試：關不掉的程序要留下線索，之後才查得到
+                logger.error("保險室判斷未放行的 Pi session 關閉後仍在執行：%s", session.session_id)
     return {"session_id": session.session_id, "ws_url": f"/ws/{session.session_id}"}
 
 

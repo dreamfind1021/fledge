@@ -865,6 +865,26 @@ def test_pi_normal_is_closed_when_the_mode_flips_after_spawn(tmp_path, monkeypat
     assert sr._bridge.live_ids() == before
 
 
+def test_pi_close_that_leaves_the_session_live_is_logged(tmp_path, monkeypatch, caplog):   # Codex C2：只記錄
+    env = make_vault_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(sr.shutil, "which", lambda name: "/bin/cat")
+    before = set(sr._bridge.live_ids())
+    real_close = sr._bridge.close_session
+    monkeypatch.setattr(sr._bridge, "close_session", lambda sid: None)    # 關不掉：session 留在活著清單
+    run, _seen = _watch_live(StatusSeq("maintenance", ("sensitive", "s-1")))
+    monkeypatch.setattr(workstation_status, "run_workstation_status", run)
+    try:
+        with caplog.at_level("ERROR", logger="fledge_sidecar.routes.sessions"):
+            resp = TestClient(create_app()).post("/api/sessions", json=_pi_body(env, pi_route="normal"))
+        leaked = sr._bridge.live_ids() - before
+        assert (resp.status_code, resp.json()) == (409, {"error": "pi_route_changed"})
+        assert len(leaked) == 1
+        assert any(r.levelname == "ERROR" and next(iter(leaked)) in r.getMessage() for r in caplog.records)
+    finally:
+        for sid in sr._bridge.live_ids() - before:     # 測試自己留下的 PTY 自己收
+            real_close(sid)
+
+
 def test_pi_normal_is_closed_when_the_second_judgment_crashes(tmp_path, monkeypatch):   # 計劃審查第 1 條
     env = make_vault_env(tmp_path, monkeypatch)
     data = json.loads(env.config_path.read_text(encoding="utf-8"))

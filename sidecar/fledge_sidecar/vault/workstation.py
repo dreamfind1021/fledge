@@ -64,19 +64,22 @@ def _is_regular_file(path: str) -> bool:
 
 def validate_vault(s: VaultSettings) -> str | None:
     """依序檢查，回第一個壞欄位的判別碼；全過回 None。不展開 ~。"""
+    # NUL 會讓 os.stat 拋 ValueError（變成 500），先照欄位判別碼擋掉
     if (
-        not os.path.isabs(s.repo)
+        "\x00" in s.repo
+        or not os.path.isabs(s.repo)
         or not _is_regular_file(os.path.join(s.repo, "admin", "workstation.py"))
         or not _is_regular_file(os.path.join(s.repo, "scripts", "agent.py"))
     ):
         return "vault_repo_invalid"
     if (
-        not os.path.isabs(s.python)
+        "\x00" in s.python
+        or not os.path.isabs(s.python)
         or not _is_regular_file(s.python)
         or not os.access(s.python, os.X_OK)
     ):
         return "vault_python_invalid"
-    if s.localai_home and not os.path.isabs(s.localai_home):
+    if s.localai_home and ("\x00" in s.localai_home or not os.path.isabs(s.localai_home)):
         return "vault_localai_home_invalid"
     return None
 

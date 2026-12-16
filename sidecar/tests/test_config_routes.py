@@ -479,6 +479,13 @@ def test_put_vault_validates_only_when_enabled_and_moves_the_marker(tmp_path, mo
     assert not marker.exists()
 
 
+def test_put_vault_nul_byte_is_the_field_code_not_a_500(tmp_path, monkeypatch):   # Codex C8
+    env = make_vault_env(tmp_path, monkeypatch, vault="omit")
+    resp = TestClient(create_app()).put("/api/config/vault", json={
+        "enabled": True, "repo": str(env.repo) + "\x00x", "python": sys.executable, "localai_home": ""})
+    assert (resp.status_code, resp.json()) == (400, {"error": "vault_repo_invalid"})
+
+
 def test_put_vault_enabled_must_be_a_real_bool(tmp_path, monkeypatch):
     make_vault_env(tmp_path, monkeypatch, vault="omit")
     resp = TestClient(create_app()).put("/api/config/vault", json={"enabled": "yes"})

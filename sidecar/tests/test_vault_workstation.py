@@ -56,6 +56,13 @@ def test_validate_vault_reports_the_first_bad_field(tmp_path):
     assert validate_vault(VaultSettings(**{**good, "localai_home": "relative-home"})) == "vault_localai_home_invalid"
 
 
+def test_validate_vault_rejects_nul_bytes_with_the_field_code(tmp_path):   # Codex C8：NUL 讓 os.stat 拋 ValueError
+    good = {"enabled": True, "repo": str(_repo(tmp_path)), "python": sys.executable, "localai_home": ""}
+    assert validate_vault(VaultSettings(**{**good, "repo": good["repo"] + "\x00x"})) == "vault_repo_invalid"
+    assert validate_vault(VaultSettings(**{**good, "python": sys.executable + "\x00x"})) == "vault_python_invalid"
+    assert validate_vault(VaultSettings(**{**good, "localai_home": "/tmp/h\x00x"})) == "vault_localai_home_invalid"
+
+
 def test_symlinked_venv_python_is_valid_and_argv_keeps_the_link(tmp_path):   # Review Focus 2
     link = tmp_path / "venv" / "bin" / "python"
     link.parent.mkdir(parents=True)
