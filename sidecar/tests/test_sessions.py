@@ -1,5 +1,6 @@
 import asyncio
 import json
+import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,7 +10,14 @@ import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
+from conftest import StatusSeq, make_vault_env
+from conftest import pi_client as _pi_client
+from fledge_sidecar.api import workstation_status
+from fledge_sidecar.api.workstation_status import WorkstationStatusError
 from fledge_sidecar.app import create_app
+from fledge_sidecar.app_config import vault_marker_path
+from fledge_sidecar.routes import sessions as sr
+from fledge_sidecar.vault.workstation import SHELL_WRAPPER, panel_env, parse_vault, vault_env_remove
 
 
 @pytest.fixture(autouse=True)
@@ -811,3 +819,256 @@ def test_backup_session_spawns_with_backend_built_argv(tmp_path: Path, monkeypat
     assert captured["cwd"] == str(Path.home())
     assert captured["env_overrides"] == {}
     assert "CLAUDE_CONFIG_DIR" in captured["env_remove"]
+
+
+# ── 保險室 Pi：開分頁時再判斷、包一層、讀完緩衝區（設計 §6.4／§6.5）────────────────
+
+
+def _pi_body(env, **expected) -> dict:
+    return {"path": env.project("proj-a"), "account": "work", "agent": "pi", **expected}
+
+
+def _watch_live(seq: StatusSeq):
+    """包住 StatusSeq：每次被呼叫時記下當下活著的 session 數（證明第二次判斷在 Pi 起好之後）"""
+    seen: list[int] = []
+
+    def run(python, repo, env):
+        seen.append(len(sr._bridge.live_ids()))
+        return seq(python, repo, env)
+    return run, seen
+
+
+def test_pi_maintenance_spawns_then_judges_again(tmp_path, monkeypatch):
+    env = make_vault_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(sr.shutil, "which", lambda name: f"/opt/homebrew/bin/{name}")
+    captured = _capture_bridge_create(monkeypatch, "sess-n")
+    seq = StatusSeq("maintenance", "maintenance")
+    resp = _pi_client(monkeypatch, seq).post("/api/sessions", json=_pi_body(env, pi_route="normal"))
+    assert resp.status_code == 200
+    assert captured["command"] == ["/opt/homebrew/bin/pi"]
+    assert captured["env_overrides"] == {"PI_PROGRAM_STATUS": "1"}
+    assert len(seq.calls) == 2
+
+
+def test_pi_normal_is_closed_when_the_mode_flips_after_spawn(tmp_path, monkeypatch):   # 設計 §12 第 1 條
+    env = make_vault_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(sr.shutil, "which", lambda name: "/bin/cat")      # 真的起一個 PTY
+    before = set(sr._bridge.live_ids())
+    run, seen = _watch_live(StatusSeq("maintenance", ("sensitive", "s-1")))
+    monkeypatch.setattr(workstation_status, "run_workstation_status", run)
+    resp = TestClient(create_app()).post("/api/sessions", json=_pi_body(env, pi_route="normal"))
+    assert (resp.status_code, resp.json()) == (409, {"error": "pi_route_changed"})
+    assert seen[1] == seen[0] + 1                   # 第二次判斷時 Pi 已經起好（計劃審查第 1 條）
+    assert sr._bridge.live_ids() == before
+
+
+def test_pi_normal_is_closed_when_the_second_judgment_crashes(tmp_path, monkeypatch):   # 計劃審查第 1 條
+    env = make_vault_env(tmp_path, monkeypatch)
+    data = json.loads(env.config_path.read_text(encoding="utf-8"))
+    data["accounts"]["broken"] = None          # 掃描專案時對它 .get() 會拋 AttributeError
+    env.config_path.write_text(json.dumps(data), encoding="utf-8")
+    monkeypatch.setattr(sr.shutil, "which", lambda name: "/bin/cat")
+    before = set(sr._bridge.live_ids())
+    run, seen = _watch_live(StatusSeq("maintenance", ("sensitive", "s-1")))
+    monkeypatch.setattr(workstation_status, "run_workstation_status", run)
+    resp = TestClient(create_app(), raise_server_exceptions=False).post(
+        "/api/sessions", json=_pi_body(env, pi_route="normal"))
+    assert resp.status_code == 500
+    assert seen[1] == seen[0] + 1
+    assert sr._bridge.live_ids() == before
+
+
+def test_pi_normal_is_closed_when_the_second_judgment_fails(tmp_path, monkeypatch):
+    env = make_vault_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(sr.shutil, "which", lambda name: "/bin/cat")
+    resp = _pi_client(monkeypatch, StatusSeq("maintenance", WorkstationStatusError("x"))).post(
+        "/api/sessions", json=_pi_body(env, pi_route="normal"))
+    assert (resp.status_code, resp.json()) == (503, {"error": "mode_unknown"})
+    assert sr._bridge.live_ids() == set()
+
+
+def test_pi_switch_off_spawns_once_without_asking(tmp_path, monkeypatch):
+    env = make_vault_env(tmp_path, monkeypatch, vault="omit")
+    monkeypatch.setattr(sr.shutil, "which", lambda name: f"/opt/homebrew/bin/{name}")
+    captured = _capture_bridge_create(monkeypatch, "sess-off")
+    resp = _pi_client(monkeypatch, StatusSeq()).post("/api/sessions", json=_pi_body(env))
+    assert resp.status_code == 200 and captured["command"] == ["/opt/homebrew/bin/pi"]
+
+
+def test_pi_vault_spawns_the_wrapper_with_the_panel_env(tmp_path, monkeypatch):
+    env = make_vault_env(tmp_path, monkeypatch)
+    captured = _capture_bridge_create(monkeypatch, "sess-v")
+    resp = _pi_client(monkeypatch, StatusSeq(("sensitive", "s-1"))).post("/api/sessions", json=_pi_body(
+        env, pi_route="vault", pi_session_id="s-1", pi_workspace="proj-a"))
+    assert resp.status_code == 200
+    assert captured["command"] == [*SHELL_WRAPPER, sys.executable, "scripts/agent.py", "pi",
+                                   "--workspace", "proj-a"]
+    assert captured["cwd"] == str(env.repo)
+    vault = parse_vault(json.loads(env.config_path.read_text(encoding="utf-8"))["vault"])
+    assert captured["env_overrides"] == panel_env(vault)
+    assert captured["env_remove"] == vault_env_remove(vault)      # localai_home 空白：LOCALAI_HOME 一起剔除
+    assert "LOCALAI_HOME" not in captured["env_overrides"]
+    assert captured["project_path"] == env.project("proj-a")
+    assert "sess-v" in sr._vault_session_ids and "sess-v" not in sr._opened_session_ids
+
+
+@pytest.mark.parametrize("expected", [
+    {},                                                               # 舊版前端：當成要 normal
+    {"pi_route": "normal"},
+    {"pi_route": "vault", "pi_session_id": "s-OLD", "pi_workspace": "proj-a"},
+    {"pi_route": "vault", "pi_session_id": "s-1", "pi_workspace": "other"},
+])
+def test_pi_expected_mismatch_is_409_without_spawning(tmp_path, monkeypatch, expected):
+    env = make_vault_env(tmp_path, monkeypatch)
+    captured = _capture_bridge_create(monkeypatch, "never")
+    resp = _pi_client(monkeypatch, StatusSeq(("sensitive", "s-1"))).post(
+        "/api/sessions", json=_pi_body(env, **expected))
+    assert (resp.status_code, resp.json()) == (409, {"error": "pi_route_changed"})
+    assert captured == {}
+
+
+def test_pi_expected_vault_but_now_maintenance_is_409(tmp_path, monkeypatch):
+    env = make_vault_env(tmp_path, monkeypatch)
+    captured = _capture_bridge_create(monkeypatch, "never")
+    resp = _pi_client(monkeypatch, StatusSeq("maintenance")).post("/api/sessions", json=_pi_body(
+        env, pi_route="vault", pi_session_id="s-1", pi_workspace="proj-a"))
+    assert resp.status_code == 409 and captured == {}
+
+
+def test_pi_with_a_broken_config_never_spawns(tmp_path, monkeypatch):
+    env = make_vault_env(tmp_path, monkeypatch)
+    env.config_path.write_text("{", encoding="utf-8")
+    captured = _capture_bridge_create(monkeypatch, "never")
+    resp = _pi_client(monkeypatch, StatusSeq()).post("/api/sessions", json=_pi_body(env))
+    assert (resp.status_code, resp.json()) == (500, {"error": "config_unreadable"})
+    assert captured == {}
+
+
+def test_pi_with_a_vault_section_missing_enabled_never_spawns(tmp_path, monkeypatch):   # 計劃審查第 2 條
+    env = make_vault_env(tmp_path, monkeypatch)
+    data = json.loads(env.config_path.read_text(encoding="utf-8"))
+    del data["vault"]["enabled"]                     # 手改時刪錯一行，三個路徑還在
+    env.config_path.write_text(json.dumps(data), encoding="utf-8")
+    vault_marker_path(env.config_path).unlink()      # 這條只驗解析規則，不靠記號
+    captured = _capture_bridge_create(monkeypatch, "never")
+    client = _pi_client(monkeypatch, StatusSeq())
+    resp = client.post("/api/pi/route", json={"path": env.project("proj-a")})
+    assert (resp.status_code, resp.json()) == (500, {"error": "config_unreadable"})
+    resp = client.post("/api/sessions", json=_pi_body(env))            # 舊前端：沒帶預期結果
+    assert (resp.status_code, resp.json()) == (500, {"error": "config_unreadable"})
+    assert captured == {}
+
+
+def test_pi_after_the_config_is_rebuilt_without_the_switch_never_spawns(tmp_path, monkeypatch):   # 計劃審查第 3 條
+    env = make_vault_env(tmp_path, monkeypatch)                        # 開關打開，記號在
+    captured = _capture_bridge_create(monkeypatch, "never")
+    client = _pi_client(monkeypatch, StatusSeq())
+    env.config_path.unlink()
+    assert client.put("/api/config/subscriptions", json={"subscriptions": []}).status_code == 200
+    resp = client.post("/api/sessions", json={"path": env.project("proj-a"), "account": "default",
+                                              "agent": "pi"})        # 重建的設定檔只有內建的 default 帳號
+    assert (resp.status_code, resp.json()) == (500, {"error": "config_unreadable"})
+    assert captured == {}
+
+
+def _child_script(tmp_path: Path, body: str) -> str:
+    path = tmp_path / "child.sh"
+    path.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+    path.chmod(0o755)
+    return str(path)
+
+
+def _collect_until_close(ws, limit: float) -> tuple[bytes, dict | None, float]:
+    """有限時間內收 bytes 直到 close；逾時回 close=None，讓測試紅在斷言而不是卡住整套。"""
+    data, started = b"", time.monotonic()
+    while time.monotonic() - started < limit:
+        msg = _try_recv_message(ws, 0.5)
+        if msg is None:
+            continue
+        if msg["type"] == "websocket.close":
+            return data, msg, time.monotonic() - started
+        data += msg.get("bytes") or b""
+    return data, None, time.monotonic() - started
+
+
+def _fake_dead_vault_session(monkeypatch, sid: str, read) -> None:
+    """替身：子程序已經結束、id 在保險室集合裡，讀緩衝區交給 read（直接驗讀完緩衝區本身，不靠平台的 PTY 行為）。"""
+    monkeypatch.setattr(sr, "_vault_session_ids", {sid})
+    monkeypatch.setattr(sr._bridge, "has_session", lambda _sid: True)
+    monkeypatch.setattr(sr._bridge, "is_alive", lambda _sid: False)
+    monkeypatch.setattr(sr._bridge, "read_nonblocking", lambda _sid, *a, **k: read())
+
+
+def test_vault_drain_sends_leftover_output_before_4001(tmp_path: Path, monkeypatch):
+    _write_config(tmp_path, monkeypatch)
+    chunks = [b"TAIL-", b"MARK-7c1"]
+    _fake_dead_vault_session(monkeypatch, "fake-v", lambda: chunks.pop(0) if chunks else b"")
+    with TestClient(create_app()).websocket_connect("/ws/fake-v") as ws:
+        data, closed, _ = _collect_until_close(ws, 5.0)
+    assert closed is not None and closed["code"] == 4001
+    assert data == b"TAIL-MARK-7c1"
+
+
+def test_vault_drain_stops_at_the_time_limit_when_output_never_ends(tmp_path: Path, monkeypatch):
+    _write_config(tmp_path, monkeypatch)
+
+    def endless() -> bytes:
+        time.sleep(0.05)                # 跑在 executor thread：模擬 select 的等待，避免空轉灌爆佇列
+        return b"x"
+    _fake_dead_vault_session(monkeypatch, "fake-v", endless)
+    with TestClient(create_app()).websocket_connect("/ws/fake-v") as ws:
+        data, closed, elapsed = _collect_until_close(ws, 10.0)
+    assert closed is not None and closed["code"] == 4001
+    assert elapsed < 8                  # 上限 2 秒，留足餘裕
+    assert b"x" in data                 # 真的進了讀完緩衝區，不是直接收尾
+
+
+def test_vault_tail_reaches_the_screen_after_pause_and_resume(tmp_path: Path, monkeypatch):
+    # 守的是使用者看得到的結果（最後的輸出送到畫面、之後才 4001），不是讀完緩衝區的機制
+    _write_config(tmp_path, monkeypatch)
+    monkeypatch.setenv("FLEDGE_TEST_COMMAND", _child_script(tmp_path, "sleep 1\nprintf 'TAIL-MARK-7c1'\n"))
+    client = TestClient(create_app())
+    sid = client.post("/api/sessions", json={"path": str(tmp_path), "account": "work"}).json()["session_id"]
+    sr._vault_session_ids.add(sid)
+    with client.websocket_connect(f"/ws/{sid}") as ws:
+        ws.send_text(json.dumps({"type": "pause"}))     # 子程序印出最後一段時正好暫停中
+        time.sleep(2.0)
+        ws.send_text(json.dumps({"type": "resume"}))
+        data, closed, _ = _collect_until_close(ws, 10.0)
+    assert closed is not None and closed["code"] == 4001
+    assert b"TAIL-MARK-7c1" in data
+
+
+def test_vault_drain_is_bounded_when_a_grandchild_keeps_writing(tmp_path: Path, monkeypatch):
+    # 守的是：就算孫程序還握著終端機，4001 也在幾秒內送到（讀完緩衝區的上限由上面的替身測試守）
+    _write_config(tmp_path, monkeypatch)
+    stop = tmp_path / "stop"
+    monkeypatch.setenv("FLEDGE_TEST_COMMAND", _child_script(tmp_path, (
+        f"( trap '' HUP; while [ ! -f '{stop}' ]; do echo x; sleep 0.05; done ) &\n"
+        "sleep 0.5\nexit 0\n")))
+    client = TestClient(create_app())
+    sid = client.post("/api/sessions", json={"path": str(tmp_path), "account": "work"}).json()["session_id"]
+    sr._vault_session_ids.add(sid)
+    try:
+        with client.websocket_connect(f"/ws/{sid}") as ws:
+            started = time.monotonic()
+            closed = None
+            while time.monotonic() - started < 10:
+                msg = _try_recv_message(ws, 1.0)
+                if msg is not None and msg["type"] == "websocket.close":
+                    closed = msg
+                    break
+            assert closed is not None and closed["code"] == 4001
+            assert time.monotonic() - started < 8
+    finally:
+        stop.touch()
+
+
+def test_vault_id_is_dropped_when_the_session_closes(tmp_path: Path, monkeypatch):
+    _write_config(tmp_path, monkeypatch)
+    monkeypatch.setenv("FLEDGE_TEST_COMMAND", "cat")
+    client = TestClient(create_app())
+    sid = client.post("/api/sessions", json={"path": str(tmp_path), "account": "work"}).json()["session_id"]
+    sr._vault_session_ids.add(sid)
+    client.delete(f"/api/sessions/{sid}")
+    assert sid not in sr._vault_session_ids

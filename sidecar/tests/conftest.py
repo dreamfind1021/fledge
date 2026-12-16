@@ -5,10 +5,11 @@ import stat
 import subprocess
 import sys
 import textwrap
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
 
 
 @pytest.fixture(autouse=True)
@@ -263,3 +264,12 @@ class StatusSeq:
         if isinstance(item, str):
             return WorkstationMode(item, None)
         return WorkstationMode(item[0], item[1])
+
+
+def pi_client(monkeypatch, seq: StatusSeq) -> TestClient:
+    """注入假狀態指令的 TestClient（test_pi_routes 與 test_sessions 共用）。"""
+    from fledge_sidecar.api import workstation_status
+    from fledge_sidecar.app import create_app
+
+    monkeypatch.setattr(workstation_status, "run_workstation_status", seq)
+    return TestClient(create_app())

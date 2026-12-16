@@ -1,18 +1,9 @@
 import json
 import plistlib
 
-import pytest
-from fastapi.testclient import TestClient
-
 from conftest import StatusSeq, make_vault_env
-from fledge_sidecar.api import workstation_status
+from conftest import pi_client as _client
 from fledge_sidecar.api.workstation_status import WorkstationStatusError
-from fledge_sidecar.app import create_app
-
-
-def _client(monkeypatch, seq: StatusSeq) -> TestClient:
-    monkeypatch.setattr(workstation_status, "run_workstation_status", seq)
-    return TestClient(create_app())
 
 
 def test_route_switch_off_is_normal(tmp_path, monkeypatch):

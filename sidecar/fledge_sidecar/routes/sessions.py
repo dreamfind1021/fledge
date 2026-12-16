@@ -15,7 +15,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
 
-from fledge_sidecar.app_config import AppConfig
+from fledge_sidecar.app_config import CONFIG_READ_ERRORS, AppConfig
 from fledge_sidecar.auth import require_ws_token
 from fledge_sidecar.backup import restore
 from fledge_sidecar.backup.containment import check_backup_dir, source_roots
@@ -28,8 +28,11 @@ from fledge_sidecar.backup.script import (
 )
 from fledge_sidecar.paths import expand_and_validate, probe_dir
 from fledge_sidecar.pty_bridge import PtyBridge
+from fledge_sidecar.routes.pi import judge_error_response
 from fledge_sidecar.setup.install_specs import get_install_command
 from fledge_sidecar.usage import account_activity
+from fledge_sidecar.vault.judge import PiRoute, RouteError, judge_route
+from fledge_sidecar.vault.workstation import panel_env, vault_env_remove, vault_pi_argv
 
 logger = logging.getLogger(__name__)
 
@@ -39,9 +42,17 @@ router = APIRouter()
 # 故 session 關閉時不會誤補 orphan close 事件（活動 log 只記被歸屬的 claude session）。
 _opened_session_ids: set[str] = set()
 
+# 保險室 Pi 的 session id：子程序結束後要先把緩衝區讀完再關 WebSocket（設計 §6.5），
+# 最後印出的拒絕原因、收尾結果才送得到畫面上。一般分頁不讀。
+_vault_session_ids: set[str] = set()
+
+# 讀完緩衝區的時間上限：子程序結束後，若還有別的程序握著終端機一直寫，不設上限會永遠讀不完。
+_DRAIN_MAX_SECONDS = 2.0
+
 
 def _on_close(sess) -> None:
     """session 關閉 → 補 close 事件（live span 收尾），但僅限有 record_open 的 claude session。"""
+    _vault_session_ids.discard(sess.session_id)
     if sess.session_id in _opened_session_ids:
         _opened_session_ids.discard(sess.session_id)
         account_activity.record_close(sess.session_id, time.time())
@@ -69,6 +80,10 @@ class CreateSessionRequest(BaseModel):
     # kind=claude 時跑哪個 agent CLI。獨立欄位、不擴 kind：前端十幾處 `kind === "claude"` 的語意是
     # 「這是 AI 分頁」，與 binary 無關（spec 2026-10-29 §5.1）
     agent: Literal["claude", "pi"] = "claude"
+    # agent=pi 時畫面帶回的問路結果（設計 §6.4）；後端再判斷一次、任一欄不同就 409。舊版前端不帶＝要求 normal
+    pi_route: Literal["normal", "vault"] | None = None
+    pi_session_id: str | None = None
+    pi_workspace: str | None = None
     install_id: str | None = None   # kind=install 必填
     login_target: Literal["claude", "codex"] = "claude"  # kind=login 用
     backup_mode: Literal["list", "run"] | None = None    # kind=backup 必填
@@ -217,8 +232,76 @@ def _unattributed_session(command: list[str], project_path: str) -> dict:
     return {"session_id": session.session_id, "ws_url": f"/ws/{session.session_id}"}
 
 
+def _create_pi_session(req: CreateSessionRequest) -> dict | JSONResponse:
+    """agent=pi 的分頁：前端帶回的問路結果不可信，這裡自己再判斷一次（設計 §6.4）。
+    讀不到就不放行：嚴格讀設定、判斷出錯都不開任何 Pi。"""
+    try:
+        config = AppConfig.load_existing()
+    except CONFIG_READ_ERRORS:
+        return judge_error_response("config_unreadable")
+    # Pi 沒有帳號概念（模型在 Pi 裡用 /model 切）：帳號照常驗、wire 上照常帶（§5.8），驗證排在 agent 之前
+    if req.account not in config.accounts:
+        return JSONResponse(status_code=400, content={"error": "unknown_account"})
+    try:
+        route = judge_route(req.path)
+    except RouteError as exc:
+        return judge_error_response(exc.code)
+    expected = PiRoute(req.pi_route or "normal", req.pi_session_id, req.pi_workspace)
+    if route != expected:
+        return JSONResponse(status_code=409, content={"error": "pi_route_changed"})
+
+    if route.route == "vault":
+        # 經一層不 exec 的 shell 跑（理由見 vault/workstation.py 的 SHELL_WRAPPER），不記帳號活動
+        session = _bridge.create_session(
+            command=vault_pi_argv(route.settings, route.workspace),
+            cwd=route.settings.repo,
+            env_overrides=panel_env(route.settings),
+            env_remove=vault_env_remove(route.settings),
+            project_path=req.path,
+            account=req.account,
+        )
+        _vault_session_ids.add(session.session_id)
+        return {"session_id": session.session_id, "ws_url": f"/ws/{session.session_id}"}
+
+    command = _resolve_command("claude", agent="pi")
+    if command is None:
+        return JSONResponse(status_code=400, content={"error": "agent_not_found", "agent": req.agent})
+    # 不注入也不繼承 CLAUDE_CONFIG_DIR、不進帳號活動；PI_PROGRAM_STATUS=1 讓 Pi 不發支援查詢
+    # 就送 OSC 7501 狀態回報（xterm.js 不會回答查詢，§8）
+    session = _bridge.create_session(
+        command=command,
+        cwd=req.path,
+        env_overrides={"PI_PROGRAM_STATUS": "1"},
+        project_path=req.path,
+        account=req.account,
+        session_id=uuid.uuid4().hex,
+        env_remove=["CLAUDE_CONFIG_DIR"],
+    )
+    # 開關打開時，普通 Pi 要等程序起好之後再判斷一次才交給畫面：模式可能就在 Pi 啟動的這段時間裡
+    # 切換，起之前讀到的維護模式到程序真的存在之間有空窗，算數的是程序已經存在之後的那次判斷。
+    # 用 finally 而不是只接預期內的錯誤：判斷意外拋錯（例如設定裡某個值被手改壞）也一樣要關掉，
+    # 沒確定放行就不留著。畫面拿到 session id 才接得上 WebSocket，判斷通過前打不了任何字。
+    passed = not route.checked_mode           # 開關關著：沒有第二次判斷
+    try:
+        if route.checked_mode:
+            try:
+                again = judge_route(req.path)
+            except RouteError as exc:
+                return judge_error_response(exc.code)
+            if again != route:
+                return JSONResponse(status_code=409, content={"error": "pi_route_changed"})
+            passed = True
+    finally:
+        if not passed:
+            _bridge.close_session(session.session_id)
+    return {"session_id": session.session_id, "ws_url": f"/ws/{session.session_id}"}
+
+
 @router.post("/api/sessions")
 def create_session(req: CreateSessionRequest):
+    # Pi 分頁另走：要嚴格讀設定（寬鬆的 load() 讀不到會退回預設，被當成開關關著）
+    if req.kind == "claude" and req.agent == "pi":
+        return _create_pi_session(req)
     config = AppConfig.load()
 
     # --- kind=install：allowlist 命令、最小 env（不帶 CLAUDE_CONFIG_DIR），不歸屬 ---
@@ -266,14 +349,10 @@ def create_session(req: CreateSessionRequest):
     command = _resolve_command(req.kind, req.login_target, req.agent)
     if command is None:
         return JSONResponse(status_code=400, content={"error": "agent_not_found", "agent": req.agent})
-    # Pi 沒有帳號概念（模型在 Pi 裡用 /model 切）：帳號照常驗、wire 上照常帶（§5.8），但不注入也不繼承
-    # CLAUDE_CONFIG_DIR；PI_PROGRAM_STATUS=1 讓 Pi 不發支援查詢就送 OSC 7501 狀態回報（xterm.js 不會回答查詢，§8）
-    is_pi = req.kind == "claude" and req.agent == "pi"
-    env_overrides = {"PI_PROGRAM_STATUS": "1"} if is_pi \
-        else {"CLAUDE_CONFIG_DIR": str(Path(config_dir).expanduser())}
+    env_overrides = {"CLAUDE_CONFIG_DIR": str(Path(config_dir).expanduser())}
 
     session_id = uuid.uuid4().hex
-    attributed = req.kind == "claude" and not is_pi   # 帳號活動只記 claude agent（Pi 不屬於任何帳號）
+    attributed = req.kind == "claude"              # 帳號活動只記 claude agent（Pi 在上面另走、不屬於任何帳號）
     if attributed:                                 # spawn 前記 open（消除 claude 先吐 usage 的競態）
         account_activity.record_open(req.path, req.account, session_id, time.time())
         _opened_session_ids.add(session_id)        # 標記為被歸屬，on_close 才會補 close
@@ -287,7 +366,6 @@ def create_session(req: CreateSessionRequest):
             project_path=req.path,
             account=req.account,
             session_id=session_id,
-            env_remove=["CLAUDE_CONFIG_DIR"] if is_pi else None,
         )
     except Exception:                              # spawn 失敗 → 補 close（不留 phantom live span）
         if attributed:
@@ -339,6 +417,17 @@ async def session_ws(websocket: WebSocket, session_id: str):
                 continue
             data = await loop.run_in_executor(None, _bridge.read_nonblocking, session_id)
             if data:
+                await websocket.send_bytes(data)
+        # 保險室分頁：子程序結束後再把緩衝區剩下的讀完才收尾（設計 §6.5），最後印的話才不會漏送。
+        # 這是防禦：在目前測過的平台上，子程序要等輸出被讀走才真正結束，上面的迴圈已經先把尾巴送完；
+        # 留著是為了萬一這個前提不成立時，最後的輸出不會遺失。不看 flow_gate（子程序已結束，剩下的量有限）；
+        # 還握著終端機的其他程序可能一直寫，所以讀到空或超過時間上限就停。
+        if session_id in _vault_session_ids:
+            deadline = time.monotonic() + _DRAIN_MAX_SECONDS
+            while time.monotonic() < deadline:
+                data = await loop.run_in_executor(None, _bridge.read_nonblocking, session_id)
+                if not data:
+                    break
                 await websocket.send_bytes(data)
 
     async def pump_ws_to_pty():
