@@ -6,20 +6,12 @@ from pathlib import Path
 
 import pytest
 
+from conftest import make_fake_workstation_repo as _repo
 from fledge_sidecar.pty_bridge import PtyBridge
 from fledge_sidecar.vault.workstation import (
     PANEL_PATH, SHELL_WRAPPER, VaultSettings, panel_env, parse_vault, read_panel_paths,
     validate_vault, vault_env_remove, vault_pi_argv,
 )
-
-
-def _repo(base: Path) -> Path:
-    repo = base / "lw"
-    (repo / "admin").mkdir(parents=True)
-    (repo / "scripts").mkdir()
-    (repo / "admin" / "workstation.py").write_text("")
-    (repo / "scripts" / "agent.py").write_text("")
-    return repo
 
 
 def test_parse_vault_empty_means_off():

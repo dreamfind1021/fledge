@@ -5,6 +5,7 @@ import stat
 import subprocess
 import sys
 import textwrap
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
@@ -188,3 +189,77 @@ def spawn_install_until_barrier(tmp_path: Path, src: Path, tgt: Path,
     finally:
         os.close(fd)
     return proc
+
+
+def make_fake_workstation_repo(base: Path) -> Path:
+    """造一個假的地端工作站 repo（只有兩個空檔，驗路徑用）。
+
+    test_vault_workstation 與 make_vault_env 共用。"""
+    repo = base / "lw"
+    (repo / "admin").mkdir(parents=True)
+    (repo / "scripts").mkdir()
+    (repo / "admin" / "workstation.py").write_text("")
+    (repo / "scripts" / "agent.py").write_text("")
+    return repo
+
+
+@dataclass
+class VaultEnv:
+    root: Path
+    repo: Path
+    config_path: Path
+
+    def project(self, name: str) -> str:
+        return str((self.root / name).resolve())
+
+
+def make_vault_env(tmp_path, monkeypatch, *, projects=("proj-a",), vault="on",
+                   overrides=None) -> VaultEnv:
+    """保險室判斷／路由測試共用：tmp 裡的設定檔、專案根目錄與假工作站 repo。
+
+    vault="on" 寫入開關並建記號檔（同真的打開開關）；"omit" 不寫這個鍵；
+    其他值原樣寫進去（含 None → null）。"""
+    from fledge_sidecar.app_config import vault_marker_path
+
+    root = tmp_path / "root"
+    for name in projects:
+        (root / name).mkdir(parents=True)
+    if not projects:
+        root.mkdir(parents=True)
+    repo = make_fake_workstation_repo(tmp_path)
+    config_path = tmp_path / "config.json"
+    data = {
+        "accounts": {"work": {"config_dir": str(tmp_path / "fake-claude"), "label": ""}},
+        "roots": [{"path": str(root), "default_account": "work"}],
+        "project_overrides": overrides or {},
+    }
+    if vault == "on":
+        data["vault"] = {"enabled": True, "repo": str(repo), "python": sys.executable,
+                         "localai_home": ""}
+        vault_marker_path(config_path).touch()
+    elif vault != "omit":
+        data["vault"] = vault
+    config_path.write_text(json.dumps(data), encoding="utf-8")
+    monkeypatch.setenv("FLEDGE_CONFIG_PATH", str(config_path))
+    return VaultEnv(root=root, repo=repo, config_path=config_path)
+
+
+class StatusSeq:
+    """依序回答狀態指令的假 runner；取完還被呼叫就失敗。"""
+
+    def __init__(self, *items):
+        self._items = list(items)
+        self.calls: list[tuple[str, str, dict]] = []
+
+    def __call__(self, python, repo, env):
+        from fledge_sidecar.api.workstation_status import WorkstationMode
+
+        self.calls.append((python, repo, dict(env)))
+        if not self._items:
+            raise AssertionError("多呼叫了狀態指令")
+        item = self._items.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        if isinstance(item, str):
+            return WorkstationMode(item, None)
+        return WorkstationMode(item[0], item[1])
