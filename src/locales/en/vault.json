@@ -1,6 +1,6 @@
 {
   "errors": {
-    "config_unreadable": "Couldn't read Fledge's settings, or the vault switch record doesn't match, so Pi wasn't opened. Go to Settings → \"Setup & backup\" and save \"Use the vault in Fledge\" again; if that doesn't help, restart Fledge.",
+    "config_unreadable": "Couldn't read Fledge's settings, or the vault switch record doesn't match, so Pi wasn't opened. Go to Settings → \"Setup & backup\": if you use the vault, check \"Use the vault in Fledge\" and then save; if not, just save. If that doesn't help, restart Fledge.",
     "vault_config_invalid": "The \"Use the vault in Fledge\" settings are incomplete or a path is wrong, so Pi wasn't opened. Check them in Settings → \"Setup & backup\".",
     "mode_unknown": "Couldn't read the local AI workstation's current mode, so Pi wasn't opened.",
     "workspace_unset": "This project has no vault workspace name yet: right-click the project → \"Set vault workspace…\"",
