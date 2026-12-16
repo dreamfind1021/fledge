@@ -51,6 +51,7 @@ let bootstrapInFlight: Promise<BootstrapResult | null> | null = null;
 // Pi 開分頁前的問路正在進行的 key（專案＋帳號）。問路要約一秒，期間分頁還沒建出來、去重看不到，
 // 連按兩下就會各自問路、各自起一個保險室 agent；已在裡面就直接放掉第二次點擊。
 const piRouteInFlight = new Set<string>();
+const piInFlightKey = (projectPath: string, account: string) => `${projectPath}\u0000${account}`;
 
 export interface BootstrapResult {
   firstRun: boolean;
@@ -229,7 +230,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const isPiOpen = kind === "claude" && agent === "pi";
     // Pi 開分頁先問路（保險室開關開著時可能走地端工作站）。從問路到 session 建好都算進行中：
     // 問路要約一秒、分頁還沒建出來，去重看不到它，連按兩下會各自問路、各自起一個保險室 agent。
-    const inFlightKey = `${project.path}\u0000${account}`;
+    const inFlightKey = piInFlightKey(project.path, account);
     if (isPiOpen) {
       if (piRouteInFlight.has(inFlightKey)) return;
       piRouteInFlight.add(inFlightKey);
@@ -536,6 +537,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (tab.kind === "dashboard" || tab.kind === "memory" || tab.kind === "tasks") return; // 純前端 tab，無 session 無法重啟
     const project = get().projects.find((p) => p.path === tab.projectPath);
     if (!project) return; // 專案已不在清單（root/manual 被移除）→ 不動，避免無聲銷毀 ended tab
+    // Pi 同專案同帳號已有一個正在開：後面的 openTab 會被擋下，若先關了這個分頁就沒有替代品
+    // （保險室分頁還會丟掉留著的最後畫面）。分頁原樣留著，使用者稍後可再按重啟。
+    if (tab.kind === "claude" && tab.agent === "pi" && piRouteInFlight.has(piInFlightKey(tab.projectPath, tab.account))) return;
     await get().closeTab(tabId);
     // forceNew=true：允許同專案多 claude 視窗後，重啟須建自己的新 session，
     // 否則去重會誤聚焦到同專案兄弟分頁而非重開本分頁。

@@ -520,6 +520,34 @@ describe("useAppStore", () => {
       expect(sidecar.fetchPiRoute).toHaveBeenCalledWith(1234, "/p/pa");
     });
 
+    it("有同專案同帳號的 Pi 正在開時，重啟已結束的 Pi 分頁：分頁留著、不關 session", async () => {
+      useAppStore.setState({ projects: [proj("/p/pa")], tabs: [{ id: "old", projectPath: "/p/pa", account: "work", title: "pa",
+        sessionId: "so", status: "ended", kind: "claude", agent: "pi", vault: { sessionId: "s-1", workspace: "pa" } }] });
+      let resolveRoute!: (r: sidecar.PiRoute) => void;
+      vi.mocked(sidecar.fetchPiRoute).mockReturnValue(new Promise((r) => { resolveRoute = r; }));
+      vi.mocked(sidecar.createSession).mockResolvedValue("v");
+      vi.mocked(sidecar.closeSession).mockResolvedValue();
+      const opening = openPi();
+      await useAppStore.getState().restartTab("old");
+      resolveRoute({ route: "normal" });
+      await opening;
+      expect(useAppStore.getState().tabs.some((t) => t.id === "old")).toBe(true);
+      expect(sidecar.closeSession).not.toHaveBeenCalled();
+    });
+
+    it("session_id 為 null 的保險室：問路回來後 createSession 還沒完成時再按，不會多開一個", async () => {
+      vi.mocked(sidecar.fetchPiRoute).mockResolvedValue({ route: "vault", session_id: null, workspace: "pa" });
+      let resolveCreate!: (s: string) => void;
+      vi.mocked(sidecar.createSession).mockReturnValue(new Promise<string>((r) => { resolveCreate = r; }));
+      const a = openPi();
+      await vi.waitFor(() => expect(sidecar.createSession).toHaveBeenCalledTimes(1));
+      await openPi();
+      resolveCreate("v");
+      await a;
+      expect(sidecar.createSession).toHaveBeenCalledTimes(1);
+      expect(useAppStore.getState().tabs).toHaveLength(1);
+    });
+
     it("saveVaultConfig／setVaultWorkspace 成功就換掉 config", async () => {
       const cfg = { version: 1, roots: [], accounts: {}, manual_projects: [], project_overrides: {}, ui: { theme: "dark" } };
       vi.mocked(sidecar.putVaultConfig).mockResolvedValue({ ...cfg, vault: { enabled: true } });
