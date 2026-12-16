@@ -158,3 +158,21 @@ _Avoid_: 覆寫、硬編碼（後者暗示沒有理由）
 **未收錄定價（missing pricing）**:
 模型名不在定價表內的狀態，該筆用量計 0 並在面板標示。這是刻意的：寧可標示不完整，也不用近似價默默算錯。
 _Avoid_: 查無定價（讀起來像故障）、低估（那些 token 是算 0，不是算少）
+
+### 地端 AI 工作站
+
+**保險室（vault）**:
+地端 AI 工作站的敏感處理模式。Fledge 只經 `status --json` 問它現在是不是在保險室裡，不讀保險室裡的內容。
+_Avoid_: 安全模式、沙箱模式
+
+**保險室 Pi（vault Pi）**:
+經地端 AI 工作站開的 Pi（`scripts/agent.py pi --workspace`），它能碰什麼、接哪個模型由工作站決定。與「普通 Pi」（直接跑 `pi` 執行檔）相對。
+_Avoid_: 安全 Pi、沙箱 Pi
+
+**工作區（vault workspace）**:
+保險室 Pi 用的工作區名稱，規則 `[a-z0-9][a-z0-9-]{0,31}`；從專案資料夾名自動轉、或使用者手動取（存在 `project_overrides[路徑].vault_workspace`）。**不是專案資料夾**：保險室 Pi 看不到專案的檔。
+_Avoid_: 專案、workspace folder
+
+**問路（Pi route）**:
+按 Pi 時後端判斷該開普通或保險室 Pi 的那一步；開分頁時再判斷一次，兩次不同就拒絕（`pi_route_changed`）。
+_Avoid_: 偵測模式（它不持續偵測，只在按下時問）
