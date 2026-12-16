@@ -143,6 +143,23 @@ describe("保險室分頁的保留畫面與錯誤文案", () => {
     expect(screen.queryByText(enVault.ended.restart)).not.toBeNull();
   });
 
+  // 結束列不能蓋住留著的最後畫面：它和終端機那一格是同一層的前後兄弟，不在終端機那格裡面。
+  // jsdom 不算版面，這裡驗結構；格子與結束列的 CSS 由 shell.style.test.ts 驗
+  it("結束列排在終端機那一格的後面（同一層），終端機那一格從 ready 起就在", () => {
+    useAppStore.setState({ port: 1234, projects: [], config: null, activeTabId: "v", tabs: [vaultTab("ready")] });
+    render(<DndContext><Workspace /></DndContext>);
+    const slot = screen.getByTestId("terminal").parentElement as HTMLElement;
+    expect(slot.className).toBe("ws-term-slot");
+    expect(screen.queryByText(enVault.ended.hint)).toBeNull();
+    const column = slot.parentElement as HTMLElement;
+    expect([column.style.display, column.style.flexDirection]).toEqual(["flex", "column"]);
+    act(() => useAppStore.getState().setTabStatus("v", "ended"));
+    expect(screen.getByTestId("terminal").parentElement).toBe(slot);
+    const bar = screen.queryByText(enVault.ended.hint)?.parentElement as HTMLElement;
+    expect(slot.contains(bar)).toBe(false);
+    expect(slot.nextElementSibling).toBe(bar);
+  });
+
   it("普通 Pi 分頁結束、或保險室分頁沒有 sessionId（sidecar 重啟）：照舊的結束畫面", () => {
     useAppStore.setState({ port: 1234, projects: [], config: null, activeTabId: "v", tabs: [vaultTab("ended", null)] });
     const ui = render(<DndContext><Workspace /></DndContext>);

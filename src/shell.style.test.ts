@@ -74,6 +74,15 @@ describe("外殼：側欄浮起、主區與分頁列（spec §2.2、S1–S4、S7
     expect(stripComments(readCss("/src/components/Sidebar.css"))).not.toContain(".sidebar-openbtn--ghost");
   });
 
+  // 保險室分頁結束後留著最後畫面（設計 §6.5）：提示列疊在畫面上會蓋掉最後兩三行，所以排在終端機下面。
+  // 外層是直向 flex（Workspace.tsx 的 inline style），終端機放在 flex:1／min-height:0 的格子裡；提示列不絕對定位、不被擠扁
+  it("保險室結束提示列排在終端機下面，不疊在畫面上", () => {
+    expect(hasDecl(workspace, ".ws-ended-bar", "position")).toBe(false);
+    expect(lastDecl(workspace, ".ws-ended-bar", "flex-shrink")).toBe("0");
+    expect(lastDecl(workspace, ".ws-term-slot", "flex")).toBe("1");
+    expect(lastDecl(workspace, ".ws-term-slot", "min-height")).toBe("0");
+  });
+
   it("分頁列：左邊留白 0、選中分頁只靠琥珀底、分頁之間沒有分隔線", () => {
     expect(decl(tabbar, ".workspace .tabbar", "padding")).toBe("8px 12px 0 0");
     expect(decl(tabbar, ".workspace .tabbar-tab.is-active", "border")).toBe("1px solid transparent");
@@ -123,6 +132,8 @@ describe("浮層拿掉外框（spec G4、G6、S5、S8）", () => {
       ["「取消」文字（滑過）", "/src/App.css", ".confirm-btn-ghost", ".confirm-btn-ghost:hover"],
       ["「相關」浮鈕文字（滑過）", "/src/components/RelatedFloat.css", ".rf-fab", ".rf-fab:hover"],
       ["「相關」浮鈕的數字", "/src/components/RelatedFloat.css", ".rf-n", ".rf-n"],
+      // 保險室分頁結束後的提示列：12px 的字壓在混了一點琥珀的終端機底上，混太多深色主題就掉到 4.5 以下
+      ["保險室結束提示列的字", "/src/components/Workspace.css", ".ws-ended-bar", ".ws-ended-bar"],
     ])("%s 對背景至少 4.5:1", (_label, path, fgSelector, bgSelector) => {
       const { paintToken, paintColor } = cssRules(baseOf(path), theme);
       expect(worst(token(paintToken(fgSelector, "color"), theme), paintColor(bgSelector, "background"))).toBeGreaterThanOrEqual(4.5);

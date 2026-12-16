@@ -107,8 +107,8 @@ function App() {
   // 從設定頁開的（重跑引導、繼續移機）才有右上角 ×；首次啟動刻意要走完（票 01 的「引導強制完成」）
   const [onboardingFrom, setOnboardingFrom] = useState<"startup" | "settings" | null>(null);
   const showOnboarding = onboardingFrom !== null;
-  // 續作（票 07）：非 null＝這次開精靈是要接續上次沒完成的移機，直接落在安裝頁並預填
   const [vaultWorkspaceTarget, setVaultWorkspaceTarget] = useState<Project | null>(null);   // 右鍵「設定保險室工作區…」的對話框
+  // 續作（票 07）：非 null＝這次開精靈是要接續上次沒完成的移機，直接落在安裝頁並預填
   const [resumeMigration, setResumeMigration] = useState<MigrationResume | null>(null);
   const closeOnboarding = () => {
     setOnboardingFrom(null);

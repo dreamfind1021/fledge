@@ -72,12 +72,18 @@
   /* font-family 繼承自 .ws-status 父元素，不重複宣告 */
 }
 
-/* 保險室分頁結束後貼在終端機區底部的提示列：不畫分隔線，用淡底浮在畫面上 */
+/* 終端機那一格：外層（Workspace.tsx 裡 left: 12 那層）是直向 flex，這格吃掉結束列以外的全部高度。
+   min-height: 0 讓它能比 xterm 的內容矮——flex 項目預設不縮到內容以下，結束列會被擠出畫面 */
+.ws-term-slot {
+  flex: 1;
+  min-height: 0;
+}
+
+/* 保險室分頁結束後的提示列：排在終端機那一格下面，不疊在留著的最後畫面上（設計 §6.5）。
+   不畫分隔線，用淡底區隔；不縮，高度由內容決定。
+   琥珀只混 8%：混到 12% 時深色主題的 --term-dim 字掉到 4.5 以下（shell.style.test.ts 守） */
 .ws-ended-bar {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   gap: 12px;
@@ -85,7 +91,7 @@
   font-family: var(--font-ui);
   font-size: 12px;
   color: var(--term-dim);
-  background: color-mix(in srgb, var(--term-bg) 88%, var(--warning));
+  background: color-mix(in srgb, var(--term-bg) 92%, var(--warning));
 }
 
 .ws-restart-btn {

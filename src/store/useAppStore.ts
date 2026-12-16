@@ -255,7 +255,9 @@ export const useAppStore = create<AppState>((set, get) => ({
           }));
           return;
         }
-        if (!forceNew) {
+        // 保險室有對得上的 session_id 時，forceNew（重啟）也要先找：同一個對話已有活著的分頁，
+        // 再開就是第二個 agent 接同一個保險室對話。普通 Pi 的 forceNew 照舊不去重
+        if (!forceNew || (route.route === "vault" && route.session_id !== null)) {
           const existing = findReusablePiTab(get().tabs, project.path, account, route);
           if (existing) {
             set((s) => ({

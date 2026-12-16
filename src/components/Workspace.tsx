@@ -70,17 +70,21 @@ export function Workspace() {
                   // 左側 inset 12px 讓終端機文字不貼著 sidebar——縫隙露出 ws-term-area 的 --term-bg。
                   // 不用外層 padding：本 div 是 absolute、會以外層 padding box 為基準填滿而蓋掉 padding，
                   // 故間距要寫在這層的 inset 上。FitAddon 依縮小後寬度自動重算欄數。
-                  <div style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 12 }}>
-                    <Terminal
-                      port={port}
-                      sessionId={t.sessionId!}
-                      tabId={t.id}
-                      isActive={t.id === activeTabId}
-                      projectPath={t.projectPath}
-                      zoomable // 工作區終端機共用一個可調字級（票 50）；設置卡的 CardTerminal 不傳
-                      isVault={t.vault != null}
-                      isEnded={t.status === "ended"}
-                    />
+                  // 直向 flex：終端機那一格（.ws-term-slot）在上、保險室的結束列在下，結束列不蓋住留著的最後畫面。
+                  // 那一格不論狀態都在（不能只在 ended 時才包），否則 ready→ended 會重掛 Terminal、畫面就沒了
+                  <div style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 12, display: "flex", flexDirection: "column" }}>
+                    <div className="ws-term-slot">
+                      <Terminal
+                        port={port}
+                        sessionId={t.sessionId!}
+                        tabId={t.id}
+                        isActive={t.id === activeTabId}
+                        projectPath={t.projectPath}
+                        zoomable // 工作區終端機共用一個可調字級（票 50）；設置卡的 CardTerminal 不傳
+                        isVault={t.vault != null}
+                        isEnded={t.status === "ended"}
+                      />
+                    </div>
                     {/* 右下懸浮「相關」：只給有 projectPath 的 session 分頁（claude／terminal）；
                         此 div 已是 position:absolute（即定位包覆塊），float 以它為錨點、不改終端機尺寸 */}
                     {(t.kind === "claude" || t.kind === "terminal") && t.projectPath && (

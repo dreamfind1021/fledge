@@ -520,6 +520,38 @@ describe("useAppStore", () => {
       expect(sidecar.fetchPiRoute).toHaveBeenCalledWith(1234, "/p/pa");
     });
 
+    // 重啟走 forceNew，但同一個保險室對話已經有活著的分頁時，再開一個就是第二個 agent 接同一個對話：聚焦那一頁
+    it("重啟保險室分頁：同一個 session_id 已有活著的保險室分頁就聚焦它，不建 session", async () => {
+      useAppStore.setState({ projects: [proj("/p/pa")], activeTabId: "old", tabs: [
+        { id: "old", projectPath: "/p/pa", account: "work", title: "pa", sessionId: "so", status: "ended",
+          kind: "claude", agent: "pi", vault: { sessionId: "s-1", workspace: "pa" } },
+        { id: "live", projectPath: "/p/pa", account: "work", title: "pa", sessionId: "sl", status: "ready",
+          kind: "claude", agent: "pi", vault: { sessionId: "s-1", workspace: "pa" } },
+      ] });
+      vi.mocked(sidecar.fetchPiRoute).mockResolvedValue(VAULT);
+      vi.mocked(sidecar.createSession).mockResolvedValue("dup");
+      vi.mocked(sidecar.closeSession).mockResolvedValue();
+      await useAppStore.getState().restartTab("old");
+      expect(sidecar.createSession).not.toHaveBeenCalled();
+      expect(useAppStore.getState().activeTabId).toBe("live");
+      expect(useAppStore.getState().tabs.map((t) => t.id)).toEqual(["live"]);
+    });
+
+    // 普通 Pi 的重啟照舊：forceNew 不去重，就算同專案還有一個活著的普通 Pi 分頁也建新的
+    it("重啟普通 Pi 分頁：問路回 normal 時照舊建新 session，不聚焦兄弟分頁", async () => {
+      useAppStore.setState({ projects: [proj("/p/pa")], activeTabId: "old", tabs: [
+        { id: "old", projectPath: "/p/pa", account: "work", title: "pa", sessionId: "so", status: "ended", kind: "claude", agent: "pi" },
+        { id: "sib", projectPath: "/p/pa", account: "work", title: "pa", sessionId: "ss", status: "ready", kind: "claude", agent: "pi" },
+      ] });
+      vi.mocked(sidecar.createSession).mockResolvedValue("n");
+      vi.mocked(sidecar.closeSession).mockResolvedValue();
+      await useAppStore.getState().restartTab("old");
+      expect(sidecar.createSession).toHaveBeenCalledTimes(1);
+      const tabs = useAppStore.getState().tabs;
+      expect(tabs).toHaveLength(2);
+      expect(useAppStore.getState().activeTabId).not.toBe("sib");
+    });
+
     it("有同專案同帳號的 Pi 正在開時，重啟已結束的 Pi 分頁：分頁留著、不關 session", async () => {
       useAppStore.setState({ projects: [proj("/p/pa")], tabs: [{ id: "old", projectPath: "/p/pa", account: "work", title: "pa",
         sessionId: "so", status: "ended", kind: "claude", agent: "pi", vault: { sessionId: "s-1", workspace: "pa" } }] });
