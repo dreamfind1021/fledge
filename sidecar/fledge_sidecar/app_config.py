@@ -73,6 +73,21 @@ def default_config_path() -> Path:
     return Path.home() / ".fledge" / "config.json"
 
 
+# 讀設定檔時代表「這份設定檔讀不出來」的例外，各端點共用：
+#   ValueError（壞 JSON／缺 accounts）、TypeError／AttributeError（容器欄位形狀畸形）、
+#   OSError（讀檔就失敗：路徑是目錄、權限被收走、I/O 錯）。
+CONFIG_READ_ERRORS = (ValueError, TypeError, AttributeError, OSError)
+
+# 保險室開關的記號檔（與設定檔同目錄的空檔）：設定檔被重建成沒有開關時，
+# 判斷靠它分辨「從來沒開過」與「開過但設定檔被換掉」。只算路徑、不碰檔案。
+VAULT_MARKER_NAME = "vault-enabled"
+
+
+def vault_marker_path(config_path: Path | None = None) -> Path:
+    # 呼叫時才算，測試改 FLEDGE_CONFIG_PATH 就跟著變
+    return (config_path or default_config_path()).with_name(VAULT_MARKER_NAME)
+
+
 class ConfigAlreadyExists(FileExistsError):
     """設定檔已存在，而且**不是同一次請求**建的（票 15）。
 
@@ -175,6 +190,7 @@ class AppConfig:
     roots: list[dict[str, str]] = field(default_factory=list)
     accounts: dict[str, dict[str, str]] = field(default_factory=dict)
     manual_projects: list[dict[str, str]] = field(default_factory=list)
+    # 每專案設定：目前有 account、vault_workspace 兩種鍵，各自獨立、可單獨存在
     project_overrides: dict[str, dict[str, str]] = field(default_factory=dict)
     ui: dict[str, Any] = field(default_factory=dict)
     subscriptions: list[dict[str, Any]] = field(default_factory=list)
@@ -187,6 +203,9 @@ class AppConfig:
     # **純記帳、不參與任何授權決策**——它只讓「已經有一份 config」這件事說得出來源，
     # 落點的授權仍然只認使用者在 targets 頁確認的那一份（spec §4.2.2）。
     created_by: dict[str, Any] = field(default_factory=dict)
+    # 保險室 Pi 的設定，原樣保留檔案裡的值、不驗形狀（同本檔取向：丟掉畸形值等於替使用者
+    # 刪資料）；判斷要不要放行時才嚴格解析。
+    vault: Any = field(default_factory=dict)
 
     @classmethod
     def load(cls, path: Path | None = None) -> AppConfig:
@@ -205,7 +224,8 @@ class AppConfig:
         任何 fallback 下都不成立：檔案不存在退整份 DEFAULT、檔案在但缺 accounts 欄位退
         DEFAULT 帳號，兩層拿到的都是 default=~/.claude。另外 exists→load 兩段式檢查有
         TOCTOU（等鎖期間檔案被刪即落入 fallback），這裡改成單次 read_text——不存在就在
-        read 這一步拋 FileNotFoundError，由呼叫端轉 config_not_initialized。"""
+        read 這一步拋 FileNotFoundError，由呼叫端轉 config_not_initialized。
+        另一個使用者是 Pi 鈕的保險室判斷：讀不到就不放行，所以同樣不能吞進預設值。"""
         path = path or default_config_path()
         data = json.loads(path.read_text(encoding="utf-8"))   # 壞 JSON → ValueError
         if not isinstance(data, dict) or not isinstance(data.get("accounts"), dict):
@@ -275,6 +295,7 @@ class AppConfig:
             backup_dir=data.get("backup_dir", "") or "",
             # 非 dict（手編壞形狀）退空：畸形的 extra 進到 install 端點會變 500
             extra=data["extra"] if isinstance(data.get("extra"), dict) else {},
+            vault=data.get("vault", {}),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -290,6 +311,7 @@ class AppConfig:
             "backup_dir": self.backup_dir,
             "extra": self.extra,
             "created_by": self.created_by,
+            "vault": self.vault,
         }
 
     def save(self) -> None:
@@ -324,10 +346,35 @@ class AppConfig:
         self.manual_projects = [m for m in self.manual_projects if m["path"] != path]
 
     def set_override(self, path: str, account: str) -> None:
-        self.project_overrides[path] = {"account": account}
+        # 只動 account 鍵：同一筆可能還帶 vault_workspace，整筆換掉會丟掉它
+        existing = self.project_overrides.get(path)
+        if isinstance(existing, dict):
+            existing["account"] = account
+        else:
+            self.project_overrides[path] = {"account": account}
 
     def clear_override(self, path: str) -> None:
-        self.project_overrides.pop(path, None)
+        existing = self.project_overrides.get(path)
+        if isinstance(existing, dict):
+            existing.pop("account", None)
+            if not existing:
+                del self.project_overrides[path]
+        else:
+            self.project_overrides.pop(path, None)
+
+    def set_vault_workspace(self, path: str, name: str | None) -> None:
+        """設定或清除專案對應的保險室工作區名稱。合法性由路由層驗，這裡只負責存。"""
+        existing = self.project_overrides.get(path)
+        if name is None:
+            if isinstance(existing, dict):
+                existing.pop("vault_workspace", None)
+                if not existing:
+                    del self.project_overrides[path]
+            return
+        if isinstance(existing, dict):
+            existing["vault_workspace"] = name
+        else:
+            self.project_overrides[path] = {"vault_workspace": name}
 
     def add_account(self, key: str, config_dir: str, label: str) -> None:
         # config_dir 存 raw（含 ~，只 trim 在路由層做）；runtime（sessions/scan）才 expanduser
@@ -346,7 +393,7 @@ class AppConfig:
         return {
             "roots": [r["path"] for r in self.roots if r["default_account"] == key],
             "manual": [m["path"] for m in self.manual_projects if m["account"] == key],
-            "overrides": [p for p, o in self.project_overrides.items() if o["account"] == key],
+            "overrides": [p for p, o in self.project_overrides.items() if isinstance(o, dict) and o.get("account") == key],
         }
 
     def remove_account(self, key: str, reassign_to: str | None = None) -> None:
@@ -359,7 +406,7 @@ class AppConfig:
                 if m["account"] == key:
                     m["account"] = reassign_to
             for o in self.project_overrides.values():
-                if o["account"] == key:
+                if isinstance(o, dict) and o.get("account") == key:
                     o["account"] = reassign_to
         self.accounts.pop(key, None)
 

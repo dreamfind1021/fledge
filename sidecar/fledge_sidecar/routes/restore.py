@@ -53,7 +53,7 @@ router = APIRouter()
 # 標準處理」是另一張票的主題（`.scratch/config-resilience/issues/01`）：在 `load()` 丟棄
 # 或改寫畸形資料會造成不可逆遺失（所有寫入端點都是 load→改一欄→save 整份覆蓋），那張票
 # 的四輪 PR-gate 正是栽在這個範圍問題上，不在這裡順手修。
-_CONFIG_UNREADABLE = (ValueError, TypeError, AttributeError, OSError)
+_CONFIG_UNREADABLE = app_config.CONFIG_READ_ERRORS
 
 
 class RestorePlanBody(BaseModel):

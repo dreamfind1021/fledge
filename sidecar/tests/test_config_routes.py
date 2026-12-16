@@ -418,3 +418,13 @@ def test_rejected_containment_is_not_written(tmp_path: Path, monkeypatch):
     client = TestClient(create_app())
     client.put("/api/config/backup-dir", json={"path": str(Path.home())})
     assert client.get("/api/config").json().get("backup_dir", "") == ""
+
+
+def test_delete_account_with_workspace_only_override_is_not_500(tmp_path: Path, monkeypatch):
+    cfg_path = _write_config(tmp_path, monkeypatch)
+    data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    data["project_overrides"] = {"/p": {"vault_workspace": "proj-a"}}
+    cfg_path.write_text(json.dumps(data), encoding="utf-8")
+    resp = TestClient(create_app()).request("DELETE", "/api/config/accounts/personal", json={})
+    assert resp.status_code == 200
+    assert resp.json()["project_overrides"] == {"/p": {"vault_workspace": "proj-a"}}

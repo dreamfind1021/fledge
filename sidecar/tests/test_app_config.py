@@ -7,6 +7,7 @@ from fledge_sidecar.app_config import (
     AppConfig,
     DEFAULT_CONFIG,
     normalize_subscription,
+    vault_marker_path,
 )
 
 
@@ -484,3 +485,65 @@ def test_created_by_roundtrips_and_tolerates_junk(tmp_path: Path):
     cfg.save()
     assert json.loads(cfg.path.read_text(encoding="utf-8"))["created_by"] == \
         {"source": "adopt-config"}
+
+
+def test_set_override_keeps_vault_workspace(tmp_path: Path):
+    cfg = _cfg(tmp_path)
+    cfg.project_overrides = {"/p": {"vault_workspace": "proj-a"}}
+    cfg.set_override("/p", "personal")
+    assert cfg.project_overrides["/p"] == {"vault_workspace": "proj-a", "account": "personal"}
+
+
+def test_clear_override_removes_only_account(tmp_path: Path):
+    cfg = _cfg(tmp_path)
+    cfg.project_overrides = {"/p": {"account": "work", "vault_workspace": "proj-a"},
+                             "/q": {"account": "work"}}
+    cfg.clear_override("/p")
+    cfg.clear_override("/q")
+    assert cfg.project_overrides == {"/p": {"vault_workspace": "proj-a"}}
+
+
+def test_account_references_and_remove_account_skip_entries_without_account(tmp_path: Path):
+    cfg = _cfg(tmp_path)
+    cfg.accounts = {"work": {"config_dir": "~/.claude", "label": ""},
+                    "personal": {"config_dir": "~/.claude-tc", "label": ""}}
+    cfg.project_overrides = {"/p": {"vault_workspace": "proj-a"}, "/q": {"account": "personal"},
+                             "/bad": "oops"}
+    assert cfg.account_references("personal")["overrides"] == ["/q"]
+    cfg.remove_account("personal", reassign_to="work")
+    assert cfg.project_overrides == {"/p": {"vault_workspace": "proj-a"},
+                                     "/q": {"account": "work"}, "/bad": "oops"}
+
+
+def test_set_vault_workspace_sets_and_clears(tmp_path: Path):
+    cfg = _cfg(tmp_path)
+    cfg.project_overrides = {"/p": {"account": "work"}}
+    cfg.set_vault_workspace("/p", "proj-a")
+    cfg.set_vault_workspace("/q", "proj-q")
+    assert cfg.project_overrides == {"/p": {"account": "work", "vault_workspace": "proj-a"},
+                                     "/q": {"vault_workspace": "proj-q"}}
+    cfg.set_vault_workspace("/p", None)
+    cfg.set_vault_workspace("/q", None)
+    assert cfg.project_overrides == {"/p": {"account": "work"}}
+
+
+def test_vault_section_is_kept_verbatim(tmp_path: Path):
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({"accounts": {"work": {"config_dir": "~/.claude"}},
+                                "vault": {"enabled": "yes"}}), encoding="utf-8")
+    cfg = AppConfig.load(path)
+    assert cfg.vault == {"enabled": "yes"}      # 判斷時才嚴格解析（Task 2 parse_vault）
+    cfg.save()
+    assert json.loads(path.read_text(encoding="utf-8"))["vault"] == {"enabled": "yes"}
+
+
+def test_vault_defaults_to_empty_when_absent(tmp_path: Path):
+    cfg = AppConfig.load(tmp_path / "config.json")
+    assert cfg.vault == {}
+    assert cfg.to_dict()["vault"] == {}
+
+
+def test_vault_marker_sits_next_to_the_config(tmp_path: Path, monkeypatch):   # 計劃審查第 3 條
+    monkeypatch.setenv("FLEDGE_CONFIG_PATH", str(tmp_path / "x" / "config.json"))
+    assert vault_marker_path() == tmp_path / "x" / "vault-enabled"
+    assert vault_marker_path(tmp_path / "c.json") == tmp_path / "vault-enabled"
