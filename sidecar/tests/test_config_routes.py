@@ -1,10 +1,13 @@
 import json
+import sys
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from conftest import make_vault_env
 from fledge_sidecar.app import create_app
+from fledge_sidecar.app_config import AppConfig, vault_marker_path
 
 
 def _write_config(tmp_path: Path, monkeypatch):
@@ -454,3 +457,43 @@ def test_put_vault_workspace_keeps_the_account(tmp_path, monkeypatch):
     client.put("/api/config/vault-workspace", json={"path": path, "workspace": "custom"})
     resp = client.put("/api/config/vault-workspace", json={"path": path, "workspace": ""})
     assert resp.json()["project_overrides"][path] == {"account": "work"}
+
+
+def test_put_vault_validates_only_when_enabled_and_moves_the_marker(tmp_path, monkeypatch):
+    env = make_vault_env(tmp_path, monkeypatch, vault="omit")
+    marker = vault_marker_path(env.config_path)
+    client = TestClient(create_app())
+    resp = client.put("/api/config/vault", json={"enabled": True, "repo": str(env.repo),
+                                                 "python": str(tmp_path / "nope"), "localai_home": ""})
+    assert (resp.status_code, resp.json()) == (400, {"error": "vault_python_invalid"})
+    assert "vault" not in json.loads(env.config_path.read_text(encoding="utf-8"))
+    assert not marker.exists()
+    resp = client.put("/api/config/vault", json={"enabled": True, "repo": f" {env.repo} ",
+                                                 "python": sys.executable, "localai_home": ""})
+    assert resp.json()["vault"] == {"enabled": True, "repo": str(env.repo),
+                                    "python": sys.executable, "localai_home": ""}
+    assert marker.exists()
+    resp = client.put("/api/config/vault", json={"enabled": False, "repo": " rel ", "python": "", "localai_home": ""})
+    assert resp.status_code == 200
+    assert resp.json()["vault"] == {"enabled": False, "repo": "rel", "python": "", "localai_home": ""}
+    assert not marker.exists()
+
+
+def test_put_vault_enabled_must_be_a_real_bool(tmp_path, monkeypatch):
+    make_vault_env(tmp_path, monkeypatch, vault="omit")
+    resp = TestClient(create_app()).put("/api/config/vault", json={"enabled": "yes"})
+    assert resp.status_code == 422
+
+
+def _save_fails(self):
+    raise OSError("disk full")
+
+
+@pytest.mark.parametrize("start, enabled", [("omit", True), ("on", False)])
+def test_put_vault_leaves_the_marker_when_the_save_fails(tmp_path, monkeypatch, start, enabled):
+    env = make_vault_env(tmp_path, monkeypatch, vault=start)
+    monkeypatch.setattr(AppConfig, "save", _save_fails)
+    body = {"enabled": enabled, "repo": str(env.repo), "python": sys.executable, "localai_home": ""}
+    resp = TestClient(create_app(), raise_server_exceptions=False).put("/api/config/vault", json=body)
+    assert resp.status_code == 500
+    assert vault_marker_path(env.config_path).exists()   # 打開先寫記號、關掉存好才刪：停在不放行那邊

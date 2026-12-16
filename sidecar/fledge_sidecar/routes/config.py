@@ -6,15 +6,16 @@ import threading
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, StrictBool
 
 from fledge_sidecar import app_config
-from fledge_sidecar.app_config import AppConfig
+from fledge_sidecar.app_config import AppConfig, vault_marker_path
 from fledge_sidecar.backup.containment import check_backup_dir, source_roots
 from fledge_sidecar.backup.script import scripts_root
 from fledge_sidecar.paths import canonicalize, expand_and_validate, probe_dir, resolve_best_effort
 from fledge_sidecar.project_scanner import scan_all
 from fledge_sidecar.vault.workspace import is_valid_workspace, workspace_taken
+from fledge_sidecar.vault.workstation import VaultSettings, validate_vault
 
 router = APIRouter()
 
@@ -381,4 +382,36 @@ def put_vault_workspace(body: VaultWorkspaceBody):
                 return JSONResponse(status_code=400, content={"error": "workspace_taken"})
             config.set_vault_workspace(path, name)
         config.save()
+        return config.to_dict()
+
+
+class VaultBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: StrictBool          # "yes"／1 之類不准當成打開
+    repo: str = ""
+    python: str = ""
+    localai_home: str = ""
+
+
+@router.put("/api/config/vault")
+def put_vault(body: VaultBody):
+    """「在 Fledge 用保險室」開關與三個路徑。只有打開時才驗路徑；錯誤只回英文判別碼，畫面再映射。"""
+    settings = VaultSettings(enabled=body.enabled, repo=body.repo.strip(),
+                             python=body.python.strip(), localai_home=body.localai_home.strip())
+    if settings.enabled:
+        code = validate_vault(settings)
+        if code is not None:
+            return JSONResponse(status_code=400, content={"error": code})
+    with _config_lock:
+        # 記號檔與設定檔的先後：任何一步失敗都要停在「不放行」那邊（OSError 不接，往外拋成 500）。
+        # 打開：先寫記號再存設定——存檔失敗時設定還說關著、記號卻在，判斷回 config_unreadable。
+        # 關掉：先存設定再刪記號——刪記號失敗時同樣是設定關著、記號在，照樣不放行。
+        if settings.enabled:
+            vault_marker_path().touch()
+        config = AppConfig.load()
+        config.vault = {"enabled": settings.enabled, "repo": settings.repo,
+                        "python": settings.python, "localai_home": settings.localai_home}
+        config.save()
+        if not settings.enabled:
+            vault_marker_path().unlink(missing_ok=True)
         return config.to_dict()
