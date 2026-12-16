@@ -4,6 +4,8 @@ import plistlib
 from conftest import StatusSeq, make_vault_env
 from conftest import pi_client as _client
 from fledge_sidecar.api.workstation_status import WorkstationStatusError
+from fledge_sidecar.routes.pi import JUDGE_ERROR_STATUS
+from fledge_sidecar.vault.judge import ROUTE_ERROR_CODES
 
 
 def test_route_switch_off_is_normal(tmp_path, monkeypatch):
@@ -29,6 +31,11 @@ def test_route_errors_map_to_http_status(tmp_path, monkeypatch):
     env.config_path.write_text("{", encoding="utf-8")
     resp = client.post("/api/pi/route", json={"path": env.project("proj-a")})
     assert (resp.status_code, resp.json()) == (500, {"error": "config_unreadable"})
+
+
+# 判斷會丟的判別碼與端點的 HTTP 狀態表是兩份清單：判斷多了一種、表沒跟上，那條路會 KeyError 變成 500
+def test_every_judge_error_code_has_an_http_status():
+    assert set(ROUTE_ERROR_CODES) == set(JUDGE_ERROR_STATUS)
 
 
 def test_route_with_invalid_vault_paths_is_400(tmp_path, monkeypatch):

@@ -24,8 +24,11 @@ from fledge_sidecar.vault.workstation import SHELL_WRAPPER, panel_env, parse_vau
 def _clear_shared_bridge():
     from fledge_sidecar.routes import sessions as sr
     sr._bridge.close_all()
+    # 替身 bridge 建的保險室 session 不會走到 close，id 留在集合裡會帶到下一條測試；原地清（不換物件）
+    sr._vault_session_ids.clear()
     yield
     sr._bridge.close_all()
+    sr._vault_session_ids.clear()
 
 
 def _write_config(tmp_path: Path, monkeypatch):
@@ -910,6 +913,12 @@ def test_pi_vault_spawns_the_wrapper_with_the_panel_env(tmp_path, monkeypatch):
     assert "LOCALAI_HOME" not in captured["env_overrides"]
     assert captured["project_path"] == env.project("proj-a")
     assert "sess-v" in sr._vault_session_ids and "sess-v" not in sr._opened_session_ids
+
+
+# 上一條用替身 bridge 建 session，id 進了保險室集合卻不會有 close 把它拿掉；autouse fixture 要清掉，
+# 否則它一路帶到後面的測試。這條要排在上一條後面才驗得到（單獨跑永遠是空的）
+def test_vault_ids_from_the_previous_test_do_not_leak():
+    assert sr._vault_session_ids == set()
 
 
 @pytest.mark.parametrize("expected", [

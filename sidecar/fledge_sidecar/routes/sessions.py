@@ -42,8 +42,9 @@ router = APIRouter()
 # 故 session 關閉時不會誤補 orphan close 事件（活動 log 只記被歸屬的 claude session）。
 _opened_session_ids: set[str] = set()
 
-# 保險室 Pi 的 session id：子程序結束後要先把緩衝區讀完再關 WebSocket（設計 §6.5），
-# 最後印出的拒絕原因、收尾結果才送得到畫面上。一般分頁不讀。
+# 保險室 Pi 的 session id：子程序結束後再把緩衝區剩下的讀完才關 WebSocket（設計 §6.5）。
+# 這是防禦：在目前測過的平台上，最後的輸出在子程序結束前就已經送到畫面；留著是為了萬一這個前提
+# 不成立時，最後印出的拒絕原因、收尾結果不會遺失（見 ws 迴圈收尾處）。一般分頁不讀。
 _vault_session_ids: set[str] = set()
 
 # 讀完緩衝區的時間上限：子程序結束後，若還有別的程序握著終端機一直寫，不設上限會永遠讀不完。
