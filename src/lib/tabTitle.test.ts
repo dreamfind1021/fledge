@@ -63,4 +63,18 @@ describe("displayTabTitle", () => {
     const afterClose = [a, c]; // 移除中間分頁（id="2"），c 應升為 #2
     expect(displayTabTitle(afterClose, c)).toBe("fledge #2");
   });
+
+  it("保險室分頁用工作區標題，與普通 Pi 分頁各自算序號", () => {
+    const p = (id: string, vault?: { sessionId: string; workspace: string }): Tab =>
+      ({ ...ctab(id, "/p", "work"), agent: "pi", ...(vault ? { vault } : {}) });
+    const v1 = p("1", { sessionId: "s-1", workspace: "proj-a" });
+    const n = p("2");
+    const v2 = p("3", { sessionId: "s-2", workspace: "proj-a" });
+    const label = (ws: string) => `V:${ws}`;
+    const tabs = [v1, n, v2];
+    expect(displayTabTitle(tabs, v1, label)).toBe("V:proj-a");
+    expect(displayTabTitle(tabs, n, label)).toBe("fledge");
+    expect(displayTabTitle(tabs, v2, label)).toBe("V:proj-a #2");
+    expect(displayTabTitle(tabs, v1)).toBe("fledge");          // 不給 label（關閉確認）照舊用專案名
+  });
 });

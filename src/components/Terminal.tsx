@@ -69,9 +69,11 @@ interface TerminalProps {
   /** 保險室 Pi 分頁傳 true：不提供 Cmd+點網址與路徑，內建 OSC 8 超連結也不開。理由：畫面上的網址可能
    *  帶著對話內容，交給瀏覽器就會留在瀏覽紀錄或送到外面。掛載時固定，不進 effect 依賴。 */
   isVault?: boolean;
+  /** 保險室分頁結束後保留最後畫面：停止輸入、不重建 xterm（重建會清掉畫面）。 */
+  isEnded?: boolean;
 }
 
-export function Terminal({ port, sessionId, tabId, isActive, projectPath, onEnded, zoomable, isVault }: TerminalProps) {
+export function Terminal({ port, sessionId, tabId, isActive, projectPath, onEnded, zoomable, isVault, isEnded }: TerminalProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<XTerm | null>(null);
   const isActiveRef = useRef(isActive);
@@ -558,6 +560,11 @@ export function Terminal({ port, sessionId, tabId, isActive, projectPath, onEnde
       termRef.current = null;
     };
   }, [port, sessionId, tabId, setTabStatus]);
+
+  // 結束後只停輸入：不放進建 xterm 那個 effect 的依賴，否則畫面會被清掉
+  useEffect(() => {
+    if (termRef.current) termRef.current.options.disableStdin = !!isEnded;
+  }, [isEnded]);
 
   // 開 tab／切回此 tab（變 active）時聚焦終端機 + 強制重繪。
   // 隱藏中的 tab 不聚焦（focus 對 display:none 無效）。

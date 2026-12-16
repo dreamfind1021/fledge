@@ -4,6 +4,7 @@ import { cleanup, render, screen } from "@testing-library/react";
 import { DndContext } from "@dnd-kit/core";
 import i18n from "../i18n";
 import enTasks from "../locales/en/tasks.json";
+import enVault from "../locales/en/vault.json";
 import { useAppStore } from "../store/useAppStore";
 import { TabBar } from "./TabBar";
 
@@ -51,5 +52,32 @@ describe("TabBar 的 Pi 分頁", () => {
     );
     const chips = [...document.querySelectorAll(".tabbar-chip")].map((el) => [el.textContent, el.classList.contains("is-pi")]);
     expect(chips).toEqual([["work", false], ["Pi", true]]);
+  });
+});
+
+describe("TabBar 的保險室分頁", () => {
+  beforeEach(async () => {
+    await i18n.changeLanguage("en");
+    useAppStore.setState({
+      port: 1234, activeTabId: "v",
+      tabs: [
+        { id: "v", projectPath: "/p", account: "work", title: "fledge", sessionId: "s1", status: "ready", kind: "claude", agent: "pi", vault: { sessionId: "s-1", workspace: "proj-a" } },
+        { id: "n", projectPath: "/p", account: "work", title: "fledge", sessionId: "s2", status: "ready", kind: "claude", agent: "pi" },
+      ],
+    });
+  });
+  afterEach(cleanup);
+
+  it("保險室分頁標題帶工作區並有鎖頭記號；同專案的普通 Pi 分頁沒有", () => {
+    render(
+      <DndContext>
+        <TabBar />
+      </DndContext>,
+    );
+    const tabEls = [...document.querySelectorAll(".tabbar-tab")];
+    const titles = tabEls.map((el) => el.querySelector(".tabbar-tab-title")?.textContent);
+    expect(titles).toEqual([enVault.tab.title.replace("{{workspace}}", "proj-a"), "fledge"]);
+    expect(tabEls[0].querySelectorAll(".tabbar-vault-mark").length).toBe(1);
+    expect(tabEls[1].querySelector(".tabbar-vault-mark")).toBeNull();
   });
 });

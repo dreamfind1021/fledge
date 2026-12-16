@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
-import { cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen } from "@testing-library/react";
 import { DndContext } from "@dnd-kit/core";
 import i18n from "../i18n";
 import enApp from "../locales/en/app.json";
+import enVault from "../locales/en/vault.json";
 import { useAppStore, type Tab } from "../store/useAppStore";
 import { Workspace } from "./Workspace";
 
@@ -122,5 +123,46 @@ describe("保險室分頁把 isVault 傳給終端機（計劃審查第 4 條）"
     useAppStore.setState({ tabs: [piTab(false)] });
     render(<DndContext><Workspace /></DndContext>);
     expect(screen.getByTestId("terminal").dataset.vault).toBe("false");
+  });
+});
+
+describe("保險室分頁的保留畫面與錯誤文案", () => {
+  const vaultTab = (status: Tab["status"], sessionId: string | null = "s1"): Tab => ({ id: "v", projectPath: "", account: "work",
+    title: "fledge", sessionId, status, kind: "claude", agent: "pi", vault: { sessionId: "s-1", workspace: "proj-a" } });
+  beforeEach(async () => { await i18n.changeLanguage("en"); mounts.n = 0; });
+  afterEach(cleanup);
+
+  it("ready→ended：Terminal 不重掛、轉成停止輸入，下面出現結束列與重啟", () => {
+    useAppStore.setState({ port: 1234, projects: [], config: null, activeTabId: "v", tabs: [vaultTab("ready")] });
+    render(<DndContext><Workspace /></DndContext>);
+    act(() => useAppStore.getState().setTabStatus("v", "ended"));
+    expect(mounts.n).toBe(1);
+    expect(screen.getByTestId("terminal").dataset.ended).toBe("true");
+    expect(screen.getByTestId("terminal").dataset.vault).toBe("true");
+    expect(screen.queryByText(enVault.ended.hint)).not.toBeNull();
+    expect(screen.queryByText(enVault.ended.restart)).not.toBeNull();
+  });
+
+  it("普通 Pi 分頁結束、或保險室分頁沒有 sessionId（sidecar 重啟）：照舊的結束畫面", () => {
+    useAppStore.setState({ port: 1234, projects: [], config: null, activeTabId: "v", tabs: [vaultTab("ended", null)] });
+    const ui = render(<DndContext><Workspace /></DndContext>);
+    expect(screen.queryByTestId("terminal")).toBeNull();
+    expect(screen.queryByText("Session 已結束")).not.toBeNull();
+    // 普通 Pi 分頁（沒有 vault）即使還有 sessionId，結束後也走照舊的結束畫面
+    ui.unmount();
+    const { vault: _vault, ...plain } = vaultTab("ended", "s1");
+    useAppStore.setState({ tabs: [plain] });
+    render(<DndContext><Workspace /></DndContext>);
+    expect(screen.queryByTestId("terminal")).toBeNull();
+    expect(screen.queryByText("Session 已結束")).not.toBeNull();
+  });
+
+  it("五個判別碼各自映射成文案", () => {
+    const codes = ["config_unreadable", "vault_config_invalid", "mode_unknown", "workspace_unset", "pi_route_changed"] as const;
+    useAppStore.setState({ port: 1234, projects: [], config: null, activeTabId: null, tabs: codes.map((c, i) => ({
+      id: `e${i}`, projectPath: "/p", account: "work", title: "f", sessionId: null, status: "error" as const,
+      kind: "claude" as const, agent: "pi" as const, error: "SessionError: createSession failed: 400", errorCode: c })) });
+    render(<DndContext><Workspace /></DndContext>);
+    for (const c of codes) expect(screen.queryByText(enVault.errors[c])).not.toBeNull();
   });
 });

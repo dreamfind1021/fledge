@@ -1,4 +1,4 @@
-import { X, SquareTerminal, ChartColumn, Brain, ListTodo } from "lucide-react";
+import { X, SquareTerminal, ChartColumn, Brain, ListTodo, Lock } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { SortableContext, horizontalListSortingStrategy, useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
@@ -18,6 +18,7 @@ function SortableTab({
   tMem,
   tTasks,
   tSide,
+  tVault,
 }: {
   t: ReturnType<typeof useAppStore.getState>["tabs"][number];
   title: string;
@@ -28,6 +29,7 @@ function SortableTab({
   tMem: (k: string) => string;
   tTasks: (k: string) => string;
   tSide: (k: string) => string;
+  tVault: (k: string) => string;
 }) {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
     id: t.id,
@@ -61,6 +63,9 @@ function SortableTab({
       <span className="tabbar-tab-title">
         {t.kind === "dashboard" ? tDash("tabTitle") : t.kind === "memory" ? tMem("tabTitle") : t.kind === "tasks" ? tTasks("tabTitle") : title}
       </span>
+      {t.vault && (
+        <span className="tabbar-vault-mark" aria-label={tVault("tab.mark")}><Lock size={12} strokeWidth={1.75} /></span>
+      )}
       {/* Pi 分頁：帳號照帶在 store 裡（§5.8）但畫面上不露出，改顯示 Pi chip（Pi spec §6.2 #17） */}
       {t.kind === "claude" && t.agent === "pi" ? (
         <span className="tabbar-chip is-pi">Pi</span>
@@ -87,6 +92,7 @@ export function TabBar() {
   const { t: tMem } = useTranslation("memory");
   const { t: tTasks } = useTranslation("tasks");
   const { t: tSide } = useTranslation("sidebar");
+  const { t: tVault } = useTranslation("vault");
   const tabs = useAppStore((s) => s.tabs);
   const activeTabId = useAppStore((s) => s.activeTabId);
   const setActive = useAppStore((s) => s.setActive);
@@ -99,7 +105,7 @@ export function TabBar() {
           <SortableTab
             key={t.id}
             t={t}
-            title={displayTabTitle(tabs, t)}
+            title={displayTabTitle(tabs, t, (workspace) => tVault("tab.title", { workspace }))}
             isActive={t.id === activeTabId}
             onSelect={() => setActive(t.id)}
             onClose={() => requestCloseTab(t.id)}
@@ -107,6 +113,7 @@ export function TabBar() {
             tMem={tMem}
             tTasks={tTasks}
             tSide={tSide}
+            tVault={tVault}
           />
         ))}
       </SortableContext>

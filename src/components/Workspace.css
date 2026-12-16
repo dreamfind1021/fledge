@@ -72,6 +72,22 @@
   /* font-family 繼承自 .ws-status 父元素，不重複宣告 */
 }
 
+/* 保險室分頁結束後貼在終端機區底部的提示列：不畫分隔線，用淡底浮在畫面上 */
+.ws-ended-bar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 12px;
+  font-family: var(--font-ui);
+  font-size: 12px;
+  color: var(--term-dim);
+  background: color-mix(in srgb, var(--term-bg) 88%, var(--warning));
+}
+
 .ws-restart-btn {
   background: var(--primary);
   color: var(--primary-ink);

@@ -22,6 +22,8 @@ import appZhTW from "./locales/zh-TW/app.json";
 import appEn from "./locales/en/app.json";
 import themeZhTW from "./locales/zh-TW/theme.json";
 import themeEn from "./locales/en/theme.json";
+import vaultZhTW from "./locales/zh-TW/vault.json";
+import vaultEn from "./locales/en/vault.json";
 
 // Storage 可能不存在或拋 SecurityError（被停用、隱私模式）。這行在 module 層跑，
 // 拋出去就是 import 期崩潰＝整個 app 開不起來，所以讀不到一律當沒設定、退回 OS 偵測。
@@ -39,8 +41,8 @@ const osLang = typeof navigator !== "undefined" && navigator.language.toLowerCas
 
 i18n.use(initReactI18next).init({
   resources: {
-    "zh-TW": { dashboard: zhTW, memory: memoryZhTW, tasks: tasksZhTW, sidebar: sidebarZhTW, onboarding: onboardingZhTW, backup: backupZhTW, restore: restoreZhTW, splash: splashZhTW, app: appZhTW, theme: themeZhTW },
-    en: { dashboard: en, memory: memoryEn, tasks: tasksEn, sidebar: sidebarEn, onboarding: onboardingEn, backup: backupEn, restore: restoreEn, splash: splashEn, app: appEn, theme: themeEn },
+    "zh-TW": { dashboard: zhTW, memory: memoryZhTW, tasks: tasksZhTW, sidebar: sidebarZhTW, onboarding: onboardingZhTW, backup: backupZhTW, restore: restoreZhTW, splash: splashZhTW, app: appZhTW, theme: themeZhTW, vault: vaultZhTW },
+    en: { dashboard: en, memory: memoryEn, tasks: tasksEn, sidebar: sidebarEn, onboarding: onboardingEn, backup: backupEn, restore: restoreEn, splash: splashEn, app: appEn, theme: themeEn, vault: vaultEn },
   },
   lng: stored ?? osLang,
   fallbackLng: "en",

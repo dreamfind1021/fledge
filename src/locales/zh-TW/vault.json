@@ -1,0 +1,11 @@
+{
+  "errors": {
+    "config_unreadable": "讀不到 Fledge 的設定，或保險室開關的紀錄對不上，沒有開 Pi。到設定 →「環境與備份」重新儲存「在 Fledge 用保險室」；還是不行就重開 Fledge。",
+    "vault_config_invalid": "「在 Fledge 用保險室」的設定不完整或路徑不對，沒有開 Pi：到設定 →「環境與備份」檢查。",
+    "mode_unknown": "查不到地端工作站現在的模式，沒有開 Pi。",
+    "workspace_unset": "這個專案還沒有保險室工作區名稱：在專案上按右鍵 →『設定保險室工作區…』",
+    "pi_route_changed": "模式剛好變了，再按一次"
+  },
+  "tab": { "title": "保險室 Pi：{{workspace}}", "mark": "保險室" },
+  "ended": { "hint": "保險室 Pi 已結束。上面是最後的畫面，只在記憶體裡、不存檔。", "restart": "重啟" }
+}

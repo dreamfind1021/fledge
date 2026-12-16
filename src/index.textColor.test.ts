@@ -36,6 +36,7 @@ const ICON_OK: Record<string, string> = {
   ".tasks-cmd-act.is-done": "指令框「已複製」的打勾圖示",
   ".tk-flag": "票列的旗標圖示鈕（只有圖示）",
   ".tk-act.is-danger:hover": "票列的垃圾桶圖示鈕（只有圖示）",
+  ".tabbar-vault-mark": "保險室分頁標題前的鎖頭圖示（只有圖示）",
 };
 
 const stripComments = (css: string) => css.replace(/\/\*[\s\S]*?\*\//g, "");

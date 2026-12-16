@@ -270,3 +270,13 @@ describe("保險室分頁不開連結（設計 §6.5、計劃審查第 4 條）"
     expect((term().options as Record<string, unknown>).linkHandler).toBeUndefined();
   });
 });
+
+describe("保險室分頁結束後（設計 §6.5）", () => {
+  it("isEnded：停止輸入，且不重建 xterm", () => {
+    const ui = render(<Terminal port={1} sessionId="s1" tabId="t1" isActive isVault />);
+    const before = h.terms.length;
+    ui.rerender(<Terminal port={1} sessionId="s1" tabId="t1" isActive isVault isEnded />);
+    expect(h.terms.length).toBe(before);
+    expect((term().options as Record<string, unknown>).disableStdin).toBe(true);
+  });
+});

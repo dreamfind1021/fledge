@@ -9,6 +9,15 @@ import { RelatedFloat } from "./RelatedFloat";
 import { useAppStore } from "../store/useAppStore";
 import "./Workspace.css";
 
+// 開 Pi 前的檢查失敗的判別碼 → vault 語系的文案 key（走 tApp 的 "vault:" 前綴，不另開 namespace）
+const PI_ERROR_KEYS: Record<string, string> = {
+  config_unreadable: "vault:errors.config_unreadable",
+  vault_config_invalid: "vault:errors.vault_config_invalid",
+  mode_unknown: "vault:errors.mode_unknown",
+  workspace_unset: "vault:errors.workspace_unset",
+  pi_route_changed: "vault:errors.pi_route_changed",
+};
+
 // TabBar + 終端機合成一體的工作區面板（merged-panel）。
 // ⚠ 終端機區塊保留「全 tab 同時 mount + display 切換」——這是 xterm scrollback
 // 跨 tab 切換不被銷毀的唯一原因；勿改成「只 render active tab 的 Terminal」。
@@ -54,24 +63,39 @@ export function Workspace() {
                   <Tasks port={port} isActive={t.id === activeTabId} />
                 ) : t.kind === "dashboard" ? (
                   <Dashboard port={port} isActive={t.id === activeTabId} />
-                ) : (t.status === "ready" || t.status === "offline") && t.sessionId ? (
+                ) : ((t.status === "ready" || t.status === "offline") && t.sessionId)
+                    || (t.vault != null && t.status === "ended" && t.sessionId != null) ? (
+                  // 保險室分頁結束後（sessionId 還在）留在這個位置：Terminal 不卸載、畫面留著。
+                  // markAllTabsEnded（sidecar 重啟）會清 sessionId，那時照舊走下面的「Session 已結束」
                   // 左側 inset 12px 讓終端機文字不貼著 sidebar——縫隙露出 ws-term-area 的 --term-bg。
                   // 不用外層 padding：本 div 是 absolute、會以外層 padding box 為基準填滿而蓋掉 padding，
                   // 故間距要寫在這層的 inset 上。FitAddon 依縮小後寬度自動重算欄數。
                   <div style={{ position: "absolute", top: 0, right: 0, bottom: 0, left: 12 }}>
                     <Terminal
                       port={port}
-                      sessionId={t.sessionId}
+                      sessionId={t.sessionId!}
                       tabId={t.id}
                       isActive={t.id === activeTabId}
                       projectPath={t.projectPath}
                       zoomable // 工作區終端機共用一個可調字級（票 50）；設置卡的 CardTerminal 不傳
                       isVault={t.vault != null}
+                      isEnded={t.status === "ended"}
                     />
                     {/* 右下懸浮「相關」：只給有 projectPath 的 session 分頁（claude／terminal）；
                         此 div 已是 position:absolute（即定位包覆塊），float 以它為錨點、不改終端機尺寸 */}
                     {(t.kind === "claude" || t.kind === "terminal") && t.projectPath && (
                       <RelatedFloat port={port} projectPath={t.projectPath} />
+                    )}
+                    {t.vault != null && t.status === "ended" && (
+                      <div className="ws-ended-bar">
+                        <span>{tApp("vault:ended.hint")}</span>
+                        <button
+                          className="ws-restart-btn"
+                          onClick={() => useAppStore.getState().restartTab(t.id)}
+                        >
+                          {tApp("vault:ended.restart")}
+                        </button>
+                      </div>
                     )}
                     {t.status === "offline" && (
                       /* offline badge：連線中斷 warning pill（§5 offline — --dim + 標記）*/
@@ -101,7 +125,9 @@ export function Workspace() {
                       <span className="ws-error-text">
                         {t.errorCode === "agent_not_found"
                           ? tApp("errors.agent_not_found", { agent: t.agent ?? "claude" })
-                          : `開啟失敗：${t.error ?? ""}`}
+                          : t.errorCode && PI_ERROR_KEYS[t.errorCode]
+                            ? tApp(PI_ERROR_KEYS[t.errorCode])
+                            : `開啟失敗：${t.error ?? ""}`}
                       </span>
                     )}
                   </div>
