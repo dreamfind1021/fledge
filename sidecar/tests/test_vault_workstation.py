@@ -99,6 +99,8 @@ def test_read_panel_paths(tmp_path):
     assert read_panel_paths(plist) is None
     plist.write_bytes(b"not a plist")
     assert read_panel_paths(plist) is None
+    plist.write_bytes(b'<?xml version="1.0"?><plist><dict>')       # 截斷的 XML：expat 拋 ExpatError
+    assert read_panel_paths(plist) is None
     assert read_panel_paths(tmp_path / "missing.plist") is None
 
 

@@ -17,6 +17,7 @@ import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from xml.parsers.expat import ExpatError
 
 logger = logging.getLogger(__name__)
 
@@ -110,7 +111,7 @@ def read_panel_paths(plist: Path | None = None) -> dict[str, str] | None:
     try:
         with open(path, "rb") as f:
             data = plistlib.load(f)
-    except (OSError, plistlib.InvalidFileException, ValueError):
+    except (OSError, plistlib.InvalidFileException, ExpatError, ValueError):
         return None
     if not isinstance(data, dict):
         return None
