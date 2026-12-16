@@ -27,6 +27,8 @@ export function VaultCard() {
   const [localaiHome, setLocalaiHome] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
+  // 儲存進行中把輸入鎖住：否則請求回來時畫面上的草稿已經不是送出的那份，「已儲存」會說謊
+  const [saving, setSaving] = useState(false);
 
   // config 第一次就緒才灌進本地 state（同 Settings 訂閱費的寫法）：之後使用者輸入中的值不會被覆蓋
   const [initialized, setInitialized] = useState(false);
@@ -51,11 +53,14 @@ export function VaultCard() {
   const onSave = async () => {
     setError(null);
     setSaved(false);
+    setSaving(true);
     try {
       await saveVaultConfig({ enabled, repo: repo.trim(), python: python.trim(), localai_home: localaiHome.trim() });
       setSaved(true);
     } catch (e) {
       showError(e);
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -76,7 +81,7 @@ export function VaultCard() {
   const field = (label: string, value: string, set: (v: string) => void) => (
     <label className="settings-rrow">
       <span>{label}</span>
-      <input className="settings-input" value={value} spellCheck={false}
+      <input className="settings-input" value={value} spellCheck={false} disabled={saving}
              onChange={(e) => { set(e.target.value); setSaved(false); }} />
     </label>
   );
@@ -87,7 +92,7 @@ export function VaultCard() {
       <div className="settings-subs-hint">{t("card.hint")}</div>
       {error && <div className="settings-error">{error}</div>}
       <label className="settings-rrow">
-        <input type="checkbox" checked={enabled}
+        <input type="checkbox" checked={enabled} disabled={saving}
                onChange={(e) => { setEnabled(e.target.checked); setSaved(false); }} />
         <span>{t("card.enabled")}</span>
       </label>
@@ -97,12 +102,12 @@ export function VaultCard() {
           {field(t("card.python"), python, setPython)}
           {field(t("card.localaiHome"), localaiHome, setLocalaiHome)}
           <div className="settings-rrow">
-            <button type="button" className="settings-btn-ghost" onClick={() => void onImport()}>{t("card.importPanel")}</button>
+            <button type="button" className="settings-btn-ghost" disabled={saving} onClick={() => void onImport()}>{t("card.importPanel")}</button>
           </div>
         </>
       )}
       <div className="settings-rrow">
-        <button type="button" className="settings-btn-primary" onClick={() => void onSave()}>{t("card.save")}</button>
+        <button type="button" className="settings-btn-primary" disabled={saving} onClick={() => void onSave()}>{t("card.save")}</button>
         {saved && <span className="settings-subs-hint">{t("card.saved")}</span>}
       </div>
     </>
