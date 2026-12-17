@@ -74,4 +74,65 @@ describe("VaultCard", () => {
     expect(box.checked).toBe(false);
     expect(box.disabled).toBe(false);
   });
+
+  const vaultOn = { enabled: true, repo: "/a", python: "/a/py", localai_home: "" };
+  const inputs = () => [enVault.card.repo, enVault.card.python, enVault.card.localaiHome]
+    .map((l) => screen.getByLabelText(l) as HTMLInputElement);
+
+  it("帶入進行中整張卡鎖住；回來後欄位是帶入的值、不顯示「已儲存」", async () => {
+    useAppStore.setState({ port: 1234, config: cfg(vaultOn) });
+    let resolve!: (v: unknown) => void;
+    vi.mocked(sidecar.fetchPanelPaths).mockReturnValueOnce(new Promise((r) => { resolve = r; }) as never);
+    render(<VaultCard />);
+    fireEvent.click(screen.getByText(enVault.card.importPanel));
+    await Promise.resolve();
+    expect((screen.getByText(enVault.card.save) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByText(enVault.card.importPanel) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByLabelText(enVault.card.enabled) as HTMLInputElement).disabled).toBe(true);
+    for (const i of inputs()) expect(i.disabled).toBe(true);
+    fireEvent.click(screen.getByText(enVault.card.save));
+    expect(sidecar.putVaultConfig).not.toHaveBeenCalled();
+    resolve({ repo: "/B", python: "/B/py", localai_home: "/BH" });
+    await waitFor(() => expect(inputs()[0].value).toBe("/B"));
+    expect(inputs().map((i) => i.value)).toEqual(["/B", "/B/py", "/BH"]);
+    expect(inputs().every((i) => !i.disabled)).toBe(true);
+    expect((screen.getByText(enVault.card.save) as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByLabelText(enVault.card.enabled) as HTMLInputElement).disabled).toBe(false);
+    expect(screen.queryByText(enVault.card.saved)).toBeNull();
+    expect(sidecar.putVaultConfig).not.toHaveBeenCalled();
+  });
+
+  it("開關開著儲存進行中，帶入鈕與三個欄位也鎖住", async () => {
+    useAppStore.setState({ port: 1234, config: cfg(vaultOn) });
+    let resolve!: (v: unknown) => void;
+    vi.mocked(sidecar.putVaultConfig).mockReturnValueOnce(new Promise((r) => { resolve = r; }) as never);
+    render(<VaultCard />);
+    fireEvent.click(screen.getByText(enVault.card.save));
+    await Promise.resolve();
+    expect(sidecar.putVaultConfig).toHaveBeenCalled();
+    expect((screen.getByText(enVault.card.importPanel) as HTMLButtonElement).disabled).toBe(true);
+    for (const i of inputs()) expect(i.disabled).toBe(true);
+    resolve(cfg(vaultOn));
+    expect(await screen.findByText(enVault.card.saved)).toBeTruthy();
+  });
+
+  it("儲存成功後欄位改成存檔的值（去掉前後空白），並顯示「已儲存」", async () => {
+    useAppStore.setState({ port: 1234, config: cfg(vaultOn) });
+    vi.mocked(sidecar.putVaultConfig).mockResolvedValueOnce(
+      cfg({ enabled: true, repo: "/repo", python: "/a/py", localai_home: "" }) as never);
+    render(<VaultCard />);
+    fireEvent.change(screen.getByLabelText(enVault.card.repo), { target: { value: " /repo " } });
+    fireEvent.click(screen.getByText(enVault.card.save));
+    expect(await screen.findByText(enVault.card.saved)).toBeTruthy();
+    expect(inputs()[0].value).toBe("/repo");
+  });
+
+  it("port 還沒就緒時按儲存：不送、也不顯示「已儲存」", async () => {
+    useAppStore.setState({ port: null, config: cfg(vaultOn) });
+    render(<VaultCard />);
+    fireEvent.click(screen.getByText(enVault.card.save));
+    await new Promise((r) => setTimeout(r, 0)); // 讓 onSave 的 await 與 setState 都跑完，再斷言「沒出現」
+    expect(sidecar.putVaultConfig).not.toHaveBeenCalled();
+    expect(screen.queryByText(enVault.card.saved)).toBeNull();
+  });
 });

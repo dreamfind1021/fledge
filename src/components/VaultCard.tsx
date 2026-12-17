@@ -27,8 +27,8 @@ export function VaultCard() {
   const [localaiHome, setLocalaiHome] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
-  // 儲存進行中把輸入鎖住：否則請求回來時畫面上的草稿已經不是送出的那份，「已儲存」會說謊
-  const [saving, setSaving] = useState(false);
+  // 儲存與帶入進行中，整張卡的輸入與按鈕一起鎖住：否則請求回來時畫面上的草稿已經不是送出的那份，「已儲存」會說謊
+  const [busy, setBusy] = useState<null | "save" | "import">(null);
 
   // config 第一次就緒才灌進本地 state（同 Settings 訂閱費的寫法）：之後使用者輸入中的值不會被覆蓋
   const [initialized, setInitialized] = useState(false);
@@ -51,23 +51,31 @@ export function VaultCard() {
   };
 
   const onSave = async () => {
+    if (busy !== null || port == null) return;
     setError(null);
     setSaved(false);
-    setSaving(true);
+    setBusy("save");
     try {
       await saveVaultConfig({ enabled, repo: repo.trim(), python: python.trim(), localai_home: localaiHome.trim() });
+      // 欄位改成後端回的設定（＝存檔的值），畫面才不會留著沒修剪的草稿卻寫「已儲存」
+      const v = readVaultConfig(useAppStore.getState().config);
+      setEnabled(v.enabled);
+      setRepo(v.repo);
+      setPython(v.python);
+      setLocalaiHome(v.localai_home);
       setSaved(true);
     } catch (e) {
       showError(e);
     } finally {
-      setSaving(false);
+      setBusy(null);
     }
   };
 
   const onImport = async () => {
-    if (port == null) return;
+    if (busy !== null || port == null) return;
     setError(null);
     setSaved(false);
+    setBusy("import");
     try {
       const p = await fetchPanelPaths(port);
       setRepo(p.repo);
@@ -75,13 +83,15 @@ export function VaultCard() {
       setLocalaiHome(p.localai_home);
     } catch (e) {
       showError(e);
+    } finally {
+      setBusy(null);
     }
   };
 
   const field = (label: string, value: string, set: (v: string) => void) => (
     <label className="settings-rrow">
       <span>{label}</span>
-      <input className="settings-input" value={value} spellCheck={false} disabled={saving}
+      <input className="settings-input" value={value} spellCheck={false} disabled={busy !== null}
              onChange={(e) => { set(e.target.value); setSaved(false); }} />
     </label>
   );
@@ -92,7 +102,7 @@ export function VaultCard() {
       <div className="settings-subs-hint">{t("card.hint")}</div>
       {error && <div className="settings-error">{error}</div>}
       <label className="settings-rrow">
-        <input type="checkbox" checked={enabled} disabled={saving}
+        <input type="checkbox" checked={enabled} disabled={busy !== null}
                onChange={(e) => { setEnabled(e.target.checked); setSaved(false); }} />
         <span>{t("card.enabled")}</span>
       </label>
@@ -102,12 +112,12 @@ export function VaultCard() {
           {field(t("card.python"), python, setPython)}
           {field(t("card.localaiHome"), localaiHome, setLocalaiHome)}
           <div className="settings-rrow">
-            <button type="button" className="settings-btn-ghost" disabled={saving} onClick={() => void onImport()}>{t("card.importPanel")}</button>
+            <button type="button" className="settings-btn-ghost" disabled={busy !== null} onClick={() => void onImport()}>{t("card.importPanel")}</button>
           </div>
         </>
       )}
       <div className="settings-rrow">
-        <button type="button" className="settings-btn-primary" disabled={saving} onClick={() => void onSave()}>{t("card.save")}</button>
+        <button type="button" className="settings-btn-primary" disabled={busy !== null} onClick={() => void onSave()}>{t("card.save")}</button>
         {saved && <span className="settings-subs-hint">{t("card.saved")}</span>}
       </div>
     </>
