@@ -278,20 +278,21 @@ def _create_pi_session(req: CreateSessionRequest) -> dict | JSONResponse:
         session_id=uuid.uuid4().hex,
         env_remove=["CLAUDE_CONFIG_DIR"],
     )
-    # 開關打開時，普通 Pi 要等程序起好之後再判斷一次才交給畫面：模式可能就在 Pi 啟動的這段時間裡
-    # 切換，起之前讀到的維護模式到程序真的存在之間有空窗，算數的是程序已經存在之後的那次判斷。
+    # 普通 Pi 一律等程序起好之後再判斷一次才交給畫面（開關開著或關著都一樣）：開關可能就在 Pi 啟動的
+    # 這段時間裡被打開、模式也可能在這段時間切換，起之前讀到的結果到程序真的存在之間有空窗，
+    # 算數的是程序已經存在之後的那次判斷。開關關著時這次判斷只嚴格讀一次設定檔、看記號檔在不在，
+    # 不跑狀態指令（設計 §6.1）。
     # 用 finally 而不是只接預期內的錯誤：判斷意外拋錯（例如設定裡某個值被手改壞）也一樣要關掉，
     # 沒確定放行就不留著。畫面拿到 session id 才接得上 WebSocket，判斷通過前打不了任何字。
-    passed = not route.checked_mode           # 開關關著：沒有第二次判斷
+    passed = False
     try:
-        if route.checked_mode:
-            try:
-                again = judge_route(req.path)
-            except RouteError as exc:
-                return judge_error_response(exc.code)
-            if again != route:
-                return JSONResponse(status_code=409, content={"error": "pi_route_changed"})
-            passed = True
+        try:
+            again = judge_route(req.path)
+        except RouteError as exc:
+            return judge_error_response(exc.code)
+        if again != route:
+            return JSONResponse(status_code=409, content={"error": "pi_route_changed"})
+        passed = True
     finally:
         if not passed:
             _bridge.close_session(session.session_id)

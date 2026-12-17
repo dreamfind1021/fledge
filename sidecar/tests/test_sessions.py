@@ -918,6 +918,60 @@ def test_pi_switch_off_spawns_once_without_asking(tmp_path, monkeypatch):
     assert resp.status_code == 200 and captured["command"] == ["/opt/homebrew/bin/pi"]
 
 
+def _turn_on_switch_during_spawn(monkeypatch, env, *, marker_only: bool) -> None:
+    """包住真的 create_session：session 建好、回傳之前，模擬使用者在這段空窗打開開關"""
+    real = sr._bridge.create_session
+
+    def wrapped(*args, **kwargs):
+        session = real(*args, **kwargs)
+        vault_marker_path(env.config_path).touch()
+        if not marker_only:
+            data = json.loads(env.config_path.read_text(encoding="utf-8"))
+            data["vault"] = {"enabled": True, "repo": str(env.repo), "python": sys.executable,
+                             "localai_home": ""}
+            env.config_path.write_text(json.dumps(data), encoding="utf-8")
+        return session
+    monkeypatch.setattr(sr._bridge, "create_session", wrapped)
+
+
+def test_pi_switch_turned_on_during_spawn_and_vault_mode_is_409(tmp_path, monkeypatch):   # Codex C1
+    env = make_vault_env(tmp_path, monkeypatch, vault="omit")
+    monkeypatch.setattr(sr.shutil, "which", lambda name: "/bin/cat")
+    before = set(sr._bridge.live_ids())
+    _turn_on_switch_during_spawn(monkeypatch, env, marker_only=False)
+    seq = StatusSeq(("sensitive", "s-1"))                 # 恰好一次：第一次判斷（開關關著）沒問
+    resp = _pi_client(monkeypatch, seq).post("/api/sessions", json=_pi_body(env))
+    assert (resp.status_code, resp.json()) == (409, {"error": "pi_route_changed"})
+    assert set(sr._bridge.live_ids()) == before
+    assert len(seq.calls) == 1
+
+
+def test_pi_only_the_marker_appears_during_spawn_is_closed(tmp_path, monkeypatch):
+    env = make_vault_env(tmp_path, monkeypatch, vault="omit")
+    monkeypatch.setattr(sr.shutil, "which", lambda name: "/bin/cat")
+    before = set(sr._bridge.live_ids())
+    _turn_on_switch_during_spawn(monkeypatch, env, marker_only=True)
+    seq = StatusSeq()
+    resp = _pi_client(monkeypatch, seq).post("/api/sessions", json=_pi_body(env))
+    assert (resp.status_code, resp.json()) == (500, {"error": "config_unreadable"})
+    assert set(sr._bridge.live_ids()) == before
+    assert seq.calls == []
+
+
+def test_pi_switch_turned_on_during_spawn_but_maintenance_is_allowed(tmp_path, monkeypatch):
+    env = make_vault_env(tmp_path, monkeypatch, vault="omit")
+    monkeypatch.setattr(sr.shutil, "which", lambda name: "/bin/cat")
+    _turn_on_switch_during_spawn(monkeypatch, env, marker_only=False)
+    seq = StatusSeq("maintenance")
+    resp = _pi_client(monkeypatch, seq).post("/api/sessions", json=_pi_body(env))
+    try:
+        assert resp.status_code == 200
+        assert len(seq.calls) == 1
+    finally:
+        if resp.status_code == 200:
+            sr._bridge.close_session(resp.json()["session_id"])
+
+
 def test_pi_vault_spawns_the_wrapper_with_the_panel_env(tmp_path, monkeypatch):
     env = make_vault_env(tmp_path, monkeypatch)
     captured = _capture_bridge_create(monkeypatch, "sess-v")
