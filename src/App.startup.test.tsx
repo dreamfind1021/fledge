@@ -669,10 +669,11 @@ describe("App：保險室工作區對話框的開關", () => {
     useAppStore.setState({ tabs: [liveTab("demo")], activeTabId: "tab-1" });
     const ui = render(<App />);
     await openDialog(ui);
-    act(() => {
-      window.dispatchEvent(new KeyboardEvent("keydown", { key: "w", metaKey: true, cancelable: true, bubbles: true }));
-    });
+    const e = new KeyboardEvent("keydown", { key: "w", metaKey: true, cancelable: true, bubbles: true });
+    act(() => { window.dispatchEvent(e); });
     expect(useAppStore.getState().pendingCloseTabId).toBeNull();
     expect(ui.queryByTestId("vault-ws-dialog")).toBeNull();
+    // 沒擋掉預設的話，Tauri 會把 Cmd+W 當成關掉整個視窗；jsdom 不會真的關，只能看 defaultPrevented
+    expect(e.defaultPrevented).toBe(true);
   });
 });
