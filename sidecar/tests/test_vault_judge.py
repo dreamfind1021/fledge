@@ -134,3 +134,52 @@ def test_every_call_asks_again(tmp_path, monkeypatch):   # 不快取（設計 §
     assert judge_route(env.project("proj-a"), run_status=seq).route == "normal"
     assert judge_route(env.project("proj-a"), run_status=seq).route == "vault"
     assert len(seq.calls) == 2
+
+
+# ── config_unreadable 留下讀取錯誤的種類（票 64）：只記種類，不記路徑 ──────────────
+
+JUDGE_LOGGER = "fledge_sidecar.vault.judge"
+
+
+def _unreadable_logs(caplog) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.name == JUDGE_LOGGER and r.levelname == "WARNING"]
+
+
+def test_missing_config_logs_the_errno_not_the_path(tmp_path, monkeypatch, caplog):
+    env = make_vault_env(tmp_path, monkeypatch)
+    env.config_path.unlink()
+    with caplog.at_level("WARNING", logger=JUDGE_LOGGER):
+        _code(lambda: judge_route(env.project("proj-a"), run_status=StatusSeq()))
+    assert _unreadable_logs(caplog) == ["pi route: config_unreadable (config: ENOENT)"]
+    assert str(tmp_path) not in caplog.text
+
+
+def test_broken_json_logs_the_exception_class(tmp_path, monkeypatch, caplog):
+    env = make_vault_env(tmp_path, monkeypatch)
+    env.config_path.write_text("{", encoding="utf-8")
+    with caplog.at_level("WARNING", logger=JUDGE_LOGGER):
+        _code(lambda: judge_route(env.project("proj-a"), run_status=StatusSeq()))
+    assert _unreadable_logs(caplog) == ["pi route: config_unreadable (config: JSONDecodeError)"]
+
+
+def test_a_marker_that_cannot_be_checked_logs_the_errno(tmp_path, monkeypatch, caplog):
+    env = make_vault_env(tmp_path, monkeypatch, vault="omit")
+    real = os.lstat
+
+    def denied(p, *a, **k):
+        if os.fspath(p).endswith("vault-enabled"):
+            raise PermissionError(13, "denied", os.fspath(p))
+        return real(p, *a, **k)
+    monkeypatch.setattr(os, "lstat", denied)
+    with caplog.at_level("WARNING", logger=JUDGE_LOGGER):
+        _code(lambda: judge_route(env.project("proj-a"), run_status=StatusSeq()))
+    assert _unreadable_logs(caplog) == ["pi route: config_unreadable (marker: EACCES)"]
+    assert str(tmp_path) not in caplog.text
+
+
+def test_a_marker_present_while_the_switch_reads_off_logs_its_own_kind(tmp_path, monkeypatch, caplog):
+    env = make_vault_env(tmp_path, monkeypatch, vault="omit")
+    vault_marker_path(env.config_path).touch()
+    with caplog.at_level("WARNING", logger=JUDGE_LOGGER):
+        _code(lambda: judge_route(env.project("proj-a"), run_status=StatusSeq()))
+    assert _unreadable_logs(caplog) == ["pi route: config_unreadable (marker: present_while_off)"]

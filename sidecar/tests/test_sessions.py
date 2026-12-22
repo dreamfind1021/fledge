@@ -1027,6 +1027,17 @@ def test_pi_with_a_broken_config_never_spawns(tmp_path, monkeypatch):
     assert captured == {}
 
 
+def test_pi_with_a_broken_config_logs_the_read_error_kind(tmp_path, monkeypatch, caplog):   # 票 64
+    env = make_vault_env(tmp_path, monkeypatch)
+    env.config_path.write_text("{", encoding="utf-8")
+    _capture_bridge_create(monkeypatch, "never")
+    with caplog.at_level("WARNING", logger="fledge_sidecar.vault.judge"):
+        resp = _pi_client(monkeypatch, StatusSeq()).post("/api/sessions", json=_pi_body(env))
+    assert resp.json() == {"error": "config_unreadable"}
+    assert [r.getMessage() for r in caplog.records if r.name == "fledge_sidecar.vault.judge"] == [
+        "pi route: config_unreadable (config: JSONDecodeError)"]
+
+
 def test_pi_with_a_vault_section_missing_enabled_never_spawns(tmp_path, monkeypatch):   # 計劃審查第 2 條
     env = make_vault_env(tmp_path, monkeypatch)
     data = json.loads(env.config_path.read_text(encoding="utf-8"))

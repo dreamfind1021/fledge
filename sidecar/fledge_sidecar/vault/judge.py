@@ -5,6 +5,8 @@
 """
 from __future__ import annotations
 
+import errno
+import logging
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -21,6 +23,8 @@ from fledge_sidecar.vault.workstation import VaultSettings, panel_env, parse_vau
 
 ROUTE_ERROR_CODES = ("config_unreadable", "vault_config_invalid", "mode_unknown", "workspace_unset")
 
+logger = logging.getLogger(__name__)
+
 StatusRunner = Callable[[str, str, Mapping[str, str]], WorkstationMode]
 
 
@@ -28,6 +32,20 @@ class RouteError(Exception):
     def __init__(self, code: str) -> None:
         super().__init__(code)
         self.code = code
+
+
+def read_error_kind(exc: BaseException) -> str:
+    """讀取錯誤的種類：OSError 用 errno 名稱（ENOENT、EACCES…），其餘用例外類別名。
+    不用 str(exc)：OSError 的字串帶著檔案路徑。"""
+    if isinstance(exc, OSError) and exc.errno is not None:
+        return errno.errorcode.get(exc.errno, type(exc).__name__)
+    return type(exc).__name__
+
+
+def log_config_unreadable(stage: str, kind: str) -> None:
+    """回 config_unreadable 之前記下是哪一步、哪一種，之後查得到原因。
+    用 warning：sidecar 沒設 logging handler，info 不會印。"""
+    logger.warning("pi route: config_unreadable (%s: %s)", stage, kind)
 
 
 @dataclass(frozen=True)
@@ -50,7 +68,8 @@ def judge_route(
     try:
         config = AppConfig.load_existing(config_path)
         settings = parse_vault(config.vault)
-    except CONFIG_READ_ERRORS:
+    except CONFIG_READ_ERRORS as exc:
+        log_config_unreadable("config", read_error_kind(exc))
         raise RouteError("config_unreadable") from None
 
     # 2. 開關關著：只有記號檔確實不在才放行。用 lstat：壞掉的連結也算「在」，
@@ -60,8 +79,10 @@ def judge_route(
             os.lstat(vault_marker_path(config_path))
         except FileNotFoundError:
             return PiRoute("normal")
-        except OSError:
+        except OSError as exc:
+            log_config_unreadable("marker", read_error_kind(exc))
             raise RouteError("config_unreadable") from None
+        log_config_unreadable("marker", "present_while_off")
         raise RouteError("config_unreadable")
 
     # 3. 開關開著：三個路徑先驗過才敢執行

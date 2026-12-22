@@ -76,3 +76,14 @@ def test_suggest_prefers_a_valid_manual_then_derived():
     assert suggest_workspace("/a/Team Notes", {}) == "team-notes"
     assert suggest_workspace("/a/會議", {}) is None
     assert suggest_workspace("/a/x", {"/a/x": {"vault_workspace": "Bad"}}) == "x"
+
+
+def test_another_projects_invalid_manual_name_does_not_fall_back_to_its_folder_name():
+    paths, ov = ["/a/foo", "/b/foo"], {"/b/foo": {"vault_workspace": "Bad Name"}}
+    assert resolve_workspace("/a/foo", paths, ov) == "foo"
+    assert workspace_taken("/a/foo", "foo", paths, ov) is False
+
+
+def test_three_projects_with_one_derived_name_are_all_unset():
+    paths = ["/a/foo", "/b/foo", "/c/foo"]
+    assert [resolve_workspace(p, paths, {}) for p in paths] == [None, None, None]

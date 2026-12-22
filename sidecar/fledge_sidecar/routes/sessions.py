@@ -31,7 +31,7 @@ from fledge_sidecar.pty_bridge import PtyBridge
 from fledge_sidecar.routes.pi import judge_error_response
 from fledge_sidecar.setup.install_specs import get_install_command
 from fledge_sidecar.usage import account_activity
-from fledge_sidecar.vault.judge import PiRoute, RouteError, judge_route
+from fledge_sidecar.vault.judge import PiRoute, RouteError, judge_route, log_config_unreadable, read_error_kind
 from fledge_sidecar.vault.workstation import panel_env, vault_env_remove, vault_pi_argv
 
 logger = logging.getLogger(__name__)
@@ -238,7 +238,8 @@ def _create_pi_session(req: CreateSessionRequest) -> dict | JSONResponse:
     讀不到就不放行：嚴格讀設定、判斷出錯都不開任何 Pi。"""
     try:
         config = AppConfig.load_existing()
-    except CONFIG_READ_ERRORS:
+    except CONFIG_READ_ERRORS as exc:
+        log_config_unreadable("config", read_error_kind(exc))
         return judge_error_response("config_unreadable")
     # Pi 沒有帳號概念（模型在 Pi 裡用 /model 切）：帳號照常驗、wire 上照常帶（§5.8），驗證排在 agent 之前
     if req.account not in config.accounts:
