@@ -13,6 +13,11 @@ const CODE_KEY: Record<string, string> = {
  *  WKWebView 裡確認組字的那一下 keydown 可能 isComposing=false、keyCode=229，兩個都要看 */
 const isImeKey = (e: KeyboardEvent) => e.isComposing || e.keyCode === 229;
 
+/** 真機（WKWebView＋注音）按 Esc 結束組字時，先送 compositionend，再送 keyCode 27、isComposing=false 的 keydown，
+ *  isImeKey 分不出來。這個 keydown 的時間戳是按鍵當下，會比 compositionend 早幾毫秒；
+ *  晚於組字結束不到這麼久的 Esc，當成是給輸入法的那一下 */
+const IME_END_WINDOW_MS = 500;
+
 /** 專案右鍵「設定保險室工作區…」的對話框。外觀沿用 App 的 confirm-* modal；
  *  開啟時預填建議值（取不到就空白），「改回自動」送空字串。 */
 export function VaultWorkspaceDialog({ project, onClose }: { project: Project; onClose: () => void }) {
@@ -34,12 +39,25 @@ export function VaultWorkspaceDialog({ project, onClose }: { project: Project; o
     return () => { alive = false; };
   }, [port, project.path]);
 
+  const compositionEndedAt = useRef(-Infinity);
   useEffect(() => {
+    const onCompositionEnd = (e: CompositionEvent) => { compositionEndedAt.current = e.timeStamp; };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !isImeKey(e)) { e.preventDefault(); onClose(); }
+      if (e.key !== "Escape" || isImeKey(e)) return;
+      if (e.timeStamp - compositionEndedAt.current < IME_END_WINDOW_MS) {
+        // 只吃一次：用滑鼠確認組字後很快按下的 Esc 會被吃掉一下，再按一次照常關
+        compositionEndedAt.current = -Infinity;
+        return;
+      }
+      e.preventDefault();
+      onClose();
     };
+    window.addEventListener("compositionend", onCompositionEnd, true);
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("compositionend", onCompositionEnd, true);
+      window.removeEventListener("keydown", onKey);
+    };
   }, [onClose]);
 
   const submit = async (workspace: string) => {

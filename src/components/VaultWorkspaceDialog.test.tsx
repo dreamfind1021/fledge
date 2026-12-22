@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, createEvent, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import i18n from "../i18n";
 import enVault from "../locales/en/vault.json";
 import * as sidecar from "../lib/sidecar";
@@ -71,6 +71,36 @@ describe("VaultWorkspaceDialog", () => {
     render(<VaultWorkspaceDialog project={project} onClose={onClose} />);
     fireEvent.keyDown(window, { key: "Escape", ...ime });
     expect(onClose).not.toHaveBeenCalled();
+  });
+
+  // 真機（WKWebView＋注音）實測：按 Esc 結束組字時先送 compositionend，再送 keyCode 27、isComposing=false 的 keydown，
+  // 上面兩種形狀都不是；keydown 的時間戳是按鍵當下，比 compositionend 早幾毫秒。jsdom 不能指定 timeStamp，建好事件再蓋掉
+  const fireAt = (target: Element | Window, ev: Event, timeStamp: number) => {
+    Object.defineProperty(ev, "timeStamp", { value: timeStamp });
+    fireEvent(target, ev);
+  };
+  const compositionEndAt = (input: HTMLElement, ts: number) =>
+    fireAt(input, createEvent.compositionEnd(input, { data: "測試" }), ts);
+  const escAt = (ts: number) => fireAt(window, createEvent.keyDown(window, { key: "Escape", keyCode: 27 }), ts);
+
+  it("注音按 Esc 結束組字（先 compositionend、再送普通的 Esc）不關；再按一次 Esc 才關", () => {
+    vi.mocked(sidecar.fetchWorkspaceSuggestion).mockResolvedValue(null);
+    const onClose = vi.fn();
+    render(<VaultWorkspaceDialog project={project} onClose={onClose} />);
+    compositionEndAt(screen.getByRole("textbox"), 1014);
+    escAt(1000);
+    expect(onClose).not.toHaveBeenCalled();
+    escAt(1300);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("組字結束超過 0.5 秒後按的 Esc 照樣關", () => {
+    vi.mocked(sidecar.fetchWorkspaceSuggestion).mockResolvedValue(null);
+    const onClose = vi.fn();
+    render(<VaultWorkspaceDialog project={project} onClose={onClose} />);
+    compositionEndAt(screen.getByRole("textbox"), 1000);
+    escAt(1600);
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 
   it.each(IME_SHAPES)("輸入法組字中按 Enter（%s）不送出；組完再按 Enter 才送出", async (_shape, ime) => {
