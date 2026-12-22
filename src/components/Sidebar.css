@@ -351,6 +351,13 @@
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--session) 25%, transparent);
 }
 
+/* Pi 問路中（等地端 AI 工作站回話）；什麼時候出現由 Sidebar.tsx 的計時決定 */
+.sidebar-pi-checking {
+  color: var(--faint);
+  animation: sidebar-pi-spin 0.9s linear infinite;
+}
+@keyframes sidebar-pi-spin { to { transform: rotate(360deg); } }
+
 /* === 空狀態（無專案）：置中 icon + 文字 + 動作按鈕 === */
 .sidebar-empty {
   display: flex;

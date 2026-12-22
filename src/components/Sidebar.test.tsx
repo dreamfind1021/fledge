@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { DndContext } from "@dnd-kit/core";
 import i18n from "../i18n";
 import enTasks from "../locales/en/tasks.json";
@@ -65,7 +65,7 @@ describe("Sidebar 的「用 Pi 開啟」", () => {
     vi.mocked(sidecar.createSession).mockResolvedValue("pi-sess");
     vi.mocked(sidecar.fetchPiRoute).mockResolvedValue({ route: "normal" });
     useAppStore.setState({
-      port: 1234, tabs: [], activeTabId: null,
+      port: 1234, tabs: [], activeTabId: null, piRouteChecking: [],
       // recent 非 null：root 掃到且沒用過的專案會收進「自動發現」摺疊區、畫面上沒有這一列
       projects: [{ name: "fledge", path: "/w/fledge", account: "work", source: "root", root: "/w", recent: 1_700_000_000 }],
       config: { version: 1, roots: [{ path: "/w", default_account: "work" }],
@@ -103,5 +103,63 @@ describe("Sidebar 的「用 Pi 開啟」", () => {
     fireEvent.contextMenu(screen.getByText("fledge"));
     expect(screen.queryByText(enSidebar.menu.openPiWindow)).not.toBeNull();   // 選單確實開了
     expect(screen.queryByText(enVault.menu.setWorkspace)).toBeNull();
+  });
+
+  // 票 64：保險室開關開著時問路要等工作站回話（最長 15 秒），這段時間還沒有分頁可看。
+  // 問路超過 0.3 秒才轉圈：開關關著時問路幾毫秒就回來，原本的綠點或 Pin 不該閃一下
+  describe("問路中的轉圈", () => {
+    beforeEach(() => { vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] }); });
+    afterEach(() => { vi.useRealTimers(); });
+    const row = () => screen.getAllByText("fledge").map((el) => el.closest(".sidebar-item")).find(Boolean)!;
+    const withOpenTab = () => useAppStore.setState({
+      tabs: [{ id: "t", projectPath: "/w/fledge", account: "work", title: "fledge", sessionId: "s", status: "ready", kind: "claude" }],
+      activeTabId: "t",
+    });
+    const checking = (paths: string[]) => act(() => { useAppStore.setState({ piRouteChecking: paths }); });
+    const wait = (ms: number) => act(() => { vi.advanceTimersByTime(ms); });
+
+    it("用 Pi 開啟：問路超過 0.3 秒時專案列轉圈，問路回來就消失", async () => {
+      let resolveRoute!: (r: sidecar.PiRoute) => void;
+      vi.mocked(sidecar.fetchPiRoute).mockReturnValueOnce(new Promise((r) => { resolveRoute = r; }));
+      const { container } = renderSidebar(false);
+      fireEvent.contextMenu(screen.getByText("fledge"));
+      fireEvent.click(screen.getByText(enSidebar.menu.openPiWindow));
+      wait(300);
+      expect(row().querySelector(".sidebar-pi-checking")).not.toBeNull();
+      await act(async () => { resolveRoute({ route: "normal" }); });
+      wait(300);   // 分頁建好後專案搬到「開啟中」、列重新掛載、計時歸零：再等一次，問路中的記號沒拿掉就會在這裡轉起來
+      expect(container.querySelector(".sidebar-pi-checking")).toBeNull();
+    });
+
+    it("開著分頁的專案問路不到 0.3 秒：綠點不動、沒有轉圈", () => {
+      withOpenTab();
+      renderSidebar(false);
+      checking(["/w/fledge"]);
+      wait(299);
+      expect(row().querySelector(".sidebar-pi-checking")).toBeNull();
+      expect(row().querySelector(".sidebar-live")).not.toBeNull();
+    });
+
+    it("開著分頁的專案問路滿 0.3 秒：轉圈取代綠點；問路結束就收掉轉圈", () => {
+      withOpenTab();
+      renderSidebar(false);
+      checking(["/w/fledge"]);
+      wait(300);
+      expect(row().querySelector(".sidebar-pi-checking")).not.toBeNull();
+      expect(row().querySelector(".sidebar-live")).toBeNull();
+      checking([]);
+      expect(row().querySelector(".sidebar-pi-checking")).toBeNull();
+    });
+
+    it("問路結束後再問一次：重新等 0.3 秒才轉圈", () => {
+      withOpenTab();
+      renderSidebar(false);
+      checking(["/w/fledge"]);
+      wait(300);
+      checking([]);
+      checking(["/w/fledge"]);
+      wait(100);
+      expect(row().querySelector(".sidebar-pi-checking")).toBeNull();
+    });
   });
 });

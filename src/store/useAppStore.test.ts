@@ -15,7 +15,7 @@ const proj = (path: string): sidecar.Project => ({
 
 describe("useAppStore", () => {
   beforeEach(() => {
-    useAppStore.setState({ port: 1234, projects: [], tabs: [], activeTabId: null, config: null, pendingCloseTabId: null });
+    useAppStore.setState({ port: 1234, projects: [], tabs: [], activeTabId: null, config: null, pendingCloseTabId: null, piRouteChecking: [] });
     vi.clearAllMocks();
     vi.mocked(sidecar.fetchPiRoute).mockResolvedValue({ route: "normal" });
   });
@@ -487,6 +487,54 @@ describe("useAppStore", () => {
       expect(tabs).toHaveLength(1);
       expect([tabs[0].status, tabs[0].agent, tabs[0].errorCode]).toEqual(["error", "pi", "workspace_unset"]);
       expect(sidecar.createSession).not.toHaveBeenCalled();
+      expect(sidecar.fetchPiRoute).toHaveBeenCalledTimes(2);   // 失敗後放掉了進行中的記號，第二次真的有問路
+    });
+
+    // 票 64：問路期間還沒有分頁，側欄靠 piRouteChecking 轉圈；問路一結束就拿掉，不等 session 建好
+    it("問路期間 piRouteChecking 有這個專案；問路回來、session 還在建時已經拿掉", async () => {
+      let resolveRoute!: (r: sidecar.PiRoute) => void;
+      let resolveSession!: (id: string) => void;
+      vi.mocked(sidecar.fetchPiRoute).mockReturnValue(new Promise((r) => { resolveRoute = r; }));
+      vi.mocked(sidecar.createSession).mockReturnValue(new Promise((r) => { resolveSession = r; }));
+      const p = openPi();
+      // 斷言失敗也要讓這次開分頁走完：否則模組裡「正在開」的記號留著，後面同專案的測試都會被擋下
+      try {
+        expect(useAppStore.getState().piRouteChecking).toEqual(["/p/pa"]);
+        resolveRoute({ route: "normal" });
+        await vi.waitFor(() => expect(sidecar.createSession).toHaveBeenCalled());
+        expect(useAppStore.getState().piRouteChecking).toEqual([]);
+      } finally {
+        resolveRoute({ route: "normal" });
+        resolveSession("n");
+        await p;
+      }
+    });
+
+    it("問路失敗：piRouteChecking 也拿掉", async () => {
+      vi.mocked(sidecar.fetchPiRoute).mockRejectedValue(Object.assign(new Error("fetchPiRoute failed: 500"), { code: "mode_unknown" }));
+      await openPi();
+      expect(useAppStore.getState().piRouteChecking).toEqual([]);
+    });
+
+    // 舊帳號的分頁在重啟、同時又從側欄按 Pi：兩筆的進行中記號不同（帳號不同），兩筆問路都會送出
+    it("同一個專案有兩筆問路在途（兩個帳號）：先回來一筆轉圈還在，兩筆都回來才拿掉", async () => {
+      const routes: Array<(r: sidecar.PiRoute) => void> = [];
+      vi.mocked(sidecar.fetchPiRoute).mockImplementation(() => new Promise((r) => { routes.push(r); }));
+      vi.mocked(sidecar.createSession).mockResolvedValue("n");
+      const open = (account: string) => useAppStore.getState().openTab(proj("/p/pa"), account, "claude", false, "pi");
+      const a = open("work");
+      const b = open("other");
+      // 斷言失敗也要讓兩次開分頁走完（理由同上一條）
+      try {
+        expect(useAppStore.getState().piRouteChecking).toEqual(["/p/pa", "/p/pa"]);
+        routes[0]({ route: "normal" });
+        await a;
+        expect(useAppStore.getState().piRouteChecking).toEqual(["/p/pa"]);
+      } finally {
+        routes.forEach((r) => r({ route: "normal" }));
+        await Promise.all([a, b]);
+      }
+      expect(useAppStore.getState().piRouteChecking).toEqual([]);
     });
 
     it("建 session 回 409 pi_route_changed：分頁轉 error、帶判別碼", async () => {

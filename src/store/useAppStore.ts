@@ -99,6 +99,7 @@ interface AppState {
   claudeFound: boolean;
   pendingCloseTabId: string | null;
   modalOpen: boolean; // 任一 modal（Settings/Picker/Onboarding/關閉確認框）開啟＝true；拖檔 drop gate 用
+  piRouteChecking: string[]; // Pi 正在問路的專案路徑：這段時間還沒有分頁，側欄專案列靠它轉圈
   setModalOpen: (open: boolean) => void;
   setClaudeFound: (found: boolean) => void;
   setPort: (port: number) => void;
@@ -149,6 +150,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   claudeFound: true,
   pendingCloseTabId: null,
   modalOpen: false,
+  piRouteChecking: [],
   // 初始即 running（不設 idle）：app 一掛載就在跑序列，多一個 idle 只會讓 Splash 有一幀
   // 渲染在「什麼都還沒開始」的狀態。
   startup: "running",
@@ -238,6 +240,8 @@ export const useAppStore = create<AppState>((set, get) => ({
     try {
       let route: PiRoute | undefined;
       if (isPiOpen) {
+        // 只包住問路：問路一結束（成功或失敗）就拿掉，之後有分頁或錯誤分頁可看
+        set((s) => ({ piRouteChecking: [...s.piRouteChecking, project.path] }));
         try {
           route = await fetchPiRoute(port, project.path);
         } catch (e) {
@@ -254,6 +258,12 @@ export const useAppStore = create<AppState>((set, get) => ({
             activeTabId: errId,
           }));
           return;
+        } finally {
+          // 只拿掉自己這一筆：同一個專案可能還有另一筆問路在途（例如另一個帳號的分頁正在重啟）
+          set((s) => {
+            const i = s.piRouteChecking.indexOf(project.path);
+            return { piRouteChecking: s.piRouteChecking.filter((_, j) => j !== i) };
+          });
         }
         // 保險室有對得上的 session_id 時，forceNew（重啟）也要先找：同一個對話已有活著的分頁，
         // 再開就是第二個 agent 接同一個保險室對話。普通 Pi 的 forceNew 照舊不去重

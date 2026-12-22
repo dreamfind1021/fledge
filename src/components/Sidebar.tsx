@@ -1,7 +1,7 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useDraggable } from "@dnd-kit/core";
-import { Pin, Folder, FolderOpen, FolderPlus, Search, Settings, ChevronsLeft, ChevronsRight, ChartColumn, Brain, ListTodo, ChevronRight, ChevronDown } from "lucide-react";
+import { Pin, Folder, FolderOpen, FolderPlus, Search, Settings, ChevronsLeft, ChevronsRight, ChartColumn, Brain, ListTodo, ChevronRight, ChevronDown, LoaderCircle } from "lucide-react";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { useAppStore } from "../store/useAppStore";
 import type { Project } from "../lib/sidecar";
@@ -15,12 +15,15 @@ import { FeatherMark } from "./Logo";
 import { FileTree } from "./FileTree";
 import "./Sidebar.css";
 
+// Pi 問路超過這麼久才把尾端換成轉圈：開關關著時問路幾毫秒就回來，原本的綠點或 Pin 不該閃一下
+const PI_CHECKING_SPINNER_DELAY_MS = 300;
+
 function ProjectRow({
-  entry, isOpen, isActive, isDiscovered, isMenuTarget, treeOpen, port,
+  entry, isOpen, isActive, isDiscovered, isMenuTarget, treeOpen, port, isPiChecking,
   onOpen, onContextMenu, onToggleTree, tSide,
 }: {
   entry: Project; isOpen: boolean; isActive: boolean; isDiscovered: boolean;
-  isMenuTarget: boolean; treeOpen: boolean; port: number | null;
+  isMenuTarget: boolean; treeOpen: boolean; port: number | null; isPiChecking: boolean;
   onOpen: () => void; onContextMenu: (e: React.MouseEvent) => void;
   onToggleTree: () => void; tSide: (k: string, o?: Record<string, unknown>) => string;
 }) {
@@ -31,6 +34,13 @@ function ProjectRow({
   });
   const itemClass = ["sidebar-item", isActive ? "is-active" : "", isMenuTarget ? "is-menu-target" : "", isOpen ? "is-open" : ""]
     .filter(Boolean).join(" ");
+  const [spinnerDue, setSpinnerDue] = useState(false);
+  useEffect(() => {
+    if (!isPiChecking) return;
+    const id = window.setTimeout(() => setSpinnerDue(true), PI_CHECKING_SPINNER_DELAY_MS);
+    return () => { window.clearTimeout(id); setSpinnerDue(false); };   // 問路結束就歸零，下一次問路重新等
+  }, [isPiChecking]);
+  const showPiSpinner = isPiChecking && spinnerDue;
   return (
     <div className="sidebar-row-wrap">
       <button ref={setNodeRef} {...attributes} {...listeners} onClick={onOpen} onContextMenu={onContextMenu} className={itemClass}>
@@ -45,7 +55,9 @@ function ProjectRow({
         <span className={`sidebar-item-ico${isDiscovered ? " is-discovered" : ""}`}><Folder size={16} strokeWidth={1.75} /></span>
         <span className="sidebar-item-name">{entry.name}</span>
         <span className="sidebar-item-trail">
-          {isOpen ? <span className="sidebar-live" /> : entry.source === "manual" ? <Pin size={12} strokeWidth={1.75} color="var(--faint)" /> : null}
+          {/* Pi 問路中的轉圈是暫時的，出現時優先於綠點與 Pin */}
+          {showPiSpinner ? <LoaderCircle size={12} strokeWidth={2} className="sidebar-pi-checking" />
+            : isOpen ? <span className="sidebar-live" /> : entry.source === "manual" ? <Pin size={12} strokeWidth={1.75} color="var(--faint)" /> : null}
         </span>
       </button>
       {treeOpen && port != null && <FileTree port={port} rootPath={entry.path} />}
@@ -65,6 +77,7 @@ export function Sidebar({ onOpenPicker, onOpenSettings, onSetVaultWorkspace }: {
   const projects = useAppStore((s) => s.projects);
   const tabs = useAppStore((s) => s.tabs);
   const activeTabId = useAppStore((s) => s.activeTabId);
+  const piRouteChecking = useAppStore((s) => s.piRouteChecking);
   const openTab = useAppStore((s) => s.openTab);
   const setProjectAccount = useAppStore((s) => s.setProjectAccount);
   const removeManual = useAppStore((s) => s.removeManual);
@@ -146,6 +159,7 @@ export function Sidebar({ onOpenPicker, onOpenSettings, onSetVaultWorkspace }: {
         isMenuTarget={isMenuTarget}
         treeOpen={treeOpen.has(p.path)}
         port={port}
+        isPiChecking={piRouteChecking.includes(p.path)}
         onOpen={() => openTab(p)}
         onContextMenu={(e) => openMenu(e, p)}
         onToggleTree={() =>
