@@ -94,6 +94,15 @@ describe("VaultWorkspaceDialog", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  it("組字結束後 0.499 秒按的普通 Esc 會被吃掉一次", () => {
+    vi.mocked(sidecar.fetchWorkspaceSuggestion).mockResolvedValue(null);
+    const onClose = vi.fn();
+    render(<VaultWorkspaceDialog project={project} onClose={onClose} />);
+    compositionEndAt(screen.getByRole("textbox"), 1000);
+    escAt(1499);
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
   it("組字結束超過 0.5 秒後按的 Esc 照樣關", () => {
     vi.mocked(sidecar.fetchWorkspaceSuggestion).mockResolvedValue(null);
     const onClose = vi.fn();
