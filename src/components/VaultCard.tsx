@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { fetchPanelPaths, VaultError } from "../lib/sidecar";
 import { readVaultConfig } from "../lib/appConfigGuard";
@@ -29,6 +29,28 @@ export function VaultCard() {
   const [saved, setSaved] = useState(false);
   // 儲存與帶入進行中，整張卡的輸入與按鈕一起鎖住：否則請求回來時畫面上的草稿已經不是送出的那份，「已儲存」會說謊
   const [busy, setBusy] = useState<null | "save" | "import">(null);
+  // 鎖住時按鈕 disabled，WebKit 會把鍵盤焦點丟到頁面最外層；解鎖後還給按下的那顆鈕。
+  // 只記「按下時焦點就在它上面」的（鍵盤操作）：WebKit 用滑鼠點按鈕不會給它焦點，硬給會多出焦點框
+  const saveBtn = useRef<HTMLButtonElement>(null);
+  const importBtn = useRef<HTMLButtonElement>(null);
+  const refocus = useRef<HTMLButtonElement | null>(null);
+  const rememberFocus = (btn: HTMLButtonElement | null) => {
+    refocus.current = btn !== null && document.activeElement === btn ? btn : null;
+  };
+  useEffect(() => {
+    const btn = refocus.current;
+    if (busy !== null || btn === null) return;
+    refocus.current = null;
+    // 等待中使用者把焦點移到別處就不搶回來
+    if (document.activeElement === null || document.activeElement === document.body) btn.focus();
+  }, [busy]);
+  // 等待中用滑鼠點了任何地方也取消：WebKit 點按鈕或空白不移動焦點，焦點還在 body，上面的判斷分不出來
+  useEffect(() => {
+    if (busy === null) return;
+    const cancel = () => { refocus.current = null; };
+    document.addEventListener("pointerdown", cancel, true);
+    return () => document.removeEventListener("pointerdown", cancel, true);
+  }, [busy]);
 
   // config 第一次就緒才灌進本地 state（同 Settings 訂閱費的寫法）：之後使用者輸入中的值不會被覆蓋
   const [initialized, setInitialized] = useState(false);
@@ -50,8 +72,12 @@ export function VaultCard() {
     setError(key ? t(key) : t("card.errors.save_failed", { msg: e instanceof Error ? e.message : String(e) }));
   };
 
+  // 改任何欄位（含開關）：上一次的「已儲存」與錯誤訊息都不再對應畫面上的值
+  const onEdited = () => { setSaved(false); setError(null); };
+
   const onSave = async () => {
     if (busy !== null || port == null) return;
+    rememberFocus(saveBtn.current);
     setError(null);
     setSaved(false);
     setBusy("save");
@@ -73,6 +99,7 @@ export function VaultCard() {
 
   const onImport = async () => {
     if (busy !== null || port == null) return;
+    rememberFocus(importBtn.current);
     setError(null);
     setSaved(false);
     setBusy("import");
@@ -92,7 +119,7 @@ export function VaultCard() {
     <label className="settings-rrow">
       <span>{label}</span>
       <input className="settings-input" value={value} spellCheck={false} disabled={busy !== null}
-             onChange={(e) => { set(e.target.value); setSaved(false); }} />
+             onChange={(e) => { set(e.target.value); onEdited(); }} />
     </label>
   );
 
@@ -103,7 +130,7 @@ export function VaultCard() {
       {error && <div className="settings-error">{error}</div>}
       <label className="settings-rrow">
         <input type="checkbox" checked={enabled} disabled={busy !== null}
-               onChange={(e) => { setEnabled(e.target.checked); setSaved(false); }} />
+               onChange={(e) => { setEnabled(e.target.checked); onEdited(); }} />
         <span>{t("card.enabled")}</span>
       </label>
       {enabled && (
@@ -112,12 +139,12 @@ export function VaultCard() {
           {field(t("card.python"), python, setPython)}
           {field(t("card.localaiHome"), localaiHome, setLocalaiHome)}
           <div className="settings-rrow">
-            <button type="button" className="settings-btn-ghost" disabled={busy !== null} onClick={() => void onImport()}>{t("card.importPanel")}</button>
+            <button ref={importBtn} type="button" className="settings-btn-ghost" disabled={busy !== null} onClick={() => void onImport()}>{t("card.importPanel")}</button>
           </div>
         </>
       )}
       <div className="settings-rrow">
-        <button type="button" className="settings-btn-primary" disabled={busy !== null} onClick={() => void onSave()}>{t("card.save")}</button>
+        <button ref={saveBtn} type="button" className="settings-btn-primary" disabled={busy !== null} onClick={() => void onSave()}>{t("card.save")}</button>
         {saved && <span className="settings-subs-hint">{t("card.saved")}</span>}
       </div>
     </>

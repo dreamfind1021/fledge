@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import i18n from "../i18n";
 import enVault from "../locales/en/vault.json";
 import * as sidecar from "../lib/sidecar";
@@ -134,5 +134,119 @@ describe("VaultCard", () => {
     await new Promise((r) => setTimeout(r, 0)); // 讓 onSave 的 await 與 setState 都跑完，再斷言「沒出現」
     expect(sidecar.putVaultConfig).not.toHaveBeenCalled();
     expect(screen.queryByText(enVault.card.saved)).toBeNull();
+  });
+
+  // 票 64：改任何欄位（含開關）就清掉上一次的錯誤訊息，跟「已儲存」一樣
+  it("存檔失敗後改路徑欄位，錯誤訊息消失", async () => {
+    useAppStore.setState({ port: 1234, config: cfg(vaultOn) });
+    vi.mocked(sidecar.putVaultConfig).mockRejectedValueOnce(new sidecar.VaultError("vault_python_invalid", 400));
+    render(<VaultCard />);
+    fireEvent.click(screen.getByText(enVault.card.save));
+    await waitFor(() => expect(screen.queryByText(enVault.card.errors.vault_python_invalid)).not.toBeNull());
+    fireEvent.change(screen.getByLabelText(enVault.card.python), { target: { value: "/b/py" } });
+    expect(screen.queryByText(enVault.card.errors.vault_python_invalid)).toBeNull();
+  });
+
+  it("存檔失敗後切換開關，錯誤訊息消失", async () => {
+    useAppStore.setState({ port: 1234, config: cfg(vaultOn) });
+    vi.mocked(sidecar.putVaultConfig).mockRejectedValueOnce(new sidecar.VaultError("vault_python_invalid", 400));
+    render(<VaultCard />);
+    fireEvent.click(screen.getByText(enVault.card.save));
+    await waitFor(() => expect(screen.queryByText(enVault.card.errors.vault_python_invalid)).not.toBeNull());
+    fireEvent.click(screen.getByLabelText(enVault.card.enabled));
+    expect(screen.queryByText(enVault.card.errors.vault_python_invalid)).toBeNull();
+  });
+
+  // 票 64：鎖住時按鈕 disabled，WebKit 會把鍵盤焦點丟到頁面最外層。
+  // 只有按下時焦點就在那顆鈕上（鍵盤操作）才還原：WebKit 用滑鼠點按鈕不會給它焦點
+  describe("存完之後的鍵盤焦點", () => {
+    // jsdom 不會把焦點從 disabled 的鈕移走，對它 blur() 也不起作用：讓暫時的元素接走焦點再拿掉，焦點就落到 body
+    const dropFocusToBody = () => act(() => {
+      const tmp = document.createElement("input");
+      document.body.appendChild(tmp);
+      tmp.focus();
+      tmp.remove();
+    });
+    const deferred = () => {
+      let resolve!: (v: unknown) => void;
+      let reject!: (e: unknown) => void;
+      const p = new Promise((res, rej) => { resolve = res; reject = rej; });
+      return { p, resolve, reject };
+    };
+    const saveBtn = () => screen.getByText(enVault.card.save) as HTMLButtonElement;
+    const importBtn = () => screen.getByText(enVault.card.importPanel) as HTMLButtonElement;
+
+    it("用鍵盤按儲存：存好後焦點回到儲存鈕", async () => {
+      useAppStore.setState({ port: 1234, config: cfg(vaultOn) });
+      const d = deferred();
+      vi.mocked(sidecar.putVaultConfig).mockReturnValueOnce(d.p as never);
+      render(<VaultCard />);
+      saveBtn().focus();
+      fireEvent.click(saveBtn());
+      dropFocusToBody();
+      await act(async () => { d.resolve(cfg(vaultOn)); });
+      expect(document.activeElement).toBe(saveBtn());
+    });
+
+    it("用鍵盤按儲存：存檔失敗也回到儲存鈕", async () => {
+      useAppStore.setState({ port: 1234, config: cfg(vaultOn) });
+      const d = deferred();
+      vi.mocked(sidecar.putVaultConfig).mockReturnValueOnce(d.p as never);
+      render(<VaultCard />);
+      saveBtn().focus();
+      fireEvent.click(saveBtn());
+      dropFocusToBody();
+      await act(async () => { d.reject(new sidecar.VaultError("vault_python_invalid", 400)); });
+      expect(document.activeElement).toBe(saveBtn());
+    });
+
+    it("用鍵盤按帶入：帶入完焦點回到帶入鈕", async () => {
+      useAppStore.setState({ port: 1234, config: cfg(vaultOn) });
+      const d = deferred();
+      vi.mocked(sidecar.fetchPanelPaths).mockReturnValueOnce(d.p as never);
+      render(<VaultCard />);
+      importBtn().focus();
+      fireEvent.click(importBtn());
+      dropFocusToBody();
+      await act(async () => { d.resolve({ repo: "/B", python: "/B/py", localai_home: "" }); });
+      expect(document.activeElement).toBe(importBtn());
+    });
+
+    it("用滑鼠按（按下時焦點不在鈕上）：存好後不去動焦點", async () => {
+      useAppStore.setState({ port: 1234, config: cfg(vaultOn) });
+      const d = deferred();
+      vi.mocked(sidecar.putVaultConfig).mockReturnValueOnce(d.p as never);
+      render(<VaultCard />);
+      fireEvent.click(saveBtn());
+      await act(async () => { d.resolve(cfg(vaultOn)); });
+      expect(document.activeElement).toBe(document.body);
+    });
+
+    it("等待中焦點移到別處：存好後不搶回來", async () => {
+      useAppStore.setState({ port: 1234, config: cfg(vaultOn) });
+      const d = deferred();
+      vi.mocked(sidecar.putVaultConfig).mockReturnValueOnce(d.p as never);
+      render(<><VaultCard /><button type="button">outside</button></>);
+      saveBtn().focus();
+      fireEvent.click(saveBtn());
+      const outside = screen.getByText("outside");
+      act(() => outside.focus());
+      await act(async () => { d.resolve(cfg(vaultOn)); });
+      expect(document.activeElement).toBe(outside);
+    });
+
+    // WebKit 用滑鼠點按鈕或空白不會移動焦點，焦點還在 body：只看 activeElement 分不出「使用者改用滑鼠了」
+    it("等待中用滑鼠點了別處（焦點仍在 body）：存好後不搶回來", async () => {
+      useAppStore.setState({ port: 1234, config: cfg(vaultOn) });
+      const d = deferred();
+      vi.mocked(sidecar.putVaultConfig).mockReturnValueOnce(d.p as never);
+      render(<VaultCard />);
+      saveBtn().focus();
+      fireEvent.click(saveBtn());
+      dropFocusToBody();
+      fireEvent.pointerDown(document.body);
+      await act(async () => { d.resolve(cfg(vaultOn)); });
+      expect(document.activeElement).toBe(document.body);
+    });
   });
 });
