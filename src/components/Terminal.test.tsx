@@ -260,9 +260,17 @@ describe("保險室分頁不開連結（設計 §6.5、計劃審查第 4 條）"
     const handler = (term().options as Record<string, unknown>).linkHandler as
       { activate: (e: MouseEvent, uri: string) => void } | undefined;
     expect(handler).toBeDefined();
-    handler!.activate(new MouseEvent("click"), "https://example.com/?q=x");
+    // xterm 沒給 linkHandler 時的預設是 confirm 之後 window.open（票 64：這兩條也要盯住）。
+    // 用按住 Cmd 的點擊：一般分頁的連結就是 Cmd 點才開，「只有 Cmd 點才開」這種改壞方式普通點擊抓不到
+    const open = vi.spyOn(window, "open").mockImplementation(() => null);
+    const confirm = vi.spyOn(window, "confirm").mockImplementation(() => true);
+    handler!.activate(new MouseEvent("click", { metaKey: true }), "https://example.com/?q=x");
     expect(h.openUrl).not.toHaveBeenCalled();
     expect(h.reveal).not.toHaveBeenCalled();
+    expect(open).not.toHaveBeenCalled();
+    expect(confirm).not.toHaveBeenCalled();
+    open.mockRestore();
+    confirm.mockRestore();
   });
   it("一般分頁照舊註冊連結、不另給 linkHandler", () => {
     render(<Terminal port={1} sessionId="s2" tabId="t2" isActive />);
