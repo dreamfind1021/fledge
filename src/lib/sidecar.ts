@@ -1355,7 +1355,7 @@ export async function fetchPiRoute(port: number, path: string): Promise<PiRoute>
   return (await resp.json()) as PiRoute;
 }
 
-/** 工作區名稱的建議值，只是設定對話框的預填：任何失敗都當沒有建議（null），不打斷使用者 */
+/** 工作區名稱的建議值，只是設定對話框的預填：非 2xx 回 null；連線失敗或回應不是 JSON 時照樣拋錯，由呼叫端吞掉 */
 export async function fetchWorkspaceSuggestion(port: number, path: string): Promise<string | null> {
   const resp = await fetch(`${base(port)}/api/pi/workspace-suggestion`, {
     method: "POST",

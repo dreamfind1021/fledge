@@ -5,6 +5,7 @@ import i18n from "./i18n";
 import { invoke } from "@tauri-apps/api/core";
 import { useAppStore } from "./store/useAppStore";
 import type { BootstrapResult, Tab } from "./store/useAppStore";
+import type { Project } from "./lib/sidecar";
 import appEn from "./locales/en/app.json";
 import { registerTerminal, unregisterTerminal } from "./lib/terminalRegistry";
 import { applyTermFontAction, getTermFontSize } from "./lib/termFontSize";
@@ -12,8 +13,15 @@ import { applyTermFontAction, getTermFontSize } from "./lib/termFontSize";
 // App 掛了一整棵樹（xterm、dnd-kit、Tauri plugin…）——這裡只驗啟動接線，
 // 把重量級子樹換成空殼，讓測試聚焦在 App 自己的邏輯。
 vi.mock("./components/Sidebar", () => ({
-  Sidebar: ({ onOpenSettings }: { onOpenSettings: () => void }) => (
-    <button data-testid="sidebar-settings" onClick={onOpenSettings} />
+  Sidebar: ({ onOpenSettings, onSetVaultWorkspace }: {
+    onOpenSettings: () => void; onSetVaultWorkspace?: (p: Project) => void;
+  }) => (
+    <>
+      <button data-testid="sidebar-settings" onClick={onOpenSettings} />
+      {/* 右鍵「設定保險室工作區…」：真的側欄要開關打開才有這一項，這裡直接露出來 */}
+      <button data-testid="sidebar-vault-ws" onClick={() => onSetVaultWorkspace?.(
+        { name: "demo", path: "/p/demo", account: "work", source: "root", root: "/p", recent: null })} />
+    </>
   ),
 }));
 vi.mock("./components/Workspace", () => ({ Workspace: () => <div /> }));
@@ -30,6 +38,13 @@ vi.mock("./components/Settings", () => ({
   ),
 }));
 vi.mock("./components/ProjectPicker", () => ({ ProjectPicker: () => <div /> }));
+vi.mock("./components/VaultWorkspaceDialog", () => ({
+  VaultWorkspaceDialog: ({ project, onClose }: { project: Project; onClose: () => void }) => (
+    <div data-testid="vault-ws-dialog" data-project={project.name}>
+      <button data-testid="vault-ws-dialog-close" onClick={onClose} />
+    </div>
+  ),
+}));
 vi.mock("./components/Onboarding", () => ({
   // 有沒有收到 onDismiss＝畫不畫 ×（× 本身的行為在 Onboarding.test.tsx）；
   // onboarding-done 代表完成頁的「進入 Fledge」；data-resume 露出收到的續作來源（沒收到＝空字串）
@@ -613,5 +628,51 @@ describe("終端機字級快捷鍵", () => {
     press("t");
     press("=");
     expect(getTermFontSize()).toBe(13);
+  });
+});
+
+// 票 64：右鍵「設定保險室工作區…」的對話框由 App 持有開關（vaultWorkspaceTarget）。
+// Esc 是對話框自己的事（VaultWorkspaceDialog.test.tsx）；Cmd+W 與 modalOpen 是 App 的
+describe("App：保險室工作區對話框的開關", () => {
+  // 「App 啟動接線」那組把 requestCloseTab 換成 vi.fn() 沒有換回來；describe 的本體在任何測試跑之前就執行，這裡抓到的是真的
+  const realRequestCloseTab = useAppStore.getState().requestCloseTab;
+  beforeEach(async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    await i18n.changeLanguage("zh-TW");
+    useAppStore.setState({
+      startup: "running", startupError: null, port: 1234, config: null, tabs: [], activeTabId: null,
+      backendStatus: "up", claudeFound: true, permissionError: false, pendingCloseTabId: null,
+      bootstrap: stubBootstrap({ firstRun: false, projectsError: null }), requestCloseTab: realRequestCloseTab,
+    });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    cleanup();
+  });
+
+  async function openDialog(ui: ReturnType<typeof render>) {
+    await settleSplash();
+    act(() => { ui.getByTestId("sidebar-vault-ws").click(); });
+    expect(ui.getByTestId("vault-ws-dialog").dataset.project).toBe("demo");
+  }
+
+  it("從側欄打開時 modalOpen 為 true；對話框自己關掉後回到 false", async () => {
+    const ui = render(<App />);
+    await openDialog(ui);
+    expect(useAppStore.getState().modalOpen).toBe(true);
+    act(() => { ui.getByTestId("vault-ws-dialog-close").click(); });
+    expect(ui.queryByTestId("vault-ws-dialog")).toBeNull();
+    expect(useAppStore.getState().modalOpen).toBe(false);
+  });
+
+  it("對話框開著時 Cmd+W 只關對話框，不去關作用中的分頁", async () => {
+    useAppStore.setState({ tabs: [liveTab("demo")], activeTabId: "tab-1" });
+    const ui = render(<App />);
+    await openDialog(ui);
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "w", metaKey: true, cancelable: true, bubbles: true }));
+    });
+    expect(useAppStore.getState().pendingCloseTabId).toBeNull();
+    expect(ui.queryByTestId("vault-ws-dialog")).toBeNull();
   });
 });

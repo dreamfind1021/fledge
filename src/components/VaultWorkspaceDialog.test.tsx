@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import i18n from "../i18n";
 import enVault from "../locales/en/vault.json";
 import * as sidecar from "../lib/sidecar";
@@ -51,5 +51,66 @@ describe("VaultWorkspaceDialog", () => {
     expect(onClose).not.toHaveBeenCalled();
     fireEvent.click(screen.getByText(enVault.dialog.clear));
     await waitFor(() => expect(sidecar.putVaultWorkspace).toHaveBeenLastCalledWith(1234, "/r/會議", ""));
+  });
+
+  it("Esc 關掉對話框", () => {
+    vi.mocked(sidecar.fetchWorkspaceSuggestion).mockResolvedValue(null);
+    const onClose = vi.fn();
+    render(<VaultWorkspaceDialog project={project} onClose={onClose} />);
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  // 票 64：輸入法組字中的 Esc、Enter 是給輸入法的。WKWebView 裡確認組字的那一下，
+  // keydown 可能是 isComposing=false、keyCode=229，兩種形狀都要擋
+  const IME_SHAPES: Array<[string, KeyboardEventInit]> = [["isComposing", { isComposing: true }], ["keyCode 229", { keyCode: 229 }]];
+
+  it.each(IME_SHAPES)("輸入法組字中按 Esc（%s）不關對話框", (_shape, ime) => {
+    vi.mocked(sidecar.fetchWorkspaceSuggestion).mockResolvedValue(null);
+    const onClose = vi.fn();
+    render(<VaultWorkspaceDialog project={project} onClose={onClose} />);
+    fireEvent.keyDown(window, { key: "Escape", ...ime });
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it.each(IME_SHAPES)("輸入法組字中按 Enter（%s）不送出；組完再按 Enter 才送出", async (_shape, ime) => {
+    vi.mocked(sidecar.fetchWorkspaceSuggestion).mockResolvedValue(null);
+    vi.mocked(sidecar.putVaultWorkspace).mockResolvedValue(cfg());
+    render(<VaultWorkspaceDialog project={project} onClose={vi.fn()} />);
+    const input = screen.getByRole("textbox");
+    fireEvent.change(input, { target: { value: "notes" } });
+    fireEvent.keyDown(input, { key: "Enter", ...ime });
+    expect(sidecar.putVaultWorkspace).not.toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(sidecar.putVaultWorkspace).toHaveBeenCalledWith(1234, "/r/會議", "notes"));
+  });
+
+  it("建議值晚到：欄位沒動過就照樣預填", async () => {
+    let resolveSuggestion!: (s: string | null) => void;
+    vi.mocked(sidecar.fetchWorkspaceSuggestion).mockReturnValue(new Promise((r) => { resolveSuggestion = r; }));
+    render(<VaultWorkspaceDialog project={project} onClose={vi.fn()} />);
+    const input = screen.getByRole("textbox") as HTMLInputElement;
+    await act(async () => { resolveSuggestion("team-notes"); });
+    expect(input.value).toBe("team-notes");
+  });
+
+  it("建議值晚到：使用者已經打過字又清空，不填進欄位", async () => {
+    let resolveSuggestion!: (s: string | null) => void;
+    vi.mocked(sidecar.fetchWorkspaceSuggestion).mockReturnValue(new Promise((r) => { resolveSuggestion = r; }));
+    render(<VaultWorkspaceDialog project={project} onClose={vi.fn()} />);
+    const input = screen.getByRole("textbox") as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "n" } });
+    fireEvent.change(input, { target: { value: "" } });
+    await act(async () => { resolveSuggestion("team-notes"); });
+    expect(input.value).toBe("");
+  });
+
+  it("沒有對應文案的判別碼：顯示通用的儲存失敗", async () => {
+    vi.mocked(sidecar.fetchWorkspaceSuggestion).mockResolvedValue(null);
+    vi.mocked(sidecar.putVaultWorkspace).mockRejectedValue(new sidecar.VaultError("disk_full", 500));
+    render(<VaultWorkspaceDialog project={project} onClose={vi.fn()} />);
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "foo" } });
+    fireEvent.click(screen.getByText(enVault.dialog.save));
+    await waitFor(() => expect(screen.queryByText("Save failed: vault request failed: 500")).not.toBeNull());
   });
 });
