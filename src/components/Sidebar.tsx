@@ -15,8 +15,9 @@ import { FeatherMark } from "./Logo";
 import { FileTree } from "./FileTree";
 import "./Sidebar.css";
 
-// Pi 問路超過這麼久才把尾端換成轉圈：開關關著時問路幾毫秒就回來，原本的綠點或 Pin 不該閃一下
-const PI_CHECKING_SPINNER_DELAY_MS = 300;
+// Pi 問路超過這麼久才把尾端換成轉圈，原本的綠點或 Pin 不該閃一下：開關關著時問路幾毫秒就回來；
+// 開著、工作站在維護模式時約 0.3 秒（真機實測中位 0.29、最長 0.34），門檻設 0.3 會約五次閃一次
+const PI_CHECKING_SPINNER_DELAY_MS = 500;
 
 function ProjectRow({
   entry, isOpen, isActive, isDiscovered, isMenuTarget, treeOpen, port, isPiChecking,

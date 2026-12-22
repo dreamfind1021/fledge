@@ -106,7 +106,7 @@ describe("Sidebar 的「用 Pi 開啟」", () => {
   });
 
   // 票 64：保險室開關開著時問路要等工作站回話（最長 15 秒），這段時間還沒有分頁可看。
-  // 問路超過 0.3 秒才轉圈：開關關著時問路幾毫秒就回來，原本的綠點或 Pin 不該閃一下
+  // 問路超過 0.5 秒才轉圈：開關關著時問路幾毫秒就回來，原本的綠點或 Pin 不該閃一下
   describe("問路中的轉圈", () => {
     beforeEach(() => { vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] }); });
     afterEach(() => { vi.useRealTimers(); });
@@ -118,44 +118,44 @@ describe("Sidebar 的「用 Pi 開啟」", () => {
     const checking = (paths: string[]) => act(() => { useAppStore.setState({ piRouteChecking: paths }); });
     const wait = (ms: number) => act(() => { vi.advanceTimersByTime(ms); });
 
-    it("用 Pi 開啟：問路超過 0.3 秒時專案列轉圈，問路回來就消失", async () => {
+    it("用 Pi 開啟：問路超過 0.5 秒時專案列轉圈，問路回來就消失", async () => {
       let resolveRoute!: (r: sidecar.PiRoute) => void;
       vi.mocked(sidecar.fetchPiRoute).mockReturnValueOnce(new Promise((r) => { resolveRoute = r; }));
       const { container } = renderSidebar(false);
       fireEvent.contextMenu(screen.getByText("fledge"));
       fireEvent.click(screen.getByText(enSidebar.menu.openPiWindow));
-      wait(300);
+      wait(500);
       expect(row().querySelector(".sidebar-pi-checking")).not.toBeNull();
       await act(async () => { resolveRoute({ route: "normal" }); });
-      wait(300);   // 分頁建好後專案搬到「開啟中」、列重新掛載、計時歸零：再等一次，問路中的記號沒拿掉就會在這裡轉起來
+      wait(500);   // 分頁建好後專案搬到「開啟中」、列重新掛載、計時歸零：再等一次，問路中的記號沒拿掉就會在這裡轉起來
       expect(container.querySelector(".sidebar-pi-checking")).toBeNull();
     });
 
-    it("開著分頁的專案問路不到 0.3 秒：綠點不動、沒有轉圈", () => {
+    it("開著分頁的專案問路不到 0.5 秒：綠點不動、沒有轉圈", () => {
       withOpenTab();
       renderSidebar(false);
       checking(["/w/fledge"]);
-      wait(299);
+      wait(499);
       expect(row().querySelector(".sidebar-pi-checking")).toBeNull();
       expect(row().querySelector(".sidebar-live")).not.toBeNull();
     });
 
-    it("開著分頁的專案問路滿 0.3 秒：轉圈取代綠點；問路結束就收掉轉圈", () => {
+    it("開著分頁的專案問路滿 0.5 秒：轉圈取代綠點；問路結束就收掉轉圈", () => {
       withOpenTab();
       renderSidebar(false);
       checking(["/w/fledge"]);
-      wait(300);
+      wait(500);
       expect(row().querySelector(".sidebar-pi-checking")).not.toBeNull();
       expect(row().querySelector(".sidebar-live")).toBeNull();
       checking([]);
       expect(row().querySelector(".sidebar-pi-checking")).toBeNull();
     });
 
-    it("問路結束後再問一次：重新等 0.3 秒才轉圈", () => {
+    it("問路結束後再問一次：重新等 0.5 秒才轉圈", () => {
       withOpenTab();
       renderSidebar(false);
       checking(["/w/fledge"]);
-      wait(300);
+      wait(500);
       checking([]);
       checking(["/w/fledge"]);
       wait(100);
