@@ -960,6 +960,41 @@ def test_child_side_error_never_leaves_a_clone(rig, monkeypatch, tmp_path, case)
     assert rig.closed == [session.session_id]
 
 
+def test_exec_failure_is_logged_without_paths(rig, tmp_path, caplog):
+    broken = tmp_path / "secret-tool"
+    broken.write_bytes(b"\x00\x01 not a program")
+    broken.chmod(0o755)
+    with caplog.at_level("DEBUG", logger="fledge_sidecar.pty_bridge"):
+        session = _within(2, lambda: rig.start(ready=False, command=[str(broken), "secret-arg"]))
+    assert f"OSError errno={errno.ENOEXEC}" in caplog.text
+    assert "secret" not in caplog.text and str(tmp_path) not in caplog.text
+    _until(lambda: not session.alive(), 2, "子程序結束")
+    assert rig.bridge.close_session(session.session_id) is True
+
+
+@pytest.mark.parametrize("where", ["during_init", "after_init"])
+def test_interrupt_while_creating_is_cleaned_up_and_raised(rig, monkeypatch, where):
+    # KeyboardInterrupt 之類不能被吞掉，也不能留下沒人管的程序或不完整的 Session
+    made = _record_fork(monkeypatch)
+
+    def interrupted(*_a):
+        raise KeyboardInterrupt(where)
+    if where == "during_init":
+        monkeypatch.setattr(pp, "_make_eof_intr", interrupted)
+    else:
+        monkeypatch.setattr(pp.PtyProcess, "setwinsize", interrupted)
+    gc.collect()
+    fds = len(os.listdir("/dev/fd"))
+    with pytest.raises(KeyboardInterrupt, match=where):
+        _within(4, lambda: rig.start(_QUIET_LOOP, ready=False))
+    pid, master = made[0]
+    assert _gone(pid)
+    with pytest.raises(OSError):
+        os.fstat(master)
+    assert len(os.listdir("/dev/fd")) == fds     # exec 用的 pipe 也要關掉
+    assert rig.bridge.live_ids() == set() and rig.closed == []
+
+
 def test_create_after_close_all_snapshot(rig, monkeypatch):
     from fledge_sidecar import pty_bridge
 
@@ -972,6 +1007,8 @@ def test_create_after_close_all_snapshot(rig, monkeypatch):
         release.wait(10)
         return pty
     monkeypatch.setattr(pty_bridge, "_spawn_tracked", slow_spawn)
+    sent, real_kill = [], os.kill
+    monkeypatch.setattr(os, "kill", lambda pid, sig: (sent.append(sig), real_kill(pid, sig))[1])
     creator, box = _spawned_thread(lambda: rig.start(_BEHAVIOURS["ignores_hup"], ready=False))
     assert spawned.wait(5)
     _within(2, rig.bridge.close_all)     # 清單裡沒有它
@@ -979,6 +1016,8 @@ def test_create_after_close_all_snapshot(rig, monkeypatch):
     creator.join(4)
     assert not creator.is_alive() and "error" not in box
     session = box["value"]
+    # 不先請它自己結束：等待期間 sidecar 可能先消失，不理 SIGHUP 的程序就變成孤兒
+    assert [sig for sig in sent if sig] == [signal.SIGKILL]
     assert _gone(session.pty.pid)
     assert rig.bridge.live_ids() == set()
     assert rig.closed == [session.session_id]
@@ -1138,18 +1177,19 @@ def test_drain_unblocks_process_stuck_on_output(rig, no_grace, tmp_path):
 def test_drain_skips_what_it_must_not_touch(rig, no_grace):
     script = "echo READY; echo KEEP; exec sleep 60"
     plain = rig.start("echo KEEP; exec sleep 60", tracked=False, ready=False)
-    taken = rig.start(script)
+    taken, taken2 = rig.start(script), rig.start(script)
     closing = rig.start("trap '' HUP; stty -echo; echo READY; read l; echo KEEP; exec sleep 60")
     assert closing.begin_close()             # 關閉中：排空由關閉流程獨自做
     rig.bridge.write(closing.session_id, b"\n")
-    rig.bridge.write(taken.session_id, b"KEEP")       # 回顯，確保有未讀輸出
-    sessions = (plain, taken, closing)
-    _until(lambda: all(_pending(s) for s in sessions), what="三個都有未讀輸出")
-    with taken.reading(0) as mine:
-        assert mine
+    for s in (taken, taken2):
+        rig.bridge.write(s.session_id, b"KEEP")       # 回顯，確保有未讀輸出
+    sessions = (plain, taken, taken2, closing)
+    _until(lambda: all(_pending(s) for s in sessions), what="每個都有未讀輸出")
+    with taken.reading(0) as mine, taken2.reading(0) as mine2:
+        assert mine and mine2
         t = time.monotonic()
         _within(1, rig.bridge.drain_unattended)
-        assert time.monotonic() - t < 0.1    # 都不等
+        assert time.monotonic() - t < 0.3    # 都不等；兩個被占住，各等 0.2 秒就會超過
         assert all(_pending(s) for s in sessions)
     closing.end_close()
     for bad_id in ("沒有這個", plain.session_id):
@@ -1212,9 +1252,22 @@ def test_untracked_session_behaviour_unchanged(monkeypatch):
 
     calls = []
 
+    readable, feeder = os.pipe()             # select 要真的 fd
+    os.write(feeder, b"x")
+
     class _Pty:
-        fd = 7
+        fd = readable
         answer: object = True
+
+        def read(self, size):
+            calls.append(f"read:{size}")
+            return b"data"
+
+        def write(self, data):
+            calls.append(f"write:{data!r}")
+
+        def setwinsize(self, rows, cols):
+            calls.append(f"setwinsize:{rows}x{cols}")
 
         def isalive(self):
             calls.append("isalive")
@@ -1246,6 +1299,12 @@ def test_untracked_session_behaviour_unchanged(monkeypatch):
     assert bridge.is_alive("s") is False
     assert calls == ["isalive", "isalive"]
 
+    calls.clear()
+    assert bridge.read_nonblocking("s", size=10) == b"data"
+    bridge.write("s", b"in")
+    bridge.setwinsize("s", 3, 4)
+    assert calls == ["read:10", "write:b'in'", "setwinsize:3x4"]
+
     # 關不掉而且還活著：留著、不收尾；結束後再關：收尾恰一次
     pty.answer = True
     calls.clear()
@@ -1255,6 +1314,17 @@ def test_untracked_session_behaviour_unchanged(monkeypatch):
     pty.answer = False
     bridge.close_session("s")
     assert bridge.live_ids() == set() and closed == ["s"]
+
+    # close_all：先收尾再關，關不掉也照樣清空，不查存活
+    bridge.sessions["s"] = session
+    calls.clear()
+    closed.clear()
+    bridge.on_close = lambda s: calls.append(f"on_close:{s.session_id}")
+    bridge.close_all()
+    assert calls == ["on_close:s", "close:True"]
+    assert bridge.live_ids() == set()
+    os.close(readable)
+    os.close(feeder)
 
 
 def test_untracked_close_reports_result(monkeypatch):

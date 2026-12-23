@@ -29,7 +29,8 @@ _CLOSE_POLL_SECONDS = 0.05
 
 # ---- 以下只用在調度建立的 session（tracked）----
 # 關閉的步驟：先請它自己結束，不聽再強制。
-_TRACKED_CLOSE_STEPS = ((signal.SIGHUP, 1.5), (signal.SIGKILL, 2.0))
+_TRACKED_KILL_STEP = (signal.SIGKILL, 2.0)
+_TRACKED_CLOSE_STEPS = ((signal.SIGHUP, 1.5), _TRACKED_KILL_STEP)
 _TRACKED_POLL_SECONDS = 0.02
 # 每次讀最多拿著讀取權多久；關閉流程等讀取權的時間要比它長，才等得到目前的讀取者放手。
 _READ_HOLD_SECONDS = 0.2
@@ -72,15 +73,16 @@ class _TrackedPty(PtyProcess):
 
     def __init__(self, pid: int, fd: int) -> None:
         self.pid, self.fd = pid, fd
-        self.init_error: Exception | None = None
+        self.init_error: BaseException | None = None
         self.created.append(self)
         try:
             super().__init__(pid, fd)
             # 只有一個讀取者也不夠：select 說可讀之後，程序仍可以把輸出清掉（tcflush），
             # 阻塞的 read 會就此卡住，關閉流程走不到 SIGKILL。
             os.set_blocking(fd, False)
-        except Exception as e:
-            # 不往外拋：spawn 裡 exec 用的 pipe 只有它自己關得掉，拋出去每次會多留 2 個 fd
+        except BaseException as e:
+            # 不往外拋：spawn 裡 exec 用的 pipe 只有它自己關得掉，拋出去每次會多留 2 個 fd。
+            # 連 KeyboardInterrupt 也先記下，收拾完再由建立者拋出，否則會交出一個不完整的物件
             self.init_error = e
         self.delayafterclose = 0   # close() 只在程序已回收後才呼叫，不必再等核心更新狀態
 
@@ -127,10 +129,16 @@ def _spawn_tracked(command: list[str], cwd: str, env: dict[str, str]) -> _Tracke
     if not made:
         assert error is not None   # spawn 正常返回就一定建立過控制物件
         raise error
-    if error is not None:
-        # 程序已經開過、也管得到，就是建立成功；拋錯會讓呼叫端以為可以重試，同一份工作開兩次
-        logger.warning("spawn 在取得控制物件之後出錯，照常登記：%s", type(error).__name__)
-    return made.pop()
+    pty = made.pop()
+    if isinstance(error, Exception):
+        # 程序已經開過、也管得到，就是建立成功；拋錯會讓呼叫端以為可以重試，同一份工作開兩次。
+        # 只記類別與錯誤碼，訊息裡會有路徑。這裡看得到的是 exec 失敗；cwd 進不去是子程序
+        # 自己結束的，父程序收不到錯誤，不會有任何紀錄。
+        logger.warning("spawn 在取得控制物件之後出錯，照常登記：%s errno=%s",
+                       type(error).__name__, getattr(error, "errno", None))
+    elif error is not None:
+        pty.init_error = pty.init_error or error   # 中斷不能吞掉：交給建立者收拾完再拋出
+    return pty
 
 
 @dataclass
@@ -422,8 +430,10 @@ class PtyBridge:
             # 晚於 close_all 也照常登記：關不掉時才不會失聯
             self.sessions[session_id] = session
             is_late = self._is_shut_down
-        if is_late:   # close_all 的清單裡沒有它，不會有別人來關
-            self._close_tracked(session)
+        if is_late:
+            # close_all 的清單裡沒有它，不會有別人來關。不先送 SIGHUP 等它：sidecar 正在結束，
+            # 等待期間可能先消失，不理 SIGHUP 的程序就變成孤兒；剛建立的也沒有東西要保存
+            self._close_tracked(session, (_TRACKED_KILL_STEP,))
         return session
 
     def _discard_incomplete(self, pty: _TrackedPty) -> None:
