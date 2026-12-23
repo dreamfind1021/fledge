@@ -3,8 +3,8 @@ from fledge_sidecar.usage import pricing
 
 
 def test_normalize_claude_alias_and_suffix():
-    assert pricing.normalize_claude_model("opus") == "claude-opus-5-5"  # 裸別名指向現役 opus
-    assert pricing.normalize_claude_model("sonnet") == "claude-sonnet-5-5"  # 裸別名指向最新 sonnet
+    assert pricing.normalize_claude_model("opus") == "claude-opus-5-6"  # 裸別名指向現役 opus
+    assert pricing.normalize_claude_model("sonnet") == "claude-sonnet-5-6"  # 裸別名指向最新 sonnet
     assert pricing.normalize_claude_model("haiku") == "claude-haiku-5-5"  # 裸別名指向現役 haiku
     assert pricing.normalize_claude_model("claude-haiku-4-5-20251001") == "claude-haiku-4-5"
     assert pricing.normalize_claude_model("claude-fable-5") == "claude-fable-5"
@@ -119,11 +119,11 @@ def test_normalize_codex_size_variants_never_get_fullsize_price():
 
 
 def test_normalize_codex_gpt56_tiers_have_own_price_bands():
-    # gpt-5.6 以 sol/terra/luna tier 命名＝各自獨立價格帶（LiteLLM 2026-08-26 釘價）
+    # gpt-5.6 以 sol/terra/luna tier 命名＝各自獨立價格帶（sol 2026-12-23 上游漲價，terra／luna 為 2026-08-26 價）
     assert pricing.normalize_codex_model("gpt-5.6-sol") == "gpt-5.6-sol"
     assert pricing.normalize_codex_model("gpt-5.6-terra-2026-07-09") == "gpt-5.6-terra"
     # 三欄全鎖（in/cached/out）：1M in 含 0.4M cached + 0.1M out
-    for model, (p_in, p_cached, p_out) in [("gpt-5.6-sol", (4.0, 0.4, 20.0)),
+    for model, (p_in, p_cached, p_out) in [("gpt-5.6-sol", (5.0, 0.5, 30.0)),
                                            ("gpt-5.6-terra", (2.0, 0.2, 12.0)),
                                            ("gpt-5.6-luna", (0.2, 0.02, 1.2))]:
         cost, missing = pricing.codex_cost(model, 1_000_000, 400_000, 100_000)
