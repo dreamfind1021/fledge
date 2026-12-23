@@ -168,17 +168,14 @@ def list_requests(where: Where, run_id: str | None = None, *,
                     skipped += 1
 
             candidates: list[tuple[int, str, os.stat_result | None]] = []
-            present: list[str] = []
             for request_id in names:
                 try:
                     st = _lstat_entry(folder_fd, request_id)
                 except FileNotFoundError:
-                    continue                   # 列舉之後就不見了，不算在內
+                    continue                   # 列舉之後就不見了：不列出，但仍算看過（留在 names）
                 except OSError:
-                    present.append(request_id)
                     candidates.append((0, request_id, None))
                     continue
-                present.append(request_id)
                 if settled.get(request_id) == _stamp(st):
                     continue
                 candidates.append((st.st_mtime_ns, request_id, st))
@@ -195,7 +192,7 @@ def list_requests(where: Where, run_id: str | None = None, *,
         [f for f in found if f is not None],
         len(candidates) > cap,
         skipped,
-        frozenset(present) if len(present) <= limits.NAMES_MAX else None,
+        frozenset(names) if len(names) <= limits.NAMES_MAX else None,
     )
 
 
@@ -238,7 +235,6 @@ def create_run_dir(run_id: str) -> Path:
     if not ID_RE.fullmatch(run_id):
         raise ValueError("invalid run_id")
     root = dispatch_root()
-    root.parent.mkdir(parents=True, exist_ok=True)
     try:
         os.mkdir(root)
     except FileExistsError:

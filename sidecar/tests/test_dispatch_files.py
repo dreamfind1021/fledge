@@ -189,10 +189,10 @@ def test_listing_stops_at_limit_and_says_truncated(where, cap, root, monkeypatch
     run_id = "r1" if where == "proposals" else None
     for i in range(cap - 1):
         _put(folder, f"new{i:02d}.json", mtime=2_000_000 + i)
-    exactly = files.list_requests(where, run_id)
-    assert exactly.truncated is False
-    # 兩個同時間的舊檔只剩一個名額：依檔名取 old-a
     _put(folder, "old-b.json", mtime=1_000_000)
+    exactly = files.list_requests(where, run_id)
+    assert (len(exactly.files), exactly.truncated) == (cap, False)   # 剛好到上限
+    # 再多一個：兩個同時間的舊檔只剩一個名額，依檔名取 old-a
     _put(folder, "old-a.json", mtime=1_000_000)
     listing = files.list_requests(where, run_id)
     assert len(listing.files) == cap
@@ -267,6 +267,8 @@ def test_entry_removed_while_listing_is_left_out(root, monkeypatch):
     listing = _listing()
     assert listing.status == "ok"
     assert [f.id for f in listing.files] == ["stays"]
+    # 看過的就要算數：漏掉它，檔案再出現時會被誤當成新的
+    assert listing.names == {"stays", "goes"}
 
 
 def test_create_run_dir_makes_the_whole_path(root):
@@ -275,6 +277,29 @@ def test_create_run_dir_makes_the_whole_path(root):
     assert (made / "proposals").is_dir()
     assert files.create_run_dir("r2").is_dir()   # root 與 runs 已存在時照樣能建
     assert _listing().status == "ok"
+
+
+def test_create_run_dir_does_not_create_parents(tmp_path, monkeypatch):
+    monkeypatch.setenv("FLEDGE_DISPATCH_DIR", str(tmp_path / "missing" / "dispatch"))
+    with pytest.raises(FileNotFoundError):
+        files.create_run_dir("r1")
+    assert not (tmp_path / "missing").exists()
+
+
+@pytest.mark.parametrize("make", ["parent_is_file", "root_is_file", "root_is_symlink"])
+def test_create_run_dir_bad_root_is_not_reported_as_existing(make, tmp_path, monkeypatch):
+    # FileExistsError 只能代表「run_id 已存在」，呼叫端靠它分辨
+    blocker = tmp_path / "blocker"
+    if make == "root_is_symlink":
+        (tmp_path / "elsewhere").mkdir()
+        blocker.symlink_to(tmp_path / "elsewhere", target_is_directory=True)
+    else:
+        blocker.write_bytes(b"")
+    target = blocker / "dispatch" if make == "parent_is_file" else blocker
+    monkeypatch.setenv("FLEDGE_DISPATCH_DIR", str(target))
+    with pytest.raises(OSError) as caught:
+        files.create_run_dir("r1")
+    assert not isinstance(caught.value, FileExistsError)
 
 
 def test_create_run_dir_refuses_existing(root):
