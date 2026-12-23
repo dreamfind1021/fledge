@@ -6,6 +6,7 @@ import hashlib
 import os
 import select
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -565,6 +566,28 @@ def test_alive_never_blocks(rig, behaviour):
     _within(4, rig.bridge.close_session, session.session_id)
 
 
+def test_close_reads_pending_output(rig, monkeypatch):
+    # 有些程序被強制結束後，久一點也會自己走完，光看「關得掉」分不出有沒有排空；
+    # 所以直接記錄關閉流程讀到了什麼，讀到之前不讓訊號生效
+    session = rig.start("stty -echo; echo READY; read l; echo KEEP; exec sleep 60")
+    rig.bridge.write(session.session_id, b"\n")
+    _until(lambda: _pending(session), what="還沒被讀走的輸出")
+    real_read, real_kill, fd, drained = os.read, os.kill, session.pty.fd, []
+
+    def read(target, size):
+        data = real_read(target, size)
+        if target == fd and data:
+            drained.append((threading.current_thread(), data))
+        return data
+
+    monkeypatch.setattr(os, "read", read)
+    monkeypatch.setattr(os, "kill", lambda pid, sig: real_kill(pid, sig) if drained else None)
+    closer, box = _spawned_thread(rig.bridge.close_session, session.session_id)
+    closer.join(4)
+    assert box == {"value": True}
+    assert drained[0] == (closer, b"KEEP\r\n")
+
+
 def test_alive_records_exit_status(rig):
     session = rig.start_behaviour("already_exited")
     assert session.alive() is False
@@ -924,22 +947,34 @@ def test_output_flushed_between_select_and_read(rig, monkeypatch):
 
 
 @pytest.mark.parametrize("closing", [False, True], ids=["idle", "closing"])
-def test_slow_reader_gets_every_byte_in_order(rig, closing):
+def test_slow_reader_gets_every_byte_in_order(rig, monkeypatch, tmp_path, closing):
     data = b"".join(b"%07d " % i for i in range(5000))   # 40 KB，遠超過終端機緩衝區；亂序或漏掉都會改變摘要
     child = (
         "import hashlib, os, sys, time, tty\n"
         "tty.setraw(0); os.write(1, b'READY')\n"
         "h = hashlib.sha256(); left = int(sys.argv[1])\n"
-        "time.sleep(0.5)\n"        # 先不讀：讓寫入端真的碰到緩衝區滿、等到逾時再續寫
+        "while not os.path.exists(sys.argv[2]): time.sleep(0.01)\n"      # 放行之前不讀
         "while left:\n"
         "    d = os.read(0, min(left, 700)); h.update(d); left -= len(d); time.sleep(0.002)\n"
         "os.write(1, h.hexdigest().encode()); time.sleep(60)\n"
     )
-    session = rig.start(command=[sys.executable, "-c", child, str(len(data))])
+    go, blocked, real_write = tmp_path / "go", threading.Event(), os.write
+    session = rig.start(command=[sys.executable, "-c", child, str(len(data)), str(go)])
+    fd = session.pty.fd
+
+    def write(target, chunk):
+        try:
+            return real_write(target, chunk)
+        except BlockingIOError:
+            if target == fd:
+                blocked.set()
+            raise
+    monkeypatch.setattr(os, "write", write)
     writer, _ = _spawned_thread(rig.bridge.write, session.session_id, data)
-    _until(lambda: not select.select([], [session.pty.fd], [], 0)[1], what="緩衝區寫滿")
+    assert blocked.wait(5)     # 緩衝區滿了，寫入端等過一輪、再試仍寫不進去
     if closing:      # 關閉開始之前已經進來的寫入照常做完
         assert session._control.claim_close()
+    go.touch()
     writer.join(15)
     assert not writer.is_alive()
     if closing:
@@ -988,6 +1023,22 @@ def test_blocked_write_released_on_close(rig):
     writer.join(1)
     assert not writer.is_alive() and "error" not in box
     assert session.pty.fd == -1
+
+
+def test_blocked_write_leaves_when_terminal_is_retired(rig):
+    # 建立失敗的補收會先讓終端機退休；寫入的人不走，主控端就關不掉，程序也可能因此結束不了
+    session = rig.start("trap '' HUP; stty raw -echo; echo READY; while :; do sleep 0.2; done")
+    control = session._control
+    writer, box = _spawned_thread(rig.bridge.write, session.session_id, b"x" * 1_000_000)
+    _until(lambda: not select.select([], [session.pty.fd], [], 0)[1], what="緩衝區寫滿")
+    assert control.claim_close()
+    control.retire_fd()
+    writer.join(1)
+    assert not writer.is_alive() and "error" not in box
+    assert session.alive() is True        # 不是因為程序結束才放開
+    assert session.pty.fd == -1
+    control.signal(signal.SIGKILL)
+    _until(lambda: not session.alive(), what="程序結束")
 
 
 def test_error_after_control_object_returns_session(rig, monkeypatch):
@@ -1083,6 +1134,46 @@ def test_init_failure_is_cleaned_up(rig, monkeypatch, stage):
     assert select.select([neighbour.pty.fd], [], [], 5)[0] and b"ping" in neighbour.pty.read()
     real_close(other)
     neighbour.pty.close(force=True)
+
+
+def test_interrupt_right_after_fork_is_cleaned_up(rig, monkeypatch):
+    # 控制物件記下 pid、fd 之後的下一步就出錯：這時必須已經交給建立者，否則程序沒有人管
+    from fledge_sidecar import pty_bridge
+
+    made = _record_fork(monkeypatch)
+    armed = [True]
+
+    def interrupt():
+        if armed:
+            armed.clear()
+            raise KeyboardInterrupt("交接之後")
+
+    class _Pty(pty_bridge._TrackedPty):
+        def __setattr__(self, name, value):
+            if name not in ("pid", "fd", "closed"):
+                interrupt()
+            super().__setattr__(name, value)
+
+    class _Control(pty_bridge._TrackedControl):
+        def __setattr__(self, name, value):
+            super().__setattr__(name, value)
+            if name == "pty" and value is not None:
+                interrupt()
+
+    monkeypatch.setattr(pty_bridge, "_TrackedPty", _Pty)
+    monkeypatch.setattr(pty_bridge, "_TrackedControl", _Control)
+    fds = set(os.listdir("/dev/fd"))
+    with pytest.raises(KeyboardInterrupt, match="交接之後"):
+        _within(4, lambda: rig.start(_BEHAVIOURS["ignores_hup"], ready=False))
+    pid, master = made[0]
+    assert _gone(pid)
+    assert rig.bridge.sessions == {} and rig.bridge._unreaped == []
+    extra = [int(fd) for fd in set(os.listdir("/dev/fd")) - fds if _same_open_file(int(fd), int(fd))]
+    assert master not in extra
+    # 已知限制：spawn 自己開的 exec pipe 這時關不到，會多留兩端；不能再多
+    assert len(extra) <= 2 and all(stat.S_ISFIFO(os.fstat(fd).st_mode) for fd in extra)
+    for fd in extra:
+        os.close(fd)
 
 
 @pytest.mark.parametrize("retry", ["reap_pending", "close_all"])
@@ -1187,18 +1278,19 @@ def test_close_all_does_not_wait_for_failed_create(rig, monkeypatch):
 
     real_claim, closers = pty_bridge._TrackedControl.claim_close, []
 
-    def claim_close(self):
-        is_mine = real_claim(self)
-        if is_mine:
-            _until(lambda: rig.bridge._is_shut_down, what="close_all 取得清單")
-        return is_mine
-
     def timed_close_all():
         rig.bridge.close_all()
         return time.monotonic()
 
+    def claim_close(self):
+        is_mine = real_claim(self)
+        if is_mine and not closers:      # 建立者先握住關閉權、還沒移出登記，close_all 才開始
+            closers.append(_spawned_thread(timed_close_all))
+            _until(lambda: rig.bridge._is_shut_down, what="close_all 取得清單")
+        return is_mine
+
     monkeypatch.setattr(pty_bridge._TrackedControl, "claim_close", claim_close)
-    rig.bridge.sessions = _RegistryThen(lambda _s: closers.append(_spawned_thread(timed_close_all)))
+    rig.bridge.sessions = _RegistryThen(lambda _s: None)
     with pytest.raises(RuntimeError, match="建立途中出錯"):
         _within(4, lambda: rig.start(_BEHAVIOURS["ignores_hup"], ready=False))
     cleaned = time.monotonic()
@@ -1394,6 +1486,29 @@ def test_output_within_grace_is_kept(rig):
         rig.bridge.drain_unattended()
     with rig.bridge.attach(session.session_id):
         assert _read_until(rig.bridge, session, b"FIRST").startswith(b"\x1b[?2004h")
+    assert _within(4, rig.bridge.close_session, session.session_id) is True
+
+
+def test_grace_starts_when_session_is_registered(rig, monkeypatch):
+    # 建立得很慢時，寬限不能在前端有機會掛上之前就用完
+    from fledge_sidecar import pty_bridge
+
+    now, real_spawn = [time.monotonic()], pty_bridge._spawn_tracked
+    clock = types.SimpleNamespace(sleep=time.sleep, monotonic=lambda: now[0])
+
+    def slow_spawn(*args):
+        real_spawn(*args)
+        now[0] += 61
+    with monkeypatch.context() as m:
+        m.setattr(pty_bridge, "time", clock)
+        m.setattr(pty_bridge, "_spawn_tracked", slow_spawn)
+        session = rig.start("echo FIRST; exec sleep 60", ready=False)
+        _until(lambda: _pending(session), what="開頭的輸出")
+        rig.bridge.drain_unattended()
+        assert _pending(session)
+        now[0] += 61
+        rig.bridge.drain_unattended()
+        assert not _pending(session)
     assert _within(4, rig.bridge.close_session, session.session_id) is True
 
 

@@ -57,12 +57,12 @@ class _TrackedPty(PtyProcess):
     """
 
     control: "_TrackedControl"   # 由每次建立各自的子類別提供，並行建立才不會拿錯
+    terminated = False           # 用類別預設值：交接當下收拾要用的欄位就都有值
+    status = exitstatus = signalstatus = None
 
     def __init__(self, pid: int, fd: int) -> None:
         self.pid, self.fd, self.closed = pid, fd, False
-        self.terminated = False
-        self.status = self.exitstatus = self.signalstatus = None
-        self.control.pty = self
+        self.control.pty = self   # 立刻交接；之前出錯的話，子程序沒有人管
 
     def close(self, force: bool = True) -> None:
         """關主控端，恰好一次；不等待、不送訊號、不回收。"""
@@ -218,7 +218,7 @@ class _TrackedControl:
         return data
 
     def write_all(self, data: bytes) -> None:
-        """寫到完、程序結束或出錯為止；對方讀得慢時分段續寫，不丟輸入。"""
+        """寫到完、程序結束、終端機退休或出錯為止；對方讀得慢時分段續寫，不丟輸入。"""
         with self.using_fd() as fd:
             if fd is None:
                 return
@@ -230,8 +230,9 @@ class _TrackedControl:
                     except BlockingIOError:
                         pass
                     if rest:
-                        if not self.alive():
-                            return
+                        with self._state_lock:   # 只看退休：一般關閉中，已經進來的寫入要照常寫完
+                            if self._retired or not self._alive_locked():
+                                return
                         select.select([], [fd], [], _WRITE_WAIT_SECONDS)
 
     # --- 有沒有人在看 ---
@@ -409,6 +410,7 @@ class PtyBridge:
             os.set_blocking(control.pty.fd, False)
             session = Session(session_id=session_id, pty=control.pty, project_path=project_path,
                               account=account, tracked=True, _control=control)
+            control._unattended_since = time.monotonic()   # 建立得慢也不能先用掉前端掛上的時間
             with self._lock:
                 # 晚於 close_all 也照常登記：關不掉時才不會失聯
                 self.sessions[session_id] = session
