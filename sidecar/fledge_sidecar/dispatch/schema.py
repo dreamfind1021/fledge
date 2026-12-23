@@ -11,11 +11,17 @@ from dataclasses import dataclass
 
 from fledge_sidecar.dispatch import limits
 
-# 控制字元、surrogate、行／段落分隔
-_BANNED_CATEGORIES = frozenset({"Cc", "Cs", "Zl", "Zp"})
-# 會讓畫面順序與實際內容不同（雙向控制字）或看不見的字。不擴到整個 Cf：U+200D 是組合 emoji 用的
-_BANNED_CHARS = frozenset(
-    "\u061c\u200b\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\ufeff")
+# 控制字元、surrogate、行／段落分隔、格式字元（含雙向控制字：畫面順序會跟實際內容不同）
+_BANNED_CATEGORIES = frozenset({"Cc", "Cs", "Zl", "Zp", "Cf"})
+# Cf 以外看不見的字（Unicode 的 Default_Ignorable_Code_Point）。寫死範圍而不只靠類別：
+# 不同 Python 版本的 Unicode 資料不同，尚未指定的碼位不屬於 Cf
+_INVISIBLE_RANGES = (
+    (0x034F, 0x034F), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x180F), (0x2060, 0x206F),
+    (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A), (0xE0000, 0xE0FFF),
+)
+# 組成表情符號要用的兩個（連接符、彩色樣式選擇符），唯一的例外
+_EMOJI_JOINERS = frozenset("\u200d\ufe0f")
 _LINE_BREAKS = frozenset("\n\r\u2028\u2029")
 
 
@@ -24,12 +30,18 @@ class Request:
     id: str
     project: str
     title: str
+    # 被擋下的請求（problem 非 None），brief 可能含孤立的 surrogate（不能直接編成 UTF-8 的
+    # 半個字元），輸出成 JSON 前要處理
     brief: str
     problem: str | None
 
 
 def _is_banned(char: str) -> bool:
-    return char in _BANNED_CHARS or unicodedata.category(char) in _BANNED_CATEGORIES
+    if char in _EMOJI_JOINERS:
+        return False
+    if unicodedata.category(char) in _BANNED_CATEGORIES:
+        return True
+    return any(first <= ord(char) <= last for first, last in _INVISIBLE_RANGES)
 
 
 def line_problem(value: object, max_len: int) -> str | None:

@@ -1,5 +1,6 @@
 """調度資料夾的檔案邊界：逐層不跟隨 symlink、壞檔標成讀取失敗、只建不刪。"""
 import ast
+import json
 import os
 import re
 import threading
@@ -7,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from fledge_sidecar.dispatch import files, limits
+from fledge_sidecar.dispatch import files, limits, schema
 
 
 @pytest.fixture(autouse=True)
@@ -387,3 +388,13 @@ def test_new_id_is_a_legal_id():
     assert re.fullmatch(r"r-[0-9a-f]{12}", a)
     assert re.fullmatch(r"[0-9a-f]{7}", files.new_id(length=7))
     assert files.ID_RE.fullmatch(a)
+
+
+def test_full_length_brief_fits_even_when_ascii_escaped(root):
+    # 寫檔端用 ASCII 跳脫時，一個 emoji 佔 12 bytes：字數沒超過上限的請求不能因為檔案大小被拒
+    body = {"id": "p1", "project": "/work/demo", "title": "t", "brief": "\U0001F600" * limits.BRIEF_MAX}
+    data = json.dumps(body).encode("ascii")
+    _put(_proposals(root), "p1.json", data)
+    one = files.read_request("proposals", "p1", "r1")
+    assert (one.status, len(one.data)) == ("ok", len(data))
+    assert schema.parse_request("p1", one.data, needs_project=True).problem is None

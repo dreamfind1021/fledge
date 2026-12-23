@@ -5,7 +5,7 @@ from collections import Counter
 
 import pytest
 
-from fledge_sidecar.dispatch import compose, limits, schema
+from fledge_sidecar.dispatch import compose, files, limits, schema
 
 WORKER_ZH = """[Fledge 開工]
 工作編號：w-1a2b
@@ -39,7 +39,7 @@ DISPATCHER_ZH = """[Fledge 總調度]
 
 你是這一輪的總調度。要開工作分頁時，在調度資料夾的 proposals/ 寫一個提案檔，檔名是 <編號>.json：
 {"id": "<編號>", "project": "<專案的完整路徑>", "title": "<單行標題，80 字以內>", "brief": "<交接內容，8000 字以內>"}
-- 編號只用小寫英數字與連字號，要跟檔名相同。開過的編號不能再用。
+- 編號只用小寫英數字與連字號，最多 32 字，要跟檔名相同。開過的編號不能再用。
 - 標題不能含小老鼠符號、反引號，也不能以 /、!、# 開頭。
 - 寫檔只是提出請求。使用者在 Fledge 面板看過全文並同意，工作分頁才會開；同時進行的工作最多 3 件。
 - 需要使用者決定的事，直接在這個對話裡問。
@@ -54,7 +54,7 @@ DISPATCHER_ZH_NO_BRIEF = """[Fledge 總調度]
 
 你是這一輪的總調度。要開工作分頁時，在調度資料夾的 proposals/ 寫一個提案檔，檔名是 <編號>.json：
 {"id": "<編號>", "project": "<專案的完整路徑>", "title": "<單行標題，80 字以內>", "brief": "<交接內容，8000 字以內>"}
-- 編號只用小寫英數字與連字號，要跟檔名相同。開過的編號不能再用。
+- 編號只用小寫英數字與連字號，最多 32 字，要跟檔名相同。開過的編號不能再用。
 - 標題不能含小老鼠符號、反引號，也不能以 /、!、# 開頭。
 - 寫檔只是提出請求。使用者在 Fledge 面板看過全文並同意，工作分頁才會開；同時進行的工作最多 3 件。
 - 需要使用者決定的事，直接在這個對話裡問。"""
@@ -65,7 +65,7 @@ Dispatch folder: /data/dispatch/runs/r-9f
 
 You are the dispatcher for this run. To open a work tab, write a proposal file in proposals/ under the dispatch folder, named <id>.json:
 {"id": "<id>", "project": "<full path of the project>", "title": "<single-line title, up to 80 characters>", "brief": "<handoff, up to 8000 characters>"}
-- Use only lowercase letters, digits and hyphens in the ID, and match the file name. An ID that has been started cannot be used again.
+- Use only lowercase letters, digits and hyphens in the ID, up to 32 characters, and match the file name. An ID that has been started cannot be used again.
 - The title must not contain an at sign or a backtick, and must not start with /, ! or #.
 - Writing a file only makes a request. A work tab opens only after the user reads the full text in the Fledge panel and agrees. At most 3 work tabs can run at once.
 - When you need the user to decide something, ask directly in this conversation.
@@ -80,7 +80,7 @@ Dispatch folder: /data/dispatch/runs/r-9f
 
 You are the dispatcher for this run. To open a work tab, write a proposal file in proposals/ under the dispatch folder, named <id>.json:
 {"id": "<id>", "project": "<full path of the project>", "title": "<single-line title, up to 80 characters>", "brief": "<handoff, up to 8000 characters>"}
-- Use only lowercase letters, digits and hyphens in the ID, and match the file name. An ID that has been started cannot be used again.
+- Use only lowercase letters, digits and hyphens in the ID, up to 32 characters, and match the file name. An ID that has been started cannot be used again.
 - The title must not contain an at sign or a backtick, and must not start with /, ! or #.
 - Writing a file only makes a request. A work tab opens only after the user reads the full text in the Fledge panel and agrees. At most 3 work tabs can run at once.
 - When you need the user to decide something, ask directly in this conversation."""
@@ -137,6 +137,11 @@ def test_preamble_languages_have_same_facts(monkeypatch):
             assert (facts[0]["111"], facts[0]["2222"], facts[0]["7"]) == (1, 1, 1), name
 
 
+def test_preamble_id_limit_matches_what_is_accepted():
+    # 前言告訴總調度的上限，要跟實際收不收這個檔名一致
+    assert files.ID_RE.fullmatch("a" * 32) and not files.ID_RE.fullmatch("a" * 33)
+
+
 def test_preamble_does_not_expand_values():
     # 路徑裡長得像佔位符或含 @ 的字照原樣放進去（@ 由呼叫端回報，不在這裡改）
     text = compose.dispatcher_preamble("en", run_id="r-9f", run_dir="/a@b/{run_id}", has_brief=False)
@@ -164,6 +169,11 @@ def test_brief_cannot_come_first(lang):
 def test_session_name():
     assert compose.session_name("dispatcher", run_id="r-9f", ws=None, title="不用") == "dispatcher-r-9f"
     assert compose.session_name("worker", run_id="r-9f", ws="w-1a2b", title="字" * 41) == "w-1a2b " + "字" * 40
+
+
+def test_session_name_length_comes_from_limits(monkeypatch):
+    monkeypatch.setattr(limits, "SESSION_TITLE_CHARS", 3)
+    assert compose.session_name("worker", run_id="r-9f", ws="w-1a2b", title="abcdef") == "w-1a2b abc"
 
 
 def test_session_name_never_starts_with_dash():

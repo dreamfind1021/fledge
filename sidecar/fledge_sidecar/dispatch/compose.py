@@ -16,7 +16,6 @@ from fledge_sidecar.dispatch.schema import Request
 Lang = Literal["zh-TW", "en"]
 
 _DIGEST_VERSION = 1                 # 雜湊輸入的格式版本
-_SESSION_TITLE_CHARS = 40           # 分頁名稱裡標題只取前面這麼多字
 
 
 @dataclass(frozen=True)
@@ -75,7 +74,7 @@ _DISPATCHER = {
 
 你是這一輪的總調度。要開工作分頁時，在調度資料夾的 proposals/ 寫一個提案檔，檔名是 <編號>.json：
 {{"id": "<編號>", "project": "<專案的完整路徑>", "title": "<單行標題，{title_max} 字以內>", "brief": "<交接內容，{brief_max} 字以內>"}}
-- 編號只用小寫英數字與連字號，要跟檔名相同。開過的編號不能再用。
+- 編號只用小寫英數字與連字號，最多 32 字，要跟檔名相同。開過的編號不能再用。
 - 標題不能含小老鼠符號、反引號，也不能以 /、!、# 開頭。
 - 寫檔只是提出請求。使用者在 Fledge 面板看過全文並同意，工作分頁才會開；同時進行的工作最多 {max_per_run} 件。
 - 需要使用者決定的事，直接在這個對話裡問。""",
@@ -85,7 +84,7 @@ Dispatch folder: {run_dir}
 
 You are the dispatcher for this run. To open a work tab, write a proposal file in proposals/ under the dispatch folder, named <id>.json:
 {{"id": "<id>", "project": "<full path of the project>", "title": "<single-line title, up to {title_max} characters>", "brief": "<handoff, up to {brief_max} characters>"}}
-- Use only lowercase letters, digits and hyphens in the ID, and match the file name. An ID that has been started cannot be used again.
+- Use only lowercase letters, digits and hyphens in the ID, up to 32 characters, and match the file name. An ID that has been started cannot be used again.
 - The title must not contain an at sign or a backtick, and must not start with /, ! or #.
 - Writing a file only makes a request. A work tab opens only after the user reads the full text in the Fledge panel and agrees. At most {max_per_run} work tabs can run at once.
 - When you need the user to decide something, ask directly in this conversation.""",
@@ -123,7 +122,7 @@ def session_name(role: Literal["dispatcher", "worker"], *, run_id: str, ws: str 
     """分頁名稱。以固定字首或 ws 開頭，不會被當成命令列選項。"""
     if role == "dispatcher":
         return f"dispatcher-{run_id}"
-    return f"{ws} {title[:_SESSION_TITLE_CHARS]}"
+    return f"{ws} {title[:limits.SESSION_TITLE_CHARS]}"
 
 
 def neutralize_at(text: str) -> str:

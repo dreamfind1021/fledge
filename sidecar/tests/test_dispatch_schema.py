@@ -59,9 +59,11 @@ def test_duplicate_keys_take_the_last_value():
 
 
 def test_request_ignores_extra_fields():
-    request = _parse(_data(model="opus", account="other", permission_mode="bypass"))
-    assert request.problem is None
-    assert set(vars(request)) == {"id", "project", "title", "brief", "problem"}
+    extra = {name: f"SENTINEL-{name}" for name in ("model", "account", "permission_mode", "config_dir")}
+    request = _parse(_data(**extra))
+    # 逐欄比值：只比欄位名稱的話，多出來的內容蓋掉既有欄位時照樣通過
+    assert vars(request) == {"id": "p1", "project": "/work/demo", "title": "票 03 可以合入嗎？",
+                             "brief": "第一行\n第二行", "problem": None}
 
 
 def test_inbox_request_ignores_project():
@@ -130,3 +132,30 @@ def test_problem_priority():
     assert _parse(_data(**everything)).problem == "title_invalid"
     del everything["title"]
     assert _parse(_data(**everything)).problem == "brief_empty"
+
+
+# 每一段的頭尾；中間的 U+200D 與 U+FE0F 是組成表情符號要用的，另外測它們放行
+_INVISIBLE_EDGES = [
+    0x00AD, 0x0600, 0x061C, 0x200B, 0x200C, 0x200E, 0x202A, 0x202E, 0x2066, 0x2069, 0xFEFF,      # Cf
+    0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x180B, 0x180F, 0x2060, 0x2065, 0x206F, 0x3164,
+    0xFE00, 0xFE0E, 0xFFA0, 0xFFF0, 0xFFF8, 0x1BCA0, 0x1BCA3, 0x1D173, 0x1D17A,
+    0xE0000, 0xE0041, 0xE0FFF,
+]
+
+
+@pytest.mark.parametrize("code", _INVISIBLE_EDGES, ids=[f"U+{code:04X}" for code in _INVISIBLE_EDGES])
+def test_invisible_characters_are_banned(code):
+    text = f"a{chr(code)}b"
+    assert schema.line_problem(text, 80) == "control"
+    assert _parse(_data(brief=text)).problem == "brief_has_control"
+    assert schema.display_text(text, 80) == "ab"
+
+
+@pytest.mark.parametrize("text", [
+    "\U0001F468\u200d\U0001F469\u200d\U0001F467", "\u2764\ufe0f", "\U0001F44D\U0001F3FD",
+    "1\ufe0f\u20e3", "\U0001F1F9\U0001F1FC", "，。！？：；（）「」、", "甲\u3000乙",
+], ids=["family-zwj", "heart-vs16", "skin-tone", "keycap", "flag", "fullwidth-punct", "ideographic-space"])
+def test_emoji_and_cjk_text_is_allowed(text):
+    assert schema.line_problem(text, 80) is None
+    assert _parse(_data(brief=text)).problem is None
+    assert schema.display_text(text, 80) == text

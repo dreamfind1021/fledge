@@ -4,8 +4,9 @@ from __future__ import annotations
 MAX_PER_RUN = 3                  # 一輪同時的工作分頁
 MAX_TOTAL = 6                    # 所有輪合計
 TITLE_MAX = 80
+SESSION_TITLE_CHARS = 40         # 分頁名稱裡標題只取前面這麼多字
 BRIEF_MAX = 8000                 # 交接內容，以字元計
-REQUEST_MAX_BYTES = 64 * 1024    # 單一請求檔
+REQUEST_MAX_BYTES = 128 * 1024   # 單一請求檔；要裝得下用 ASCII 跳脫寫成的 BRIEF_MAX 個 emoji
 PROPOSALS_MAX = 50               # 每一輪一次最多讀幾個提案
 INBOX_MAX = 20
 LAUNCH_BATCH_MAX = 6
