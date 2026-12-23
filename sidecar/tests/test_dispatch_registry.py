@@ -222,6 +222,23 @@ def test_id_cannot_be_reused_in_same_boot(rig):
     assert rig.registry.view().settled_digests["proposal", run_id, "p1"] == "old"
 
 
+def test_existing_run_is_never_replaced(rig):
+    """編號重複時蓋掉原本那一輪，它的工作就從登記表消失：名額放掉、面板也找不到。"""
+    first = rig.open_run()
+    worker = rig.launch(first.run_id)
+
+    second = rig.registry.launch(("inbox", "", "other"), "a1", rig.snap("dispatcher", first.run_id),
+                                 "總調度", "digest", None, rig.spawn())
+
+    assert _answer(second) == ("failed", "spawn_failed")
+    assert rig.created == [first.session_id, worker.session_id]
+    run = rig.run_record(first.run_id)
+    assert (run.active, run.session_id) == (True, first.session_id)
+    assert [w.session_id for w in run.workers] == [worker.session_id]
+    # 換了新編號就開得起來
+    assert rig.open_run(request_id="other").outcome == "created"
+
+
 # ---- 名額 ----
 
 def test_many_threads_never_exceed_quota(rig):
@@ -252,6 +269,16 @@ def test_total_quota_counts_workers_of_ended_runs(rig):
 
     assert third.outcome == "created"
     assert _answer(rig.launch(third.run_id)) == ("rejected", "total_quota")
+
+
+def test_run_quota_is_reported_before_total_quota(rig):
+    """兩個同時滿時先說這一輪滿了：等這一輪的工作結束就能再開，跟別輪無關。"""
+    first, second = rig.open_run().run_id, rig.open_run().run_id
+    for run_id in (first, second):
+        assert [rig.launch(run_id).outcome for _ in range(limits.MAX_PER_RUN)] == ["created"] * 3
+    assert rig.registry.view().total_active == limits.MAX_TOTAL
+
+    assert _answer(rig.launch(first)) == ("rejected", "run_quota")
 
 
 def test_quota_released_only_when_dead(rig):
@@ -411,6 +438,51 @@ def test_interrupt_after_fork_still_leaves_a_result(rig):
     assert _answer(rig.registry.settle("a1")) == ("failed", "start_lost")
     assert _answer(rig.launch(run_id, "p1")) == ("rejected", "already_handled")
     assert launching.result() == rig.registry.settle("a1")
+
+
+def _fail_with_path(*_args) -> None:
+    raise FileNotFoundError(2, "找不到", "/secret/project")
+
+
+@pytest.mark.parametrize("where", ["before_gate", "after_insert", "after_gate", "closing"])
+def test_log_never_contains_error_message(rig, caplog, where):
+    """錯誤訊息裡會有專案路徑，只能記類別與錯誤碼。"""
+    run_id = rig.open_run().run_id
+    if where == "closing":
+        rig.bridge.close_result = FileNotFoundError(2, "找不到", "/secret/project")
+        spawn = rig.spawn(before_fork=rig.registry.shutdown)
+    else:
+        spawn = rig.spawn(**{where: _fail_with_path})
+
+    rig.launch(run_id, spawn=spawn)
+
+    assert "FileNotFoundError errno=2" in caplog.text      # 真的記了，不是因為沒有 log 才沒有路徑
+    assert "/secret" not in caplog.text
+
+
+def test_launch_waits_for_gate_used_by_another_thread(rig):
+    """spawn 先返回、閘門還被它開的執行緒用著：要等登記完才判定，不能說成失聯。"""
+    reached, go = threading.Event(), threading.Event()
+
+    def hand_over(_snap, session_id, gate):
+        def create():
+            reached.set()
+            go.wait(DEADLINE)
+            return rig.bridge.create(session_id)
+
+        Background(lambda: gate(create))
+        assert reached.wait(DEADLINE)
+
+    run_id = rig.open_run().run_id
+    launching = Background(lambda: rig.launch(run_id, spawn=hand_over))
+    assert reached.wait(DEADLINE)
+    assert launching.is_waiting()
+    go.set()
+
+    outcome = launching.result()
+    assert outcome.outcome == "created"
+    assert rig.worker_ids(run_id) == [outcome.session_id]
+    assert rig.bridge.closed == []
 
 
 def test_gate_cannot_be_used_twice(rig):
@@ -786,6 +858,17 @@ def test_shutdown_leaves_no_orphan(rig):
     assert _answer(rig.launch(run_id, attempt_id="late")) == ("rejected", "shutting_down")
     assert rig.registry.settle("late") == late
     assert len(rig.spawned) == 2
+
+
+def test_shutdown_closes_late_session_even_if_spawn_fails(rig):
+    """建立途中開始關閉、登記之後又拋錯：結果是已建立，仍然要由這次呼叫關掉。"""
+    run_id = rig.open_run().run_id
+
+    outcome = rig.launch(
+        run_id, spawn=rig.spawn(before_fork=rig.registry.shutdown, after_gate=_fail))
+
+    assert outcome.outcome == "created"
+    assert rig.bridge.closed == [outcome.session_id]
 
 
 @pytest.mark.parametrize("role", ["dispatcher", "worker"])

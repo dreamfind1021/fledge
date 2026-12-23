@@ -197,6 +197,13 @@ class DispatchRegistry:
 
     def launch(self, key: RequestKey, attempt_id: str, snap: LaunchSnapshot, title: str,
                digest: str, stamp: FileStamp | None, spawn: Spawn) -> Outcome:
+        """開一筆。一律回結果，spawn 的錯誤（含中斷）不往外拋。
+
+        同時有好幾個理由不能開時，先說的依序是：sidecar 正在關閉、這個 attempt 已有結果、這一筆
+        處理過、這一輪已結束、這一輪額滿、合計額滿。
+
+        spawn 執行時登記表的鎖還握著：它做多久，`settle`、`reject`、`view` 就等多久。
+        """
         session_id = new_id(length=32)
         with self._lock:
             outcome, has_leftover = self._launch_locked(
@@ -298,7 +305,7 @@ class DispatchRegistry:
         return workers + lost
 
     def _check_gate(self, snap: LaunchSnapshot) -> None:
-        """不能建立就拋 Revoked。要握著閘門；前置檢查之後情況可能變了，以這一次為準。"""
+        """不能建立就拋錯。要握著閘門；前置檢查之後情況可能變了，以這一次為準。"""
         if self._is_shutting_down:
             raise Revoked("shutting_down")
         if snap.role == "worker":
@@ -306,6 +313,8 @@ class DispatchRegistry:
             self._check_dispatcher(run)
             if run.ended_reason is not None:
                 raise Revoked("run_ended")
+        elif snap.run_id in self._runs:   # 蓋掉的話，原本那一輪的工作會從登記表消失
+            raise RuntimeError("run_id already exists")
 
     def _add_member(self, snap: LaunchSnapshot, member: _Member) -> None:
         """要握著兩把鎖。"""
