@@ -29,7 +29,8 @@ logger = logging.getLogger(__name__)
 # 舊存檔裡由別名正規化來的名字同樣回不去，理由同 2。
 # 4：haiku 裸別名改指 claude-haiku-5-5，理由同 3。
 # 5：第三個來源 pi 進 L2、`UsageEntry` 加 `origin_ts`（Pi spec §6.1 #10）；舊 L2 沒有 pi 的檔，升版整份重掃一次。
-SCHEMA_VERSION = 5
+# 6：opus／sonnet 裸別名改指 claude-opus-5-6、claude-sonnet-5-6，理由同 3。
+SCHEMA_VERSION = 6
 
 
 @dataclass

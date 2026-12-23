@@ -8,7 +8,7 @@ from __future__ import annotations
 
 # <生成日期>.<表內容 sha256 前 8 碼>：內容一變就變，改表不可能忘記遞增。
 # cache.py 只做相等比對，不解析內容。
-TABLE_VERSION = "2026-11-23.66f7cb1a"
+TABLE_VERSION = "2026-12-23.5f317a72"
 
 # Claude：(input, output, cache_5m_write, cache_1h_write, cache_read)——三層 cache 存
 # 上游真價而非倍率（倍率只對現行世代成立，claude-3-haiku 實為 1.2x/0.12x）；
@@ -29,10 +29,12 @@ CLAUDE_PRICING: dict[str, tuple[float, float, float, float, float]] = {
     "claude-opus-4-8": (5.0, 25.0, 6.25, 10.0, 0.5),
     "claude-opus-5": (5.0, 25.0, 6.25, 10.0, 0.5),
     "claude-opus-5-5": (4.0, 20.0, 5.0, 8.0, 0.2),
+    "claude-opus-5-6": (4.0, 20.0, 5.0, 8.0, 0.2),
     "claude-sonnet-4-5": (3.0, 15.0, 3.75, 6.0, 0.3),
     "claude-sonnet-4-6": (3.0, 15.0, 3.75, 6.0, 0.3),
     "claude-sonnet-5": (2.0, 10.0, 2.5, 4.0, 0.2),
     "claude-sonnet-5-5": (2.0, 10.0, 2.5, 4.0, 0.1),
+    "claude-sonnet-5-6": (2.0, 10.0, 2.5, 4.0, 0.1),
 }
 
 # Claude 依單次請求 prompt 長度分段的價：key → (門檻, 越線後的五欄)。prompt 長度＝input＋
@@ -73,17 +75,27 @@ CODEX_PRICING: dict[str, tuple[float, float, float]] = {
     "gpt-5.5-pro": (30.0, 3.0, 180.0),
     "gpt-5.6-cyber": (12.5, 1.25, 75.0),
     "gpt-5.6-luna": (0.2, 0.02, 1.2),
-    "gpt-5.6-sol": (4.0, 0.4, 20.0),
+    "gpt-5.6-sol": (5.0, 0.5, 30.0),
     "gpt-5.6-terra": (2.0, 0.2, 12.0),
     "gpt-6-astra": (10.0, 1.0, 50.0),
+    "gpt-6-astra-healthcare": (10.0, 1.0, 50.0),
     "gpt-6-astra-law": (10.0, 1.0, 50.0),
     "gpt-6-cyber": (20.0, 2.0, 100.0),
     "gpt-6-luna": (0.1, 0.01, 0.5),
+    "gpt-6-luna-healthcare": (0.1, 0.01, 0.5),
     "gpt-6-rosalind": (10.0, 1.0, 50.0),
     "gpt-6-sol": (2.0, 0.2, 10.0),
     "gpt-6.1-sol": (2.0, 0.1, 10.0),
+    "gpt-6.1-sol-healthcare": (2.0, 0.1, 10.0),
     "gpt-6.1-terra": (1.0, 0.05, 5.0),
+    "gpt-6.1-terra-healthcare": (1.0, 0.05, 5.0),
     "gpt-6.2-astra": (8.0, 0.4, 40.0),
+    "gpt-6.2-astra-healthcare": (8.0, 0.4, 40.0),
     "gpt-6.2-astra-law": (8.0, 0.4, 40.0),
+    "gpt-6.2-cyber": (40.0, 2.0, 200.0),
     "gpt-6.2-sol": (2.0, 0.1, 10.0),
+    "gpt-6.2-sol-healthcare": (2.0, 0.1, 10.0),
+    "gpt-6.3-astra": (8.0, 0.4, 40.0),
+    "gpt-6.3-astra-healthcare": (8.0, 0.4, 40.0),
+    "gpt-6.3-astra-law": (8.0, 0.4, 40.0),
 }

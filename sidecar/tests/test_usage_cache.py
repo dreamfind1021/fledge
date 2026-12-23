@@ -45,7 +45,7 @@ def _write_pi(tmp_path: Path, name: str, cost: float = 0.25) -> Path:
 
 def test_schema_version_bumped_for_pi_source():
     # 第三個來源進 L2（Pi spec §6.1 #10）：舊 L2 沒有 pi 的條目、也沒有 origin_ts，升版整份重建
-    assert SCHEMA_VERSION == 5
+    assert SCHEMA_VERSION >= 5
 
 
 def test_refresh_parses_pi_and_l2_roundtrips_origin_ts(tmp_path: Path):
