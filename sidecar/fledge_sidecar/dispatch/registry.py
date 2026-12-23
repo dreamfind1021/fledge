@@ -92,6 +92,7 @@ class RegistryView:
     outcomes: Mapping[RequestKey, Outcome]       # 最近一次；created 與 start_lost 不會被後來的蓋掉
     settled_digests: Mapping[RequestKey, str]    # created 與 start_lost 的鍵，永久
     dispatcher_identities: frozenset[tuple[int, int]]
+    total_active: int                # 占用中的合計名額：活著的工作，加上所有 start_lost
 
 
 @dataclass
@@ -281,15 +282,20 @@ class DispatchRegistry:
             run = self._runs.get(run_id)
             if run is None or run.ended_reason is not None:
                 return "run_ended"
-            busy = [rid for rid, each in self._runs.items()
-                    for worker in each.workers if worker.session_id in live]
-        busy += [entry.lost_run_id for entry in self._settled.values()
-                 if entry.lost_run_id is not None]
+            busy = self._occupied(live)
         if busy.count(run_id) >= limits.MAX_PER_RUN:
             return "run_quota"
         if len(busy) >= limits.MAX_TOTAL:
             return "total_quota"
         return None
+
+    def _occupied(self, live: set[str]) -> list[str]:
+        """占著名額的每一筆所屬的 run_id。要握著兩把鎖；擋人與面板顯示都用這一份，才不會對不上。"""
+        workers = [run_id for run_id, run in self._runs.items()
+                   for worker in run.workers if worker.session_id in live]
+        lost = [entry.lost_run_id for entry in self._settled.values()
+                if entry.lost_run_id is not None]
+        return workers + lost
 
     def _check_gate(self, snap: LaunchSnapshot) -> None:
         """不能建立就拋 Revoked。要握著閘門；前置檢查之後情況可能變了，以這一次為準。"""
@@ -401,12 +407,14 @@ class DispatchRegistry:
             with self._gate:
                 live = self._survey()
                 runs = tuple(self._describe(run_id, run, live) for run_id, run in self._runs.items())
+                total_active = len(self._occupied(live))
             return RegistryView(
                 runs=runs,
                 outcomes=dict(self._outcomes),
                 settled_digests={key: entry.digest for key, entry in self._settled.items()},
                 dispatcher_identities=frozenset(
-                    run.snapshot.project_identity for run in runs if run.alive or run.workers))
+                    run.snapshot.project_identity for run in runs if run.alive or run.workers),
+                total_active=total_active)
 
     @staticmethod
     def _describe(run_id: str, run: _Run, live: set[str]) -> RunRecord:
@@ -416,6 +424,14 @@ class DispatchRegistry:
             alive=run.dispatcher.session_id in live,
             workers=tuple(WorkerRecord(w.snapshot.ws or "", w.session_id, w.title, w.snapshot)
                           for w in run.workers if w.session_id in live))
+
+    def dispatcher_session(self, run_id: str) -> str | None:
+        """總調度的 session_id，一輪結束後仍查得到；不認得回 None。
+
+        只拿閘門：結束一輪之後要靠它去關程序，不能像 `view()` 那樣等別輪的開工做完。"""
+        with self._gate:
+            run = self._runs.get(run_id)
+            return None if run is None else run.dispatcher.session_id
 
     def has_live(self) -> bool:
         """任何總調度或工作的程序還活著；角色已撤銷、還沒關掉的也算。"""

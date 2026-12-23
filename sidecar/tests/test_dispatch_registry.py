@@ -269,6 +269,30 @@ def test_quota_released_only_when_dead(rig):
     assert _answer(rig.launch(run_id)) == ("rejected", "run_quota")
 
 
+def test_total_active_matches_what_quota_counts(rig):
+    """面板顯示的占用數就是擋人的那個數：活著的工作，加上所有失聯的（含總調度的）。"""
+    def total() -> int:
+        return rig.registry.view().total_active
+
+    first, second = rig.open_run().run_id, rig.open_run().run_id
+    assert total() == 0                                       # 總調度本身不占名額
+    workers = [rig.launch(first) for _ in range(3)]
+    assert total() == 3
+    rig.launch(second, spawn=rig.spawn(after_insert=_fail))   # 失聯的工作
+    assert total() == 4
+    rig.open_run(spawn=rig.spawn(after_insert=_fail))         # 失聯的總調度
+    assert total() == 5
+    rig.registry.end_run(first)                               # 結束一輪不釋放
+    assert total() == 5
+
+    assert rig.launch(second).outcome == "created"
+    assert total() == limits.MAX_TOTAL == 6
+    assert _answer(rig.launch(second)) == ("rejected", "total_quota")
+    rig.exit(workers[0])
+    assert total() == 5
+    assert rig.launch(second).outcome == "created"
+
+
 # ---- 開工失敗 ----
 
 def _fail(*_args) -> None:
@@ -533,6 +557,30 @@ def test_end_run_does_not_wait_for_other_checks(rig):
 
     assert launching.result().outcome == "created"
     assert rig.run_record(second).active is False
+
+
+def test_dispatcher_session_does_not_wait_for_other_checks(rig):
+    """結束一輪之後要拿它去關程序，不能被另一輪開工前的準備拖住。"""
+    first, second = rig.open_run().run_id, rig.open_run()
+    reached, go = threading.Event(), threading.Event()
+
+    def hold():
+        reached.set()
+        go.wait(DEADLINE)
+
+    def end_and_find():
+        assert rig.registry.end_run(second.run_id) is True
+        return rig.registry.dispatcher_session(second.run_id)
+
+    launching = Background(lambda: rig.launch(first, spawn=rig.spawn(before_gate=hold)))
+    assert reached.wait(DEADLINE)
+    assert Background(end_and_find).result(0.1) == second.session_id
+    go.set()
+    launching.result()
+
+    rig.exit(second)      # 程序結束後也還回得出來
+    assert rig.registry.dispatcher_session(second.run_id) == second.session_id
+    assert rig.registry.dispatcher_session("nosuchrun") is None
 
 
 @pytest.mark.parametrize("stop_at", ["before_fork", "after_insert"])
