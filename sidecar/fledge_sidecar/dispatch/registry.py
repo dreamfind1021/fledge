@@ -1,0 +1,441 @@
+"""調度登記表：同一筆請求只開一次、名額，以及「撤銷」與「建立程序」的先後順序。
+
+全部只在記憶體，sidecar 重啟就清空。
+
+兩把鎖，順序固定為 登記表的鎖 → 建立閘門（→ Session → bridge 的鎖），不得反向：
+
+- **登記表的鎖 `_lock`**：`_attempts`、`_outcomes`、`_settled`、`_ws`、`_run_ids`、`_inbox_baseline`。
+  `launch` 全程持有，所以同一時間只有一筆在開工，「查過了」到「開出來」之間不會有另一筆插進來。
+- **建立閘門 `_gate`**：`_runs` 與裡面的每一筆（撤銷記號、總調度與工作的 session）。撤銷只拿這一把，
+  不必等開工前的準備。新增 run 與工作時兩把都握著，所以只握著登記表的鎖時，名單不會變多。
+- 不拿鎖：`_is_shutting_down`（只會從 False 變 True）、`_run_by_dispatcher`（只在閘門內寫入，
+  只用 `get` 讀）。
+
+閘門內查總調度的存活與寫下撤銷記號一定一起做（`_check_dispatcher`）：看到它結束卻還沒寫記號就說
+出去，另一條執行緒可能正好在開新的工作。
+
+`spawn` 執行時登記表的鎖還握著，裡面不得呼叫這個物件的方法；唯一的例外是 `end_run_by_session`，
+它對不是總調度的 session 不拿任何鎖。
+"""
+from __future__ import annotations
+
+import logging
+import threading
+import uuid
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
+from typing import Literal
+
+from fledge_sidecar.dispatch import limits
+from fledge_sidecar.dispatch.compose import LaunchSnapshot
+from fledge_sidecar.dispatch.files import FileStamp, new_id
+from fledge_sidecar.pty_bridge import Session
+
+logger = logging.getLogger(__name__)
+
+RequestKind = Literal["proposal", "inbox", "manual"]
+RequestKey = tuple[RequestKind, str, str]            # (種類, run_id 或 "", id)
+EndedReason = Literal["closed", "exited"]
+
+
+class Revoked(RuntimeError):
+    """閘門拒絕建立：這一輪已經結束，或 sidecar 正在關閉。"""
+
+    def __init__(self, code: Literal["run_ended", "shutting_down"]) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+# gate(create)：檢查、呼叫 create()、登記，整段在閘門內。每次開工只能用一次，而且要在 spawn 返回之前
+Gate = Callable[[Callable[[], Session]], Session]
+# (快照, session_id, 閘門)。交給閘門的 create 只能是建立程序那一個呼叫：閘門被占住的時間
+# 就是別人結束一輪要等的時間
+Spawn = Callable[[LaunchSnapshot, str, Gate], Session]
+
+
+@dataclass(frozen=True)
+class Outcome:
+    attempt_id: str
+    outcome: Literal["created", "rejected", "failed", "never_ran"]
+    code: str | None
+    role: Literal["dispatcher", "worker"] | None
+    run_id: str | None
+    ws: str | None                   # ws 與 session_id 只有 created 才有
+    session_id: str | None
+    title: str
+    project_path: str
+    account: str
+
+
+@dataclass(frozen=True)
+class WorkerRecord:
+    ws: str
+    session_id: str
+    title: str
+    snapshot: LaunchSnapshot
+
+
+@dataclass(frozen=True)
+class RunRecord:
+    run_id: str
+    active: bool
+    ended_reason: EndedReason | None
+    session_id: str                  # 總調度的
+    snapshot: LaunchSnapshot         # 總調度的
+    alive: bool                      # 總調度的程序；角色撤銷後可能還是 True
+    workers: tuple[WorkerRecord, ...]   # 程序還沒確認結束的
+
+
+@dataclass(frozen=True)
+class RegistryView:
+    runs: tuple[RunRecord, ...]
+    outcomes: Mapping[RequestKey, Outcome]       # 最近一次；created 與 start_lost 不會被後來的蓋掉
+    settled_digests: Mapping[RequestKey, str]    # created 與 start_lost 的鍵，永久
+    dispatcher_identities: frozenset[tuple[int, int]]
+
+
+@dataclass
+class _Member:
+    """登記過的一個程序。"""
+
+    session_id: str
+    session: Session
+    snapshot: LaunchSnapshot
+    title: str
+    is_taken: bool = False           # 已經交出去請 bridge 收尾
+
+
+@dataclass
+class _Run:
+    dispatcher: _Member
+    workers: list[_Member] = field(default_factory=list)
+    ended_reason: EndedReason | None = None      # 撤銷記號：非 None 之後不會再有新的工作
+
+
+@dataclass
+class _Settled:
+    """永久處理過的請求。"""
+
+    digest: str
+    stamp: FileStamp | None
+    lost_run_id: str | None          # start_lost 所屬的 run；created 是 None
+
+
+def _not_connected(session_id: str) -> bool:
+    logger.error("調度登記表沒有接上關閉函式，session %s 沒有關閉", session_id)
+    return False
+
+
+def _outcome(result: str, code: str | None, key: RequestKey, attempt_id: str, title: str,
+             snap: LaunchSnapshot | None = None) -> Outcome:
+    """沒有建立成功的結果。run_id 只填已經存在的：預先配給新總調度的編號不算。"""
+    return Outcome(
+        attempt_id=attempt_id, outcome=result, code=code,
+        role="worker" if key[0] == "proposal" else "dispatcher",
+        run_id=key[1] or None, ws=None, session_id=None, title=title,
+        project_path=snap.project_path if snap else "", account=snap.account if snap else "")
+
+
+class DispatchRegistry:
+    boot_id: str
+
+    def __init__(self, close_session: Callable[[str], bool] = _not_connected) -> None:
+        # 由建立 bridge 的一方接上；這裡反過來匯入它會循環匯入
+        self.close_session = close_session
+        self._reset()
+
+    def _reset(self) -> None:
+        self.boot_id = str(uuid.uuid4())
+        self._is_shutting_down = False
+
+        self._lock = threading.Lock()
+        self._attempts: dict[str, Outcome] = {}
+        self._outcomes: dict[RequestKey, Outcome] = {}
+        self._settled: dict[RequestKey, _Settled] = {}
+        self._ws: dict[tuple[str, str], str] = {}
+        self._run_ids: dict[tuple[str, str], str] = {}
+        self._inbox_baseline: frozenset[str] | None = None
+
+        self._gate = threading.Lock()
+        self._runs: dict[str, _Run] = {}
+        self._run_by_dispatcher: dict[str, str] = {}      # 總調度的 session_id → run_id
+
+    # ---- 編號與檔案戳記 ----
+
+    def ws_for(self, run_id: str, proposal_id: str) -> str:
+        with self._lock:
+            return self._ws.setdefault((run_id, proposal_id), new_id("w", 8))
+
+    def run_id_for(self, kind: Literal["inbox", "manual"], request_id: str) -> str:
+        """預先配好的 run_id；created 或 failed 之後換新的，重試才不會撞到上次留下的資料夾。"""
+        with self._lock:
+            return self._run_ids.setdefault((kind, request_id), new_id())
+
+    def note_inbox(self, names: frozenset[str] | None) -> None:
+        """None＝這次沒有拿到完整清單，不能當基準。"""
+        with self._lock:
+            if self._inbox_baseline is None:
+                self._inbox_baseline = names
+
+    def is_new_inbox(self, request_id: str) -> bool:
+        """能證明是這次啟動之後才出現的才回 True。"""
+        with self._lock:
+            return self._inbox_baseline is not None and request_id not in self._inbox_baseline
+
+    def settled(self, kind: RequestKind, run_id: str) -> Mapping[str, FileStamp]:
+        with self._lock:
+            return {key[2]: entry.stamp for key, entry in self._settled.items()
+                    if key[:2] == (kind, run_id) and entry.stamp is not None}
+
+    def refresh_stamp(self, key: RequestKey, stamp: FileStamp) -> None:
+        with self._lock:
+            if key in self._settled:
+                self._settled[key].stamp = stamp
+
+    # ---- 開工 ----
+
+    def launch(self, key: RequestKey, attempt_id: str, snap: LaunchSnapshot, title: str,
+               digest: str, stamp: FileStamp | None, spawn: Spawn) -> Outcome:
+        session_id = new_id(length=32)
+        with self._lock:
+            outcome, has_leftover = self._launch_locked(
+                key, attempt_id, snap, title, digest, stamp, spawn, session_id)
+        if has_leftover:
+            # 關閉要等程序結束，還會回呼到結束一輪那邊：一定要在兩把鎖之外
+            self._close_leftover(session_id)
+        return outcome
+
+    def _launch_locked(self, key: RequestKey, attempt_id: str, snap: LaunchSnapshot, title: str,
+                       digest: str, stamp: FileStamp | None, spawn: Spawn,
+                       session_id: str) -> tuple[Outcome, bool]:
+        """回（結果, 這個 session_id 要不要由這次呼叫關掉）。檢查的順序就是優先序。"""
+        def finish(result: str, code: str) -> Outcome:
+            return self._remember(key, _outcome(result, code, key, attempt_id, title, snap))
+
+        if self._is_shutting_down:
+            return finish("rejected", "shutting_down"), False
+        known = self._known_attempt(key, attempt_id, title, snap)
+        if known is not None:
+            return known, False
+        if key in self._settled:
+            return finish("rejected", "already_handled"), False
+        if snap.role == "worker":
+            refusal = self._refuse_worker(snap.run_id)
+            if refusal is not None:
+                return finish("rejected", refusal), False
+
+        created = replace(_outcome("created", None, key, attempt_id, title, snap),
+                          run_id=snap.run_id, ws=snap.ws, session_id=session_id)
+        has_entered = is_late = is_over = False
+
+        def gate(create: Callable[[], Session]) -> Session:
+            nonlocal has_entered, is_late
+            with self._gate:
+                # 再建一次就是同一筆開兩個程序；spawn 結束後才來的，登記表的鎖已經放開，會蓋掉結果
+                if has_entered or is_over:
+                    raise RuntimeError("gate can only be used once, inside spawn")
+                self._check_gate(snap)
+                has_entered = True   # 這一行之後出錯，就不能再說「沒有開過」
+                session = create()
+                self._add_member(snap, _Member(session_id, session, snap, title))
+                self._remember(key, created)
+                self._settled[key] = _Settled(digest, stamp, lost_run_id=None)
+                # 建立途中才開始關閉：close_all 可能在它放進 bridge 之前就取完清單，沒有別人會關它
+                is_late = self._is_shutting_down
+            return session
+
+        error: BaseException | None = None
+        try:
+            spawn(snap, session_id, gate)
+        except BaseException as e:   # 中斷也要留下結果，否則 settle 會說「沒有執行過」
+            error = e
+        with self._gate:             # 正在閘門裡的等它做完，還沒進去的就進不去了
+            is_over = True
+
+        # 以登記與否為準，不看錯誤的種類：登記之後不論誰拋錯都不改變結果
+        if self._attempts.get(attempt_id) is created:
+            if error is not None:
+                self._log_spawn_error("登記之後出錯，照常算已建立", error)
+            return created, is_late
+        if has_entered or error is None:
+            # 沒有拋錯卻沒經過閘門是 spawn 寫錯了，證明不了沒有程序，一樣當成可能開過
+            self._log_spawn_error("可能開過程序，但沒有拿到控制物件", error)
+            lost = finish("failed", "start_lost")
+            self._settled[key] = _Settled(digest, stamp, lost_run_id=snap.run_id)
+            return lost, True
+        if isinstance(error, Revoked):
+            return finish("rejected", error.code), False
+        self._log_spawn_error("建立程序之前失敗", error)
+        return finish("failed", "spawn_failed"), False
+
+    @staticmethod
+    def _log_spawn_error(what: str, error: BaseException | None) -> None:
+        # 只記類別與錯誤碼：訊息裡會有路徑
+        logger.warning("調度開工：%s：%s errno=%s", what, type(error).__name__,
+                       getattr(error, "errno", None))
+
+    def _refuse_worker(self, run_id: str) -> str | None:
+        """工作分頁的前置檢查。名額看程序是否還活著，不管所屬的一輪結束了沒。"""
+        with self._gate:
+            live = self._survey()
+            run = self._runs.get(run_id)
+            if run is None or run.ended_reason is not None:
+                return "run_ended"
+            busy = [rid for rid, each in self._runs.items()
+                    for worker in each.workers if worker.session_id in live]
+        busy += [entry.lost_run_id for entry in self._settled.values()
+                 if entry.lost_run_id is not None]
+        if busy.count(run_id) >= limits.MAX_PER_RUN:
+            return "run_quota"
+        if len(busy) >= limits.MAX_TOTAL:
+            return "total_quota"
+        return None
+
+    def _check_gate(self, snap: LaunchSnapshot) -> None:
+        """不能建立就拋 Revoked。要握著閘門；前置檢查之後情況可能變了，以這一次為準。"""
+        if self._is_shutting_down:
+            raise Revoked("shutting_down")
+        if snap.role == "worker":
+            run = self._runs[snap.run_id]
+            self._check_dispatcher(run)
+            if run.ended_reason is not None:
+                raise Revoked("run_ended")
+
+    def _add_member(self, snap: LaunchSnapshot, member: _Member) -> None:
+        """要握著兩把鎖。"""
+        if snap.role == "worker":
+            self._runs[snap.run_id].workers.append(member)
+        else:
+            self._runs[snap.run_id] = _Run(member)
+            self._run_by_dispatcher[member.session_id] = snap.run_id
+
+    def _close_leftover(self, session_id: str) -> None:
+        try:
+            is_closed = self.close_session(session_id)
+        except Exception as e:
+            self._log_spawn_error("關閉失敗", e)
+            return
+        if not is_closed:
+            logger.warning("調度開工：session %s 還沒結束", session_id)
+
+    # ---- 結果 ----
+
+    def _remember(self, key: RequestKey, outcome: Outcome) -> Outcome:
+        """記下結果。要握著登記表的鎖。永久處理過的鍵，後來的拒絕不蓋掉它的結果。"""
+        self._attempts.setdefault(outcome.attempt_id, outcome)
+        if key not in self._settled:
+            self._outcomes[key] = outcome
+        if outcome.outcome in ("created", "failed"):
+            self._run_ids.pop((key[0], key[2]), None)
+        return outcome
+
+    def _known_attempt(self, key: RequestKey, attempt_id: str, title: str,
+                       snap: LaunchSnapshot | None = None) -> Outcome | None:
+        """這個 attempt 已有的答案。已經回答過「沒有執行過」的，晚到的也不能執行。"""
+        known = self._attempts.get(attempt_id)
+        if known is not None and known.outcome == "never_ran":
+            return _outcome("rejected", "attempt_cancelled", key, attempt_id, title, snap)
+        return known
+
+    def reject(self, key: RequestKey, attempt_id: str, title: str, code: str) -> Outcome:
+        """開工前就知道不行的（檔案變了、不見了…）也記下來，之後 settle 才答得出來。"""
+        with self._lock:
+            known = self._known_attempt(key, attempt_id, title)
+            if known is not None:
+                return known
+            return self._remember(key, _outcome("rejected", code, key, attempt_id, title))
+
+    def settle(self, attempt_id: str) -> Outcome:
+        """這次請求的最後結果；正在執行就等它。沒見過的記成 never_ran，之後才到的不會執行。"""
+        with self._lock:
+            return self._attempts.setdefault(attempt_id, Outcome(
+                attempt_id=attempt_id, outcome="never_ran", code=None, role=None, run_id=None,
+                ws=None, session_id=None, title="", project_path="", account=""))
+
+    # ---- 結束一輪 ----
+
+    def end_run(self, run_id: str) -> bool:
+        """返回之後不會再有新的程序；在那之前進了閘門的，返回時已經登記好。"""
+        with self._gate:
+            run = self._runs.get(run_id)
+            if run is None:
+                return False
+            self._check_dispatcher(run)
+            if run.ended_reason is None:
+                run.ended_reason = "closed"
+            return True
+
+    def end_run_by_session(self, session_id: str) -> None:
+        # 先查再拿閘門：一般分頁的關閉不必等調度開工。bridge 也可能在閘門內建立的途中就關掉那個
+        # session 並回呼到這裡，那時它還沒登記，查不到就返回，不會在同一條執行緒再拿一次閘門
+        run_id = self._run_by_dispatcher.get(session_id)
+        if run_id is not None:
+            self.end_run(run_id)
+
+    def shutdown(self) -> None:
+        self._is_shutting_down = True
+
+    # ---- 查存活（都要握著閘門）----
+
+    def _check_dispatcher(self, run: _Run) -> bool:
+        """總調度還活著嗎；結束了就同時寫下撤銷記號。"""
+        is_alive = run.dispatcher.session.alive()
+        if not is_alive and run.ended_reason is None:
+            run.ended_reason = "exited"
+        return is_alive
+
+    def _survey(self) -> set[str]:
+        """查一輪，回還活著的 session_id。同一次回答只查一次，前後才不會互相矛盾。"""
+        live = set()
+        for run in self._runs.values():
+            if self._check_dispatcher(run):
+                live.add(run.dispatcher.session_id)
+            live.update(w.session_id for w in run.workers if w.session.alive())
+        return live
+
+    # ---- 查詢 ----
+
+    def view(self) -> RegistryView:
+        """會等進行中的開工做完：結果與工作名單要對得上，也不能在寫下記號前說總調度已結束。"""
+        with self._lock:
+            with self._gate:
+                live = self._survey()
+                runs = tuple(self._describe(run_id, run, live) for run_id, run in self._runs.items())
+            return RegistryView(
+                runs=runs,
+                outcomes=dict(self._outcomes),
+                settled_digests={key: entry.digest for key, entry in self._settled.items()},
+                dispatcher_identities=frozenset(
+                    run.snapshot.project_identity for run in runs if run.alive or run.workers))
+
+    @staticmethod
+    def _describe(run_id: str, run: _Run, live: set[str]) -> RunRecord:
+        return RunRecord(
+            run_id=run_id, active=run.ended_reason is None, ended_reason=run.ended_reason,
+            session_id=run.dispatcher.session_id, snapshot=run.dispatcher.snapshot,
+            alive=run.dispatcher.session_id in live,
+            workers=tuple(WorkerRecord(w.snapshot.ws or "", w.session_id, w.title, w.snapshot)
+                          for w in run.workers if w.session_id in live))
+
+    def has_live(self) -> bool:
+        """任何總調度或工作的程序還活著；角色已撤銷、還沒關掉的也算。"""
+        with self._gate:
+            return bool(self._survey())
+
+    def take_dead_sessions(self) -> list[str]:
+        """已經結束、還沒請 bridge 收尾的；每個只交出一次，由呼叫端逐一關閉。"""
+        with self._gate:
+            live = self._survey()
+            dead = [member for run in self._runs.values() for member in (run.dispatcher, *run.workers)
+                    if member.session_id not in live and not member.is_taken]
+            for member in dead:
+                member.is_taken = True
+            return [member.session_id for member in dead]
+
+
+registry = DispatchRegistry()
+
+
+def reset_for_tests() -> None:
+    """原地換掉內容：別的模組已經匯入這個物件。接好的關閉函式留著，接線只在匯入時做一次。"""
+    registry._reset()
