@@ -33,6 +33,12 @@ def _no_real_pi_home(monkeypatch, tmp_path):
     monkeypatch.setenv("FLEDGE_PI_HOME", str(tmp_path / "no-pi-home"))
 
 
+@pytest.fixture(autouse=True)
+def _no_real_dispatch_dir(monkeypatch, tmp_path):
+    """調度資料夾預設指到空的 tmp，不得讀寫開發機真的 `~/.fledge/dispatch`。要測調度的測試自己再 setenv。"""
+    monkeypatch.setenv("FLEDGE_DISPATCH_DIR", str(tmp_path / "no-dispatch"))
+
+
 # 假 codex：講 app-server 同一套 JSON-RPC 的 Python 腳本（test_codex_usage 與 test_codex_account_poll 共用，
 # 出現第二個使用點才抽進來，比照 make_staging）。FAKE_CODEX_MODE：normal／noise（夾雜通知與非 JSON 行）／
 # silent（不讀 stdin、睡 60 秒）／exit-after-init／hang-usage（account/usage/read 不回，寫 FAKE_CODEX_MARKER 後

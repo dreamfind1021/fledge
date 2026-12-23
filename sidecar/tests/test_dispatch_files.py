@@ -1,0 +1,364 @@
+"""調度資料夾的檔案邊界：逐層不跟隨 symlink、壞檔標成讀取失敗、只建不刪。"""
+import ast
+import os
+import re
+import threading
+from pathlib import Path
+
+import pytest
+
+from fledge_sidecar.dispatch import files, limits
+
+
+@pytest.fixture(autouse=True)
+def root(tmp_path, monkeypatch) -> Path:
+    path = tmp_path / "root"
+    monkeypatch.setenv("FLEDGE_DISPATCH_DIR", str(path))
+    return path
+
+
+def _proposals(root: Path, run_id: str = "r1") -> Path:
+    path = root / "runs" / run_id / "proposals"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _inbox(root: Path) -> Path:
+    path = root / "inbox"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _put(folder: Path, name: str, data: bytes = b"{}", mtime: int | None = None) -> Path:
+    path = folder / name
+    path.write_bytes(data)
+    if mtime is not None:
+        os.utime(path, (mtime, mtime))
+    return path
+
+
+def _listing(**kwargs):
+    return files.list_requests("proposals", "r1", **kwargs)
+
+
+def _by_id(listing):
+    return {f.id: f for f in listing.files}
+
+
+@pytest.mark.parametrize("level", ["root", "runs", "run", "proposals", "inbox"])
+def test_symlink_at_any_level_is_unreadable(level, root, tmp_path):
+    # 外部資料夾裡放合格的請求檔：若有跟隨 symlink，files 就不會是空的
+    _put(_proposals(root), "p1.json")
+    _put(_inbox(root), "p1.json")
+    target = {
+        "root": root,
+        "runs": root / "runs",
+        "run": root / "runs" / "r1",
+        "proposals": root / "runs" / "r1" / "proposals",
+        "inbox": root / "inbox",
+    }[level]
+    outside = tmp_path / "outside"
+    target.rename(outside)
+    target.symlink_to(outside, target_is_directory=True)
+
+    where = "inbox" if level == "inbox" else "proposals"
+    run_id = None if level == "inbox" else "r1"
+    listing = files.list_requests(where, run_id)
+    assert listing.status == "unreadable"
+    assert listing.files == []
+    assert listing.names is None
+    # 單筆讀取也一樣：讀不到不得講成「檔案不存在」
+    one = files.read_request(where, "p1", run_id)
+    assert one is not None
+    assert (one.status, one.data) == ("unreadable", b"")
+
+
+def test_missing_folder_is_absent_not_unreadable(root):
+    for listing in (files.list_requests("inbox"), _listing()):
+        assert listing.status == "absent"
+        assert listing.files == []
+        assert (listing.truncated, listing.skipped) == (False, 0)
+        assert listing.names == frozenset()   # 沒有資料夾＝完整地知道一個都沒有
+    assert files.read_request("inbox", "p1") is None
+    _inbox(root)
+    assert files.read_request("inbox", "p1") is None
+
+
+@pytest.mark.parametrize("make", ["symlink", "fifo", "directory", "too_big"])
+def test_bad_entry_is_unreadable_and_others_still_read(make, root, tmp_path):
+    folder = _proposals(root)
+    _put(folder, "good.json", b'{"id": "good"}')
+    bad = folder / "bad.json"
+    if make == "symlink":
+        secret = _put(tmp_path, "secret.json", b"secret")
+        bad.symlink_to(secret)
+    elif make == "fifo":
+        os.mkfifo(bad)
+    elif make == "directory":
+        bad.mkdir()
+    else:
+        bad.write_bytes(b"x" * (limits.REQUEST_MAX_BYTES + 1))
+
+    result = {}
+
+    def read():
+        result["listing"] = _listing()
+        result["one"] = files.read_request("proposals", "bad", "r1")
+
+    # 放在另一條 thread：FIFO 若用阻塞方式開啟，要紅在斷言而不是卡住整套測試
+    worker = threading.Thread(target=read, daemon=True)
+    worker.start()
+    worker.join(5)
+    assert not worker.is_alive(), "讀取卡住了"
+
+    listing = result["listing"]
+    assert listing.status == "ok"
+    got = _by_id(listing)
+    assert (got["bad"].status, got["bad"].data) == ("unreadable", b"")
+    assert (got["good"].status, got["good"].data) == ("ok", b'{"id": "good"}')
+    assert (result["one"].status, result["one"].data) == ("unreadable", b"")
+
+
+def test_file_at_size_limit_is_still_read(root):
+    _put(_proposals(root), "big.json", b"x" * limits.REQUEST_MAX_BYTES)
+    one = files.read_request("proposals", "big", "r1")
+    assert (one.status, len(one.data)) == ("ok", limits.REQUEST_MAX_BYTES)
+
+
+def test_stamp_and_mtime_describe_the_file(root):
+    path = _put(_inbox(root), "a.json", b"abc", mtime=1_000_000)
+    st = path.stat()
+    for got in (files.list_requests("inbox").files[0], files.read_request("inbox", "a")):
+        assert got.stamp == (st.st_dev, st.st_ino, 3, st.st_mtime_ns)
+        assert got.mtime == 1_000_000
+
+
+@pytest.mark.parametrize(
+    "name", ["A.json", "a_b.json", "a" * 33 + ".json", "..json", "a\n.json"],
+    ids=["upper", "underscore", "too_long", "dot", "newline"])
+def test_illegal_ids_are_never_opened(name, root, monkeypatch):
+    folder = _proposals(root)
+    _put(folder, name)
+    (folder / "sub").mkdir()
+    (folder / "Sub.json").mkdir()
+    _put(folder, "notes.txt")
+    opened = []
+    real_open = os.open
+
+    def spy(path, *args, **kwargs):
+        opened.append(path)
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(files.os, "open", spy)
+    listing = _listing()
+    assert listing.files == []
+    assert listing.skipped == 1
+    assert listing.names == frozenset()
+    assert opened, "哨兵：攔截沒生效的話下一條斷言是空的"
+    assert name not in opened
+
+
+@pytest.mark.parametrize("bad", ["..", "a/b", "../x", "", "A", "a\n"],
+                         ids=["dotdot", "slash", "up", "empty", "upper", "newline"])
+def test_illegal_id_arguments_touch_nothing(bad, root, monkeypatch):
+    _proposals(root)
+    opened = []
+    real_open = os.open
+
+    def spy(path, *args, **kwargs):
+        opened.append(path)
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(files.os, "open", spy)
+    assert files.list_requests("proposals", bad).status == "absent"
+    assert files.read_request("proposals", "p1", bad) is None
+    assert files.read_request("inbox", bad) is None
+    assert opened == []
+    with pytest.raises(Exception) as caught:
+        files.create_run_dir(bad)
+    assert caught.type is ValueError
+
+
+@pytest.mark.parametrize("where, cap", [("proposals", limits.PROPOSALS_MAX),
+                                        ("inbox", limits.INBOX_MAX)])
+def test_listing_stops_at_limit_and_says_truncated(where, cap, root, monkeypatch):
+    # 列舉順序倒過來：檔案系統剛好照檔名回的話，「同時間依檔名」等於沒測
+    real_listdir = os.listdir
+    monkeypatch.setattr(files.os, "listdir", lambda fd: sorted(real_listdir(fd), reverse=True))
+    folder = _proposals(root) if where == "proposals" else _inbox(root)
+    run_id = "r1" if where == "proposals" else None
+    for i in range(cap - 1):
+        _put(folder, f"new{i:02d}.json", mtime=2_000_000 + i)
+    exactly = files.list_requests(where, run_id)
+    assert exactly.truncated is False
+    # 兩個同時間的舊檔只剩一個名額：依檔名取 old-a
+    _put(folder, "old-b.json", mtime=1_000_000)
+    _put(folder, "old-a.json", mtime=1_000_000)
+    listing = files.list_requests(where, run_id)
+    assert len(listing.files) == cap
+    assert listing.truncated is True
+    got = _by_id(listing)
+    assert "old-a" in got and "old-b" not in got
+    assert listing.files[0].id == f"new{cap - 2:02d}"   # 新的在前
+
+
+def _settle(folder: Path, count: int):
+    """建 count 個檔案並回它們目前的戳記（當成已處理過的）。"""
+    settled = {}
+    for i in range(count):
+        path = _put(folder, f"done{i:02d}.json", mtime=2_000_000 + i)
+        st = path.stat()
+        settled[f"done{i:02d}"] = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    return settled
+
+
+def test_settled_files_do_not_block_new_ones(root):
+    folder = _proposals(root)
+    settled = _settle(folder, 60)
+    _put(folder, "fresh.json", mtime=1_000_000)
+    listing = _listing(settled=settled)
+    assert [f.id for f in listing.files] == ["fresh"]
+    assert listing.truncated is False
+    assert listing.names == frozenset(settled) | {"fresh"}
+
+
+def test_settled_but_changed_file_is_read_again(root):
+    folder = _proposals(root)
+    settled = _settle(folder, 2)
+    _put(folder, "done00.json", b'{"changed": true}', mtime=2_000_000)
+    listing = _listing(settled=settled)
+    assert [(f.id, f.data) for f in listing.files] == [("done00", b'{"changed": true}')]
+    assert listing.files[0].stamp != settled["done00"]
+
+
+def test_names_cover_everything_or_none(root, monkeypatch):
+    folder = _proposals(root)
+    for i in range(100):
+        _put(folder, f"p{i:03d}.json")
+    listing = _listing()
+    assert len(listing.files) == limits.PROPOSALS_MAX
+    assert listing.names == frozenset(f"p{i:03d}" for i in range(100))
+    monkeypatch.setattr(limits, "NAMES_MAX", 100)
+    assert len(_listing().names) == 100
+    monkeypatch.setattr(limits, "NAMES_MAX", 99)
+    assert _listing().names is None
+    assert _listing().status == "ok"
+
+    folder.chmod(0)
+    try:
+        listing = _listing()
+    finally:
+        folder.chmod(0o755)
+    assert (listing.status, listing.files, listing.names) == ("unreadable", [], None)
+
+
+def test_entry_removed_while_listing_is_left_out(root, monkeypatch):
+    folder = _proposals(root)
+    _put(folder, "stays.json")
+    _put(folder, "goes.json")
+    real_listdir = os.listdir
+
+    def listdir_then_remove(fd):
+        names = real_listdir(fd)
+        (folder / "goes.json").unlink()
+        return names
+
+    monkeypatch.setattr(files.os, "listdir", listdir_then_remove)
+    listing = _listing()
+    assert listing.status == "ok"
+    assert [f.id for f in listing.files] == ["stays"]
+
+
+def test_create_run_dir_makes_the_whole_path(root):
+    made = files.create_run_dir("r1")
+    assert made == root / "runs" / "r1"
+    assert (made / "proposals").is_dir()
+    assert files.create_run_dir("r2").is_dir()   # root 與 runs 已存在時照樣能建
+    assert _listing().status == "ok"
+
+
+def test_create_run_dir_refuses_existing(root):
+    keep = _put(_proposals(root), "p1.json", b"keep")
+    with pytest.raises(FileExistsError):
+        files.create_run_dir("r1")
+    assert keep.read_bytes() == b"keep"
+    assert sorted(os.listdir(root / "runs" / "r1")) == ["proposals"]
+
+
+@pytest.mark.parametrize("level", ["root", "runs"])
+def test_create_run_dir_refuses_symlinked_runs(level, root, tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link = root if level == "root" else root / "runs"
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(outside, target_is_directory=True)
+    with pytest.raises(OSError):
+        files.create_run_dir("r1")
+    assert os.listdir(outside) == []
+
+
+def test_create_run_dir_is_pinned_to_opened_parent(root, tmp_path, monkeypatch):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    real_mkdir = os.mkdir
+    swapped = []
+
+    def swap_then_mkdir(path, *args, **kwargs):
+        if os.path.basename(path) == "r1" and not swapped:
+            swapped.append(True)
+            (root / "runs").rename(tmp_path / "moved-runs")
+            (root / "runs").symlink_to(outside, target_is_directory=True)
+        return real_mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(files.os, "mkdir", swap_then_mkdir)
+    # 資料夾已經建到被搬走的原本那一層，從 root 重走認不到它：要拋，不能回一個假的路徑
+    with pytest.raises(OSError):
+        files.create_run_dir("r1")
+    assert swapped, "哨兵：抽換沒發生就什麼都沒測到"
+    assert os.listdir(outside) == []
+
+
+def test_create_run_dir_checks_identity_after_reopening(root, tmp_path, monkeypatch):
+    # 換成另一個「真的資料夾」而不是 symlink：O_NOFOLLOW 擋不到，要靠比對身分
+    real_mkdir = os.mkdir
+
+    def mkdir_then_swap(path, *args, **kwargs):
+        real_mkdir(path, *args, **kwargs)
+        if os.path.basename(path) == "proposals":
+            (root / "runs" / "r1").rename(tmp_path / "moved-r1")
+            real_mkdir(root / "runs" / "r1")
+            real_mkdir(root / "runs" / "r1" / "proposals")   # 路徑走得通，只有身分不同
+
+    monkeypatch.setattr(files.os, "mkdir", mkdir_then_swap)
+    with pytest.raises(OSError):
+        files.create_run_dir("r1")
+
+
+def test_module_never_removes_or_renames():
+    tree = ast.parse(Path(files.__file__).read_text(encoding="utf-8"))
+    used = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute):
+            used.add(node.attr)
+        elif isinstance(node, ast.Name):
+            used.add(node.id)
+        elif isinstance(node, ast.alias):
+            used.add(node.name.rsplit(".", 1)[-1])
+    assert "mkdir" in used, "哨兵：掃描沒掃到東西"
+    assert used & {"unlink", "remove", "rename", "replace", "link", "rmdir"} == set()
+
+
+def test_dispatch_root_defaults_next_to_config(tmp_path, monkeypatch):
+    monkeypatch.setenv("FLEDGE_CONFIG_PATH", str(tmp_path / "cfg" / "config.json"))
+    monkeypatch.delenv("FLEDGE_DISPATCH_DIR")
+    assert files.dispatch_root() == tmp_path / "cfg" / "dispatch"
+    monkeypatch.setenv("FLEDGE_DISPATCH_DIR", str(tmp_path / "other"))
+    assert files.dispatch_root() == tmp_path / "other"
+
+
+def test_new_id_is_a_legal_id():
+    a, b = files.new_id("r-"), files.new_id("r-")
+    assert a != b
+    assert re.fullmatch(r"r-[0-9a-f]{12}", a)
+    assert re.fullmatch(r"[0-9a-f]{7}", files.new_id(length=7))
+    assert files.ID_RE.fullmatch(a)

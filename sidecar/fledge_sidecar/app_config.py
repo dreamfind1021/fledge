@@ -206,6 +206,9 @@ class AppConfig:
     # 保險室 Pi 的設定，原樣保留檔案裡的值、不驗形狀（同本檔取向：丟掉畸形值等於替使用者
     # 刪資料）；判斷要不要放行時才嚴格解析。
     vault: Any = field(default_factory=dict)
+    # 總調度專案的 canonical 路徑；空字串＝調度功能關閉。跟其他欄位不同，畸形值不保留、
+    # 一律讀成空字串：它是功能開關，讀不懂就當沒開。
+    dispatcher_project: str = ""
 
     @classmethod
     def load(cls, path: Path | None = None) -> AppConfig:
@@ -296,6 +299,8 @@ class AppConfig:
             # 非 dict（手編壞形狀）退空：畸形的 extra 進到 install 端點會變 500
             extra=data["extra"] if isinstance(data.get("extra"), dict) else {},
             vault=data.get("vault", {}),
+            dispatcher_project=(data["dispatcher_project"]
+                                if isinstance(data.get("dispatcher_project"), str) else ""),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -312,6 +317,7 @@ class AppConfig:
             "extra": self.extra,
             "created_by": self.created_by,
             "vault": self.vault,
+            "dispatcher_project": self.dispatcher_project,
         }
 
     def save(self) -> None:

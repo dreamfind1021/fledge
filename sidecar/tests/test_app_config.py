@@ -547,3 +547,29 @@ def test_vault_marker_sits_next_to_the_config(tmp_path: Path, monkeypatch):   # 
     monkeypatch.setenv("FLEDGE_CONFIG_PATH", str(tmp_path / "x" / "config.json"))
     assert vault_marker_path() == tmp_path / "x" / "vault-enabled"
     assert vault_marker_path(tmp_path / "c.json") == tmp_path / "vault-enabled"
+
+
+def test_dispatcher_project_roundtrip(tmp_path: Path):
+    path = tmp_path / "config.json"
+    cfg = AppConfig.load(path)
+    assert cfg.dispatcher_project == ""
+    cfg.dispatcher_project = str(tmp_path / "總調度")
+    cfg.save()
+    assert AppConfig.load(path).dispatcher_project == str(tmp_path / "總調度")
+
+
+@pytest.mark.parametrize("raw", [None, 5, ["/p"], {"path": "/p"}, True],
+                         ids=["null", "number", "list", "dict", "bool"])
+def test_dispatcher_project_non_string_reads_as_empty(tmp_path: Path, raw):
+    # 跟其他欄位「畸形值原樣保留」不同：它是功能開關，非字串一律當成關閉
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({"accounts": {"work": {"config_dir": "~/.claude"}},
+                                "dispatcher_project": raw}), encoding="utf-8")
+    assert AppConfig.load(path).dispatcher_project == ""
+
+
+def test_dispatcher_project_absent_from_old_config(tmp_path: Path):
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({"accounts": {"work": {"config_dir": "~/.claude"}}}),
+                    encoding="utf-8")
+    assert AppConfig.load(path).dispatcher_project == ""
