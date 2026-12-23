@@ -89,6 +89,7 @@ class _TrackedControl:
         self._idle.set()
         self._fd_users = 0
         self._retired = False                 # 不再給出 fd，最後一個離開的人關
+        self._is_terminal_closed = False
         self._attached = 0
         self._unattended_since = time.monotonic()
 
@@ -151,7 +152,7 @@ class _TrackedControl:
                 self._close_terminal()
 
     def retire_fd(self) -> None:
-        """握著關閉權的人呼叫一次：不再給出 fd；沒有人在用就當場關。"""
+        """握著關閉權的人與補收呼叫，可以重複：不再給出 fd；沒有人在用就當場關。"""
         with self._state_lock:
             self._retired = True
             is_unused = self._fd_users == 0
@@ -159,6 +160,10 @@ class _TrackedControl:
             self._close_terminal()
 
     def _close_terminal(self) -> None:
+        with self._state_lock:   # 補收會重複呼叫；兩個人同時關，後一個會關到別人剛拿到的編號
+            is_mine, self._is_terminal_closed = not self._is_terminal_closed, True
+        if not is_mine:
+            return
         try:
             self.pty.close()
         except OSError as e:
@@ -427,17 +432,25 @@ class PtyBridge:
             session = self.sessions.get(session_id)
             if session is not None and session._control is control:
                 del self.sessions[session_id]
-        control.retire_fd()
-        control.signal(signal.SIGKILL)
+        self.reap_pending()
         deadline = time.monotonic() + _CREATE_FAILED_REAP_SECONDS
         while control.alive() and time.monotonic() < deadline:
             time.sleep(_TRACKED_POLL_SECONDS)
         self.reap_pending()
+        # 叫醒剛好拿到它的 close_all。fd 已不再給出，不會有人因此取得關閉權；還沒收完的留在清單
+        control._idle.set()
 
     def reap_pending(self) -> None:
-        """再試一次回收建立失敗時留下的子程序。不等待、不拋例外。"""
+        """收拾建立失敗時留下的子程序，可以重複呼叫。不等待、不拋例外。
+
+        每次都從頭做：上次可能在關終端機或送訊號之前就出錯。終端機沒關、輸出又沒人讀的話，
+        連 SIGKILL 都結束不了它。
+        """
         with self._lock:
             pending = list(self._unreaped)
+        for control in pending:
+            control.retire_fd()
+            control.signal(signal.SIGKILL)
         ended = [control for control in pending if not control.alive()]
         with self._lock:
             self._unreaped = [control for control in self._unreaped if control not in ended]

@@ -1109,6 +1109,156 @@ def test_unreaped_child_is_retried(rig, monkeypatch, retry):
     assert _gone(pid)
 
 
+def test_interrupted_cleanup_is_finished_later(rig, monkeypatch):
+    # 收拾到一半又出錯：程序沒被結束、終端機沒關，還留著沒讀走的輸出；補收要能把它做完
+    from fledge_sidecar import pty_bridge
+
+    made = _record_fork(monkeypatch)
+    real_retire, retired = pty_bridge._TrackedControl.retire_fd, []
+
+    def retire_fd(self):
+        if not retired:
+            retired.append(self)
+            _until(lambda: _pending(self), what="沒讀走的輸出")
+            raise MemoryError("收拾到一半")
+        real_retire(self)
+
+    def boom(*_a):
+        raise RuntimeError("建立途中出錯")
+    monkeypatch.setattr(pty_bridge._TrackedControl, "retire_fd", retire_fd)
+    with monkeypatch.context() as m:
+        m.setattr(os, "set_blocking", boom)
+        with pytest.raises(MemoryError, match="收拾到一半"):
+            _within(4, lambda: rig.start(_BEHAVIOURS["ignores_hup"], ready=False))
+    pid, master = made[0]
+    assert not _gone(pid)
+    assert rig.bridge._unreaped == retired
+
+    def done():
+        rig.bridge.reap_pending()
+        return rig.bridge._unreaped == []
+    _until(done, 2, "補收成功")
+    assert _gone(pid)
+    assert retired[0].pty.fd == -1
+    with pytest.raises(OSError):
+        os.fstat(master)
+
+
+def test_repeated_cleanup_closes_terminal_once(rig):
+    # 建立者和更新面板可能同時在收拾；第二個不能再關一次，那時編號可能已經是別的分頁的
+    session = rig.start_behaviour("plain")
+    control, closing, go, closes = session._control, threading.Event(), threading.Event(), []
+    real_close = session.pty.close
+
+    def slow_close():
+        closes.append(1)
+        closing.set()
+        go.wait(5)
+        real_close()
+    session.pty.close = slow_close
+    assert control.claim_close()
+    first, _ = _spawned_thread(control.retire_fd)
+    assert closing.wait(5)
+    second, _ = _spawned_thread(control.retire_fd)
+    second.join(1)
+    go.set()
+    first.join(2)
+    assert not first.is_alive() and not second.is_alive()
+    assert closes == [1] and session.pty.fd == -1
+    control.signal(signal.SIGKILL)
+    _until(lambda: not session.alive(), what="程序結束")
+
+
+class _RegistryThen(dict):
+    """放進登記表之後先做一件事，再出錯。"""
+
+    def __init__(self, then):
+        self.then = then
+
+    def __setitem__(self, key, value):
+        super().__setitem__(key, value)
+        self.then(value)
+        raise RuntimeError("建立途中出錯")
+
+
+def test_close_all_does_not_wait_for_failed_create(rig, monkeypatch):
+    # app 結束時剛好拿到一個建立失敗、正在收拾的：收拾完要通知它，不能讓它等到期限
+    from fledge_sidecar import pty_bridge
+
+    real_claim, closers = pty_bridge._TrackedControl.claim_close, []
+
+    def claim_close(self):
+        is_mine = real_claim(self)
+        if is_mine:
+            _until(lambda: rig.bridge._is_shut_down, what="close_all 取得清單")
+        return is_mine
+
+    def timed_close_all():
+        rig.bridge.close_all()
+        return time.monotonic()
+
+    monkeypatch.setattr(pty_bridge._TrackedControl, "claim_close", claim_close)
+    rig.bridge.sessions = _RegistryThen(lambda _s: closers.append(_spawned_thread(timed_close_all)))
+    with pytest.raises(RuntimeError, match="建立途中出錯"):
+        _within(4, lambda: rig.start(_BEHAVIOURS["ignores_hup"], ready=False))
+    cleaned = time.monotonic()
+    thread, box = closers[0]
+    thread.join(3)
+    assert not thread.is_alive() and "error" not in box
+    assert box["value"] - cleaned < 0.4        # 沒有通知的話要等滿 0.9 秒的期限
+    assert rig.bridge.sessions == {} and rig.bridge._unreaped == [] and rig.closed == []
+
+
+def test_failed_create_leaves_session_to_whoever_is_closing(rig):
+    # 登記之後才出錯，而別人已經握著關閉權：什麼都不動，由那個人收尾
+    entered, go, closers, sessions = threading.Event(), threading.Event(), [], []
+
+    def close_elsewhere(session):
+        real = session._control.end_process
+
+        def end_process(steps):
+            entered.set()
+            go.wait(5)
+            real(steps)
+        session._control.end_process = end_process
+        sessions.append(session)
+        closers.append(_spawned_thread(rig.bridge._close_tracked, session))
+        assert entered.wait(5)
+
+    rig.bridge.sessions = _RegistryThen(close_elsewhere)
+    with pytest.raises(RuntimeError, match="建立途中出錯"):
+        _within(4, lambda: rig.start(_BEHAVIOURS["ignores_hup"], ready=False))
+    session = sessions[0]
+    rig.sessions.append(session)
+    assert rig.bridge.live_ids() == {session.session_id}
+    assert rig.bridge._unreaped == [] and rig.closed == []
+    assert session.alive() is True
+    assert not session.pty.closed and not session._control._retired
+    go.set()
+    thread, box = closers[0]
+    thread.join(4)
+    assert box == {"value": True}
+    assert rig.closed == [session.session_id]
+    assert rig.bridge.live_ids() == set() and session.pty.fd == -1
+
+
+def test_error_while_closing_can_be_retried(rig):
+    session = rig.start_behaviour("ignores_hup")
+    control = session._control
+
+    def broken(_steps):
+        del control.end_process       # 只壞一次
+        raise RuntimeError("關到一半")
+    control.end_process = broken
+    with pytest.raises(RuntimeError, match="關到一半"):
+        _within(4, rig.bridge.close_session, session.session_id)
+    assert rig.bridge.live_ids() == {session.session_id} and rig.closed == []
+    with session.using_fd() as fd:
+        assert fd is not None         # 關閉權有放開
+    assert _within(4, rig.bridge.close_session, session.session_id) is True
+    assert rig.closed == [session.session_id]
+
+
 @pytest.mark.parametrize("case", ["cwd_missing", "cwd_no_permission", "argv_nul"])
 def test_child_side_error_never_leaves_a_clone(rig, monkeypatch, tmp_path, case):
     # 子程序在 exec 之前拋錯時，不攔就會變成繼續跑 Python 的 sidecar 分身，父程序也永遠等不到它
