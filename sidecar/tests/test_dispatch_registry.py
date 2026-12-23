@@ -4,10 +4,12 @@
 「還在等」只能用有限時間證明：等一小段，確認它還沒完成。可能卡住的呼叫都放在另一條執行緒，
 程式改壞時會紅在斷言，不會把整個 pytest 卡死。
 """
+import gc
 import itertools
 import random
 import threading
 import time
+import weakref
 from dataclasses import replace
 
 import pytest
@@ -22,12 +24,18 @@ STILL_WAITING = 0.2     # 等這麼久還沒完成，就當它在等
 DEADLINE = 5.0
 
 
+def _nothing(*_args) -> None:
+    pass
+
+
 class FakeSession:
     def __init__(self, session_id: str) -> None:
         self.session_id = session_id
         self.is_running = True
+        self.on_alive = _nothing      # 查存活的途中讓別人插進來
 
     def alive(self) -> bool:
+        self.on_alive()
         return self.is_running
 
 
@@ -90,10 +98,6 @@ class Background:
         return self._result
 
 
-def _nothing(*_args) -> None:
-    pass
-
-
 class Rig:
     def __init__(self) -> None:
         self.registry = DispatchRegistry()
@@ -150,6 +154,10 @@ class Rig:
     def exit(self, outcome) -> None:
         """程序自己結束，沒有通知任何人。"""
         self.bridge.sessions[outcome.session_id].is_running = False
+
+    def shut_down(self) -> None:
+        """關閉不能等任何鎖。放在另一條執行緒：呼叫的地方常常正握著閘門，改壞時會卡死。"""
+        Background(self.registry.shutdown).result(0.1)
 
     def run_record(self, run_id: str):
         return next(r for r in self.registry.view().runs if r.run_id == run_id)
@@ -425,6 +433,127 @@ class _Interrupt(BaseException):
     """不用 KeyboardInterrupt：沒接住時 pytest 會整個停掉，看起來像沒有失敗。"""
 
 
+class _FailsOnce(dict):
+    """第一次寫入時記憶體不足；寫不進去的字典維持原狀。"""
+
+    has_failed = False
+
+    def __setitem__(self, key, value) -> None:
+        if not self.has_failed:
+            self.has_failed = True
+            raise MemoryError
+        super().__setitem__(key, value)
+
+
+class _FullList(list):
+    def append(self, _item) -> None:
+        raise MemoryError
+
+
+def _fail_promotion_once(monkeypatch) -> None:
+    """讓「轉成已建立」那一個動作失敗一次。"""
+    record, has_failed = registry_module._Settled, []
+
+    def set_once(self, name, value):
+        if name == "outcome" and hasattr(self, "outcome") and not has_failed:
+            has_failed.append(True)
+            raise MemoryError
+        object.__setattr__(self, name, value)
+
+    monkeypatch.setattr(record, "__setattr__", set_once)
+
+
+def _raise_memory_error(*_args, **_kwargs):
+    raise MemoryError
+
+
+@pytest.mark.parametrize("step", ["prepare_member", "prepare_record", "reserve"])
+def test_error_before_create_leaves_nothing(rig, monkeypatch, step):
+    """還沒呼叫 create 就出錯：沒有程序、不占名額，換一個 attempt 就能再開。"""
+    run_id = rig.open_run().run_id
+    with monkeypatch.context() as patch:
+        if step == "prepare_member":
+            patch.setattr(registry_module, "_Member", _raise_memory_error)
+        elif step == "prepare_record":
+            patch.setattr(registry_module, "_Settled", _raise_memory_error)
+        else:
+            rig.registry._settled = _FailsOnce(rig.registry._settled)
+        outcome = rig.launch(run_id, "p1", attempt_id="a1")
+
+    assert _answer(outcome) == ("failed", "spawn_failed")
+    assert rig.registry.settle("a1") == outcome
+    assert len(rig.created) == 1                    # 只有總調度
+    assert rig.bridge.closed == []
+    assert rig.registry.view().total_active == 0
+    assert rig.launch(run_id, "p1").outcome == "created"
+
+
+@pytest.mark.parametrize("close_result", [True, False])
+@pytest.mark.parametrize("step", ["enlist", "promote"])
+def test_error_while_recording_worker_is_final(rig, monkeypatch, step, close_result):
+    """程序開出來之後，登記的哪一步出錯都一樣：不開第二次、不說沒開過、只占一個名額。"""
+    run_id = rig.open_run().run_id
+    rig.bridge.close_result = close_result
+    if step == "enlist":
+        rig.registry._runs[run_id].workers = _FullList()
+    else:
+        _fail_promotion_once(monkeypatch)
+
+    outcome = rig.launch(run_id, "p1", attempt_id="a1")
+    rig.registry._runs[run_id].workers = list(rig.registry._runs[run_id].workers)
+
+    assert _answer(outcome) == ("failed", "start_lost")
+    assert rig.registry.settle("a1") == outcome
+    assert rig.bridge.closed == [rig.created[-1]]
+    assert rig.registry.view().total_active == 1
+    # 已經在名單裡又關不掉的，面板看得到，可以再關
+    is_listed = step == "promote" and not close_result
+    assert rig.worker_ids(run_id) == ([rig.created[-1]] if is_listed else [])
+    rig.registry.reject(("proposal", run_id, "p1"), rig.fresh("a"), "標題", "stale")
+    assert _answer(rig.launch(run_id, "p1")) == ("rejected", "already_handled")
+    assert len(rig.created) == 2
+    answers = [_answer(rig.launch(run_id)) for _ in range(3)]
+    assert answers == [("created", None), ("created", None), ("rejected", "run_quota")]
+
+
+@pytest.mark.parametrize("step", ["enlist", "index", "promote"])
+def test_error_while_recording_dispatcher_is_final(rig, monkeypatch, step):
+    if step == "enlist":
+        rig.registry._runs = _FailsOnce()
+    elif step == "index":
+        rig.registry._run_by_dispatcher = _FailsOnce()
+    else:
+        _fail_promotion_once(monkeypatch)
+
+    outcome = rig.open_run(request_id="i1")
+
+    assert _answer(outcome) == ("failed", "start_lost")
+    assert rig.registry.settle(outcome.attempt_id) == outcome
+    assert rig.bridge.closed == rig.created and rig.bridge.sessions == {}
+    assert _answer(rig.open_run(request_id="i1")) == ("rejected", "already_handled")
+    assert len(rig.created) == 1
+    seen = rig.registry.view()
+    assert seen.total_active == 1
+    assert [run.active for run in seen.runs] == ([] if step == "enlist" else [False])
+
+
+@pytest.mark.parametrize("where", ["before_gate", "after_insert", "after_gate"])
+def test_broken_log_changes_nothing(rig, monkeypatch, where):
+    """記 log 在最後：它自己出錯時結果已經寫好，該關的也關了。"""
+    run_id = rig.open_run().run_id
+    monkeypatch.setattr(registry_module.logger, "warning", _raise_memory_error)
+
+    launching = Background(
+        lambda: rig.launch(run_id, "p1", attempt_id="a1", spawn=rig.spawn(**{where: _fail})))
+    assert launching.done.wait(DEADLINE)
+
+    expected = {"before_gate": ("failed", "spawn_failed"), "after_insert": ("failed", "start_lost"),
+                "after_gate": ("created", None)}[where]
+    assert _answer(rig.registry.settle("a1")) == expected
+    assert rig.bridge.closed == (rig.created[-1:] if where == "after_insert" else [])
+    assert launching.result() == rig.registry.settle("a1")
+
+
 def test_interrupt_after_fork_still_leaves_a_result(rig):
     """中斷也要留下結果：沒有紀錄的話，settle 會說「沒有執行過」，而程序可能存在。"""
     def interrupt():
@@ -450,7 +579,7 @@ def test_log_never_contains_error_message(rig, caplog, where):
     run_id = rig.open_run().run_id
     if where == "closing":
         rig.bridge.close_result = FileNotFoundError(2, "找不到", "/secret/project")
-        spawn = rig.spawn(before_fork=rig.registry.shutdown)
+        spawn = rig.spawn(before_fork=rig.shut_down)
     else:
         spawn = rig.spawn(**{where: _fail_with_path})
 
@@ -589,7 +718,9 @@ def test_later_rejection_never_unsettles(rig, settled_as):
 
     assert _answer(rig.launch(run_id, "p1")) == ("rejected", "already_handled")
     assert rig.registry.view().outcomes[key] == first
-    assert key in rig.registry.view().settled_digests
+    assert rig.registry.view().settled_digests[key] == "digest"
+    # 同一個 attempt 再收到拒絕也不改口
+    assert rig.registry.reject(key, first.attempt_id, "標題", "stale") == first
     answers = [_answer(rig.launch(run_id)) for _ in range(3)]
     assert answers == [("created", None), ("created", None), ("rejected", "run_quota")]
 
@@ -701,6 +832,70 @@ def _check_end_run_waits(rig, stop_at: str) -> str:
     return outcome.session_id
 
 
+class _InspectedGate:
+    """真正放開底層的鎖之前，先看一眼登記了什麼。"""
+
+    def __init__(self, lock, look) -> None:
+        self.lock, self.look = lock, look
+
+    def __enter__(self):
+        return self.lock.__enter__()
+
+    def __exit__(self, *exc):
+        try:
+            self.look()
+        finally:                      # 看的時候出錯也要放開，否則整個測試會卡死
+            self.lock.__exit__(*exc)
+
+    def locked(self) -> bool:
+        return self.lock.locked()
+
+
+@pytest.mark.parametrize("role", ["dispatcher", "worker"])
+def test_everything_is_recorded_before_gate_is_released(rig, role):
+    run_id = rig.open_run().run_id
+    registry, seen = rig.registry, []
+
+    def look():
+        # 只看建立之後第一次放開：再晚的話，等著撤銷的人已經可以進來了
+        if len(rig.created) == 2 and not seen:
+            session_id = rig.created[-1]
+            enlisted = {member.session_id for run in registry._runs.values()
+                        for member in (run.dispatcher, *run.workers)}
+            seen.append({
+                "名單": session_id in enlisted,
+                "總調度的對應": session_id in registry._run_by_dispatcher,
+                "永久紀錄": [(r.outcome.outcome, r.digest) for r in registry._settled.values()
+                         if r.outcome.session_id == session_id],
+            })
+
+    registry._gate = _InspectedGate(registry._gate, look)
+    outcome = rig.open_run() if role == "dispatcher" else rig.launch(run_id)
+
+    assert outcome.outcome == "created"
+    assert seen == [{"名單": True, "總調度的對應": role == "dispatcher",
+                     "永久紀錄": [("created", "digest")]}]
+
+
+def test_view_waits_for_launch_that_has_not_reached_gate(rig):
+    """名額已經算過、程序還沒開：這時先回的話，結果與名單會跟下一刻對不上。"""
+    run_id = rig.open_run().run_id
+    reached, go = threading.Event(), threading.Event()
+
+    def hold():
+        reached.set()
+        go.wait(DEADLINE)
+
+    launching = Background(lambda: rig.launch(run_id, spawn=rig.spawn(before_gate=hold)))
+    assert reached.wait(DEADLINE)
+    viewing = Background(rig.registry.view)
+    assert viewing.is_waiting()
+    go.set()
+
+    assert launching.result().outcome == "created"
+    assert viewing.result().total_active == 1
+
+
 def test_dispatcher_exit_seen_by_other_thread_during_gate(rig):
     dispatcher = rig.open_run()
     reached, go = threading.Event(), threading.Event()
@@ -754,31 +949,44 @@ def test_unknown_or_dead_run_is_refused_before_spawn(rig):
 
 def test_no_process_appears_after_end_returns(rig):
     clock = itertools.count()     # 共用的遞增計數器：只比先後，不比時間
-    seen = set()
-    for _ in range(200):
+
+    def race(*, before_gate, before_end) -> str:
         run_id = rig.open_run().run_id
         forked: list[int] = []
+        has_forked, has_ended = threading.Event(), threading.Event()
 
         def fork():
-            time.sleep(random.uniform(0, 0.001))
+            has_forked.set()
+            time.sleep(random.uniform(0, 0.001))      # 給提早返回的 end_run 一點機會露餡
             forked.append(next(clock))
 
-        def end():
-            time.sleep(random.uniform(0, 0.003))
+        def end() -> int:
+            before_end(has_forked)
             assert rig.registry.end_run(run_id) is True
-            return next(clock)
+            at = next(clock)
+            has_ended.set()
+            return at
 
-        spawn = rig.spawn(before_gate=lambda: time.sleep(random.uniform(0, 0.002)), before_fork=fork)
+        spawn = rig.spawn(before_gate=lambda: before_gate(has_ended), before_fork=fork)
         launching = Background(lambda: rig.launch(run_id, spawn=spawn))
         ended_at = Background(end).result()
         outcome = launching.result()
 
         assert all(at < ended_at for at in forked)
         assert bool(forked) is (outcome.outcome == "created")
-        seen.add(outcome.outcome)
         for session in rig.bridge.sessions.values():
             session.is_running = False
-    assert seen == {"created", "rejected"}     # 兩種先後都真的發生過
+        return outcome.outcome
+
+    def wait(event: threading.Event) -> None:
+        assert event.wait(DEADLINE)
+
+    # 兩種先後各固定跑一次；隨機的只檢查不變量，不要求兩種都碰得到
+    assert race(before_gate=wait, before_end=_nothing) == "rejected"
+    assert race(before_gate=_nothing, before_end=wait) == "created"
+    for _ in range(200):
+        race(before_gate=lambda _event: time.sleep(random.uniform(0, 0.002)),
+             before_end=lambda _event: time.sleep(random.uniform(0, 0.003)))
 
 
 # ---- 不等閘門的查詢 ----
@@ -838,12 +1046,9 @@ def test_ordinary_close_does_not_wait_for_gate(rig):
 def test_shutdown_leaves_no_orphan(rig):
     run_id = rig.open_run().run_id
 
-    def shut_down():      # 這時登記表的鎖與閘門可能都被占住
-        Background(rig.registry.shutdown).result(0.1)
-
     # 建立途中寫下，close_all 已經跑完才放進 bridge：由這次呼叫關掉
     def shut_down_then_close_all():
-        shut_down()
+        rig.shut_down()
         rig.bridge.close_all()
 
     late = rig.launch(run_id, attempt_id="late", spawn=rig.spawn(before_fork=shut_down_then_close_all))
@@ -865,16 +1070,27 @@ def test_shutdown_closes_late_session_even_if_spawn_fails(rig):
     run_id = rig.open_run().run_id
 
     outcome = rig.launch(
-        run_id, spawn=rig.spawn(before_fork=rig.registry.shutdown, after_gate=_fail))
+        run_id, spawn=rig.spawn(before_fork=rig.shut_down, after_gate=_fail))
 
     assert outcome.outcome == "created"
     assert rig.bridge.closed == [outcome.session_id]
 
 
+def test_shutdown_during_last_liveness_check_creates_nothing(rig):
+    dispatcher = rig.open_run()
+    session = rig.bridge.sessions[dispatcher.session_id]
+
+    outcome = rig.launch(dispatcher.run_id, spawn=rig.spawn(
+        before_gate=lambda: setattr(session, "on_alive", rig.shut_down)))
+
+    assert _answer(outcome) == ("rejected", "shutting_down")
+    assert len(rig.created) == 1
+
+
 @pytest.mark.parametrize("role", ["dispatcher", "worker"])
 def test_shutdown_before_gate_creates_nothing(rig, role):
     run_id = rig.open_run().run_id
-    spawn = rig.spawn(before_gate=lambda: Background(rig.registry.shutdown).result(0.1))
+    spawn = rig.spawn(before_gate=rig.shut_down)
 
     outcome = rig.open_run(spawn=spawn) if role == "dispatcher" else rig.launch(run_id, spawn=spawn)
 
@@ -936,6 +1152,42 @@ def test_dead_sessions_are_taken_once_and_run_is_ended_first(rig):
     assert rig.registry.take_dead_sessions() == []
 
 
+def test_taken_sessions_are_released_but_run_stays_known(rig):
+    """交出去之後不再留著整個 session；歷史畫面與重複關閉要用的身分都還在。"""
+    dispatcher = rig.open_run(identity=(7, 7))
+    run_id = dispatcher.run_id
+    gone, kept = rig.launch(run_id), rig.launch(run_id)
+    refs = [weakref.ref(rig.bridge.sessions[o.session_id]) for o in (dispatcher, gone)]
+    before = rig.run_record(run_id)
+    for outcome in (dispatcher, gone):
+        rig.exit(outcome)
+
+    assert sorted(rig.registry.take_dead_sessions()) == sorted([dispatcher.session_id, gone.session_id])
+    for outcome in (dispatcher, gone):
+        rig.bridge.close_session(outcome.session_id)
+    gc.collect()
+
+    assert [ref() for ref in refs] == [None, None]
+    after = rig.registry.view()
+    run, = after.runs
+    assert (run.active, run.alive, run.ended_reason) == (False, False, "exited")
+    assert (run.session_id, run.snapshot) == (before.session_id, before.snapshot)
+    assert [w.session_id for w in run.workers] == [kept.session_id]
+    assert after.total_active == 1
+    assert after.dispatcher_identities == {(7, 7)}
+    assert rig.registry.dispatcher_session(run_id) == dispatcher.session_id
+    assert rig.registry.end_run(run_id) is True
+    rig.registry.end_run_by_session(dispatcher.session_id)
+    assert rig.run_record(run_id).ended_reason == "exited"
+    assert rig.registry.has_live() is True
+    assert rig.registry.take_dead_sessions() == []
+    assert rig.registry.settle(gone.attempt_id) == gone
+
+    rig.exit(kept)
+    assert rig.registry.take_dead_sessions() == [kept.session_id]
+    assert rig.registry.has_live() is False
+
+
 def test_view_describes_run_and_worker(rig):
     dispatcher = rig.open_run()
     worker = rig.launch(dispatcher.run_id, "p1")
@@ -988,8 +1240,10 @@ def test_refresh_stamp_only_for_settled(rig):
 
     for proposal_id in ("p1", "p3"):
         rig.registry.refresh_stamp(("proposal", run_id, proposal_id), (9, 9, 9, 9))
-
     assert rig.registry.settled("proposal", run_id) == {"p1": (9, 9, 9, 9), "p2": (5, 6, 7, 8)}
+
+    rig.registry.refresh_stamp(("proposal", run_id, "p2"), (8, 8, 8, 8))      # 失聯的也要更新
+    assert rig.registry.settled("proposal", run_id) == {"p1": (9, 9, 9, 9), "p2": (8, 8, 8, 8)}
 
 
 def test_inbox_newness_needs_complete_baseline(rig):
@@ -1052,10 +1306,10 @@ def real():
         return gate(lambda: bridge.create_session(
             ["/bin/cat"], cwd="/", env_overrides={}, session_id=session_id, tracked=True))
 
-    def start(request_id: str):
+    def start(request_id: str, attempt_id: str = "a1"):
         run_id = registry.run_id_for("manual", request_id)
         snap = LaunchSnapshot("dispatcher", run_id, None, "/", (1, 1), "main", "/config", "n", "前言", "")
-        return registry.launch(("manual", "", request_id), f"a-{request_id}", snap, "總調度",
+        return registry.launch(("manual", "", request_id), attempt_id, snap, "總調度",
                                "digest", None, spawn)
 
     yield registry, bridge, start, closed
@@ -1072,6 +1326,26 @@ def test_same_manual_draft_is_already_handled(real):
     assert (first.outcome, _answer(again)) == ("created", ("rejected", "already_handled"))
     assert registry.run_id_for("manual", "m1") != first.run_id
     assert registry.settled("manual", "") == {}      # 沒有檔案，也就沒有戳記
+
+
+@pytest.mark.parametrize("step", ["enlist", "index", "promote"])
+def test_real_bridge_error_while_recording_never_runs_twice(real, monkeypatch, step):
+    registry, bridge, start, closed = real
+    if step == "enlist":
+        registry._runs = _FailsOnce()
+    elif step == "index":
+        registry._run_by_dispatcher = _FailsOnce()
+    else:
+        _fail_promotion_once(monkeypatch)
+
+    first = start("m1")
+
+    assert _answer(first) == ("failed", "start_lost")
+    assert registry.settle("a1") == first
+    assert len(closed) == 1 and bridge.live_ids() == set()      # 開出來的那個已經關掉
+    assert _answer(start("m1", "a2")) == ("rejected", "already_handled")
+    assert len(closed) == 1 and bridge.live_ids() == set()
+    assert registry.view().total_active == 1
 
 
 def test_real_bridge_close_ends_run(real):
