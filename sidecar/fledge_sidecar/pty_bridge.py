@@ -41,7 +41,7 @@ _DRAIN_SLICE_SECONDS = 0.02
 _READ_CHUNK = 65536
 # app 關閉時 tracked 合計最多 1 秒；少的 0.1 秒留給執行緒啟動與返回。
 _SHUTDOWN_TRACKED_SECONDS = 0.9
-_INIT_REAP_SECONDS = 2.0
+_CREATE_FAILED_REAP_SECONDS = 2.0
 # 沒有人掛著超過這麼久，才可以把輸出讀掉丟棄。不能更短，兩個理由：
 # ① 剛建立的分頁前端還沒接上，開頭的輸出含「貼上帶標記」等模式設定；第一次掛上不會重畫，也不會補設定。
 # ② 前端斷線會自動重連（1、2、4、8、8 秒，共約 23 秒），這種重連也不重畫，丟掉輸出畫面會殘缺。
@@ -49,148 +49,76 @@ _INIT_REAP_SECONDS = 2.0
 _UNATTENDED_SECONDS = 60.0
 
 
-def _poll_exit(pid: int) -> tuple[bool, int | None]:
-    """不等待地問作業系統：(已結束而且已回收, 結束狀態)。只能用在本程序自己建立的子程序。
-
-    「沒有這個子程序」＝別處已經回收，一樣是結束；其他錯誤不能當成結束，否則還在跑的會沒人管。
-    """
-    try:
-        done, status = os.waitpid(pid, os.WNOHANG)
-    except ChildProcessError:
-        return True, None
-    except OSError as e:
-        logger.debug("waitpid %s failed: %s", pid, e)
-        return False, None
-    if done == 0 or not (os.WIFEXITED(status) or os.WIFSIGNALED(status)):
-        return False, None
-    return True, status
-
-
 class _TrackedPty(PtyProcess):
-    """fork 之後立刻把自己交出去的控制物件：之後哪一步出錯，建立者都還管得到這個子程序。"""
+    """調度子程序的 pid 與終端機主控端；fork 之後立刻交給 `control`，之後哪一步出錯都有人管得到。
 
-    created: "list[_TrackedPty]"   # 由每次建立各自的子類別提供，並行建立才不會拿錯
+    不呼叫父類別的 __init__：它會另建檔案物件搶著擁有 fd，出錯時分不清誰該關，多關一次就可能
+    關到別的分頁剛拿到的同一個編號。所以父類別的 read／write／isalive／terminate 都不能用。
+    """
+
+    control: "_TrackedControl"   # 由每次建立各自的子類別提供，並行建立才不會拿錯
 
     def __init__(self, pid: int, fd: int) -> None:
-        self.pid, self.fd = pid, fd
-        self.init_error: BaseException | None = None
-        self.created.append(self)
-        try:
-            super().__init__(pid, fd)
-            # 只有一個讀取者也不夠：select 說可讀之後，程序仍可以把輸出清掉（tcflush），
-            # 阻塞的 read 會就此卡住，關閉流程走不到 SIGKILL。
-            os.set_blocking(fd, False)
-        except BaseException as e:
-            # 不往外拋：spawn 裡 exec 用的 pipe 只有它自己關得掉，拋出去每次會多留 2 個 fd。
-            # 連 KeyboardInterrupt 也先記下，收拾完再由建立者拋出，否則會交出一個不完整的物件
-            self.init_error = e
-        self.delayafterclose = 0   # close() 只在程序已回收後才呼叫，不必再等核心更新狀態
+        self.pid, self.fd, self.closed = pid, fd, False
+        self.terminated = False
+        self.status = self.exitstatus = self.signalstatus = None
+        self.control.pty = self
 
-    def __del__(self) -> None:
-        """不做事：父類別的版本會 close()，可能等待、送訊號或搶著回收，收尾一律由 PtyBridge 負責。"""
-
-    def release_master(self) -> None:
-        """初始化失敗時關掉主控端，恰好一次。
-
-        父類別一建立讀取用的檔案物件，fd 就歸它所有、釋放時會自己關；再 os.close 一次，
-        可能關到別的分頁剛拿到的同一個編號。所以先從失敗的那一層找出它建立了沒有。
-        """
-        reader = None
-        tb = self.init_error.__traceback__ if self.init_error else None
-        while tb is not None:
-            if tb.tb_frame.f_code is PtyProcess.__init__.__code__:
-                reader = tb.tb_frame.f_locals.get("readf")
-            tb = tb.tb_next
-        owner = getattr(self, "fileobj", None) or reader
-        if owner is not None:
-            owner.close()
-        else:
-            os.close(self.fd)
-        self.fd = -1
+    def close(self, force: bool = True) -> None:
+        """關主控端，恰好一次；不等待、不送訊號、不回收。"""
+        if not self.closed:
+            fd, self.fd, self.closed = self.fd, -1, True   # 先記下已關：寧可漏關，也不能關兩次
+            os.close(fd)
 
 
-def _spawn_tracked(command: list[str], cwd: str, env: dict[str, str]) -> _TrackedPty:
-    """建立子程序。拿不到任何控制資訊才拋錯；回傳的物件可能初始化不完整（看 init_error）。"""
-    made: list[_TrackedPty] = []
+class _TrackedControl:
+    """調度 session 的回收、讀寫與關閉都由這裡統一管。在開子程序之前就建好。
 
-    class _Reporting(_TrackedPty):
-        created = made
-
-    error: BaseException | None = None
-    parent = os.getpid()
-    try:
-        _Reporting.spawn(command, cwd=cwd, env=env)
-    except BaseException as e:
-        if os.getpid() != parent:
-            # 這裡是 fork 出來的子程序，exec 之前就出錯（cwd 進不去、參數含 NUL）。讓它往外拋會變成
-            # 一個繼續跑的 sidecar 分身，父程序也永遠等不到它。鎖的狀態不可信，除了結束什麼都不做。
-            os._exit(1)
-        error = e
-    if not made:
-        assert error is not None   # spawn 正常返回就一定建立過控制物件
-        raise error
-    pty = made.pop()
-    if isinstance(error, Exception):
-        # 程序已經開過、也管得到，就是建立成功；拋錯會讓呼叫端以為可以重試，同一份工作開兩次。
-        # 只記類別與錯誤碼，訊息裡會有路徑。這裡看得到的是 exec 失敗；cwd 進不去是子程序
-        # 自己結束的，父程序收不到錯誤，不會有任何紀錄。
-        logger.warning("spawn 在取得控制物件之後出錯，照常登記：%s errno=%s",
-                       type(error).__name__, getattr(error, "errno", None))
-    elif error is not None:
-        pty.init_error = pty.init_error or error   # 中斷不能吞掉：交給建立者收拾完再拋出
-    return pty
-
-
-@dataclass
-class Session:
-    """一個終端機 session。
-
-    底線開頭的欄位與所有方法只給 tracked 用：程序的回收、讀取與終端機的關閉都由這裡統一管，
-    不經過 ptyprocess 會等待或搶著回收的 isalive()、terminate()。鎖的分工：
     - `_state_lock`：短鎖，裡面不得有任何等待（事件迴圈也會拿）。
     - `_read_right`：讀取權，同一時間只有一個讀取者。
     - `_write_turn`：一次寫入分成好幾段時，不讓兩次寫入交錯。
+    - `_idle`：清除＝有人握著關閉權。
     """
 
-    session_id: str
-    pty: PtyProcess
-    project_path: str = ""
-    account: str = ""
-    tracked: bool = False
-    _state_lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
-    _read_right: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
-    _write_turn: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
-    _idle: threading.Event = field(default_factory=threading.Event, repr=False, compare=False)  # 清除＝正在關閉
-    _fd_users: int = field(default=0, repr=False, compare=False)
-    _retired: bool = field(default=False, repr=False, compare=False)   # 已確認結束，不再給出 fd
-    _attached: int = field(default=0, repr=False, compare=False)
-    _unattended_since: float = field(default_factory=time.monotonic, repr=False, compare=False)
-
-    def __post_init__(self) -> None:
+    def __init__(self) -> None:
+        self.pty: _TrackedPty | None = None   # fork 之後才有
+        self._state_lock = threading.Lock()
+        self._read_right = threading.Lock()
+        self._write_turn = threading.Lock()
+        self._idle = threading.Event()
         self._idle.set()
+        self._fd_users = 0
+        self._retired = False                 # 不再給出 fd，最後一個離開的人關
+        self._attached = 0
+        self._unattended_since = time.monotonic()
 
     # --- 存活 ---
 
     def alive(self) -> bool:
-        """作業系統是否還沒回報這個程序結束。不等待。
-
-        留著輸出沒被讀走的程序會停在結束途中，這時仍回 True；讀掉之後才會回報。
-        """
         with self._state_lock:
             return self._alive_locked()
 
     def _alive_locked(self) -> bool:
-        if self.pty.terminated:   # 回收過的 pid 可能已經是別人的，不能再查
+        pty = self.pty
+        if pty.terminated:   # 回收過的 pid 可能已經是別人的，不能再查
             return False
-        ended, status = _poll_exit(self.pty.pid)
-        if ended:
-            self.pty.terminated = True
-            self.pty.status = status
-            if status is not None and os.WIFEXITED(status):
-                self.pty.exitstatus = os.WEXITSTATUS(status)
-            elif status is not None:
-                self.pty.signalstatus = os.WTERMSIG(status)
-        return not ended
+        try:
+            done, status = os.waitpid(pty.pid, os.WNOHANG)
+        except ChildProcessError:   # 別處已經回收，一樣是結束
+            pty.terminated = True
+            return False
+        except OSError as e:        # 問不出來不能當成結束，否則還在跑的會沒人管
+            logger.debug("waitpid %s failed: %s", pty.pid, e)
+            return True
+        if done == 0 or not (os.WIFEXITED(status) or os.WIFSIGNALED(status)):
+            return True
+        pty.status = status
+        if os.WIFEXITED(status):
+            pty.exitstatus = os.WEXITSTATUS(status)
+        else:
+            pty.signalstatus = os.WTERMSIG(status)
+        pty.terminated = True
+        return False
 
     def signal(self, sig: int) -> None:
         """送訊號；與最後一次存活檢查在同一把鎖內，不會送給已回收、被重用的 pid。"""
@@ -201,11 +129,13 @@ class Session:
 
     # --- 終端機 fd 的使用與關閉 ---
 
+    def _is_open_locked(self) -> bool:
+        return self._idle.is_set() and not self._retired
+
     @contextlib.contextmanager
     def using_fd(self) -> Iterator[int | None]:
-        """使用終端機 fd 的期間包在裡面；已關或將關給 None。最後一個離開的人負責關。"""
         with self._state_lock:
-            fd = None if self._retired else self.pty.fd
+            fd = self.pty.fd if self._is_open_locked() else None
             if fd is not None:
                 self._fd_users += 1
         if fd is None:
@@ -221,7 +151,7 @@ class Session:
                 self._close_terminal()
 
     def retire_fd(self) -> None:
-        """程序確認結束後呼叫一次：不再給出 fd；沒有人在用就當場關。"""
+        """握著關閉權的人呼叫一次：不再給出 fd；沒有人在用就當場關。"""
         with self._state_lock:
             self._retired = True
             is_unused = self._fd_users == 0
@@ -230,15 +160,14 @@ class Session:
 
     def _close_terminal(self) -> None:
         try:
-            self.pty.close()   # terminated 已是 True，不會再查存活或送訊號
-        except Exception as e:
-            logger.debug("close terminal of %s failed: %s", self.session_id, e)
+            self.pty.close()
+        except OSError as e:
+            logger.debug("close terminal of %s failed: %s", self.pty.pid, e)
 
     # --- 讀寫 ---
 
     @contextlib.contextmanager
     def reading(self, timeout: float) -> Iterator[bool]:
-        """取得讀取權；時限內拿不到給 False。"""
         is_mine = self._read_right.acquire(timeout=timeout)
         try:
             yield is_mine
@@ -246,8 +175,15 @@ class Session:
             if is_mine:
                 self._read_right.release()
 
-    def read_available(self, size: int, timeout: float) -> bytes:
-        """最多等 timeout 秒，讀一段現有輸出；沒有、結尾或已關都回 b""。呼叫前要先取得讀取權。"""
+    def _read_now(self) -> bytes:
+        """不等待地讀一段；沒有就回 b""。只給握著關閉權或 `_state_lock` 的人用：fd 不會在途中被關。"""
+        try:
+            return os.read(self.pty.fd, _READ_CHUNK)
+        except OSError:
+            return b""
+
+    def _read_available(self, size: int, timeout: float) -> bytes:
+        """最多等 timeout 秒，讀一段現有輸出；沒有、結尾或不給用都回 b""。呼叫前要先取得讀取權。"""
         deadline = time.monotonic() + timeout
         with self.using_fd() as fd:
             while fd is not None:
@@ -270,16 +206,11 @@ class Session:
         def left() -> float:
             return max(0.0, deadline - time.monotonic())
 
-        if self._idle.is_set():
-            with self.reading(left()) as is_mine:
-                # 拿到之後再看一次：等待期間可能開始關閉了，要立刻讓出來
-                if is_mine and self._idle.is_set():
-                    data = self.read_available(size, left())
-                    if data:
-                        return data
-        while left() > 0 and self.alive():
+        with self.reading(left()) as is_mine:
+            data = self._read_available(size, left()) if is_mine else b""
+        while not data and left() > 0 and self.alive():
             time.sleep(min(_TRACKED_POLL_SECONDS, left()))
-        return b""
+        return data
 
     def write_all(self, data: bytes) -> None:
         """寫到完、程序結束或出錯為止；對方讀得慢時分段續寫，不丟輸入。"""
@@ -318,48 +249,93 @@ class Session:
         主控端是非阻塞的，所以不會在短鎖裡等待。
         """
         with self._state_lock:
-            if self._retired or self._attached or not self._idle.is_set():
+            unattended = time.monotonic() - self._unattended_since
+            if self._attached or not self._is_open_locked() or unattended <= _UNATTENDED_SECONDS:
                 return False
-            if time.monotonic() - self._unattended_since <= _UNATTENDED_SECONDS:
-                return False
-            try:
-                return bool(os.read(self.pty.fd, _READ_CHUNK))
-            except OSError:
-                return False
+            return bool(self._read_now())
 
     # --- 關閉 ---
 
-    def begin_close(self) -> bool:
-        """標記正在關閉。已有別人在關、或已經關完 → False。"""
+    def claim_close(self) -> bool:
+        """取得關閉權。已有別人握著、或已經收尾 → False。"""
         with self._state_lock:
-            if self._retired or not self._idle.is_set():
-                return False
-            self._idle.clear()
-            return True
+            is_mine = self._is_open_locked()
+            if is_mine:
+                self._idle.clear()
+            return is_mine
 
-    def end_close(self) -> None:
-        self._idle.set()
+    def release_if_alive(self) -> bool:
+        """程序還在才放開關閉權；已結束回 False、繼續握著，由呼叫的人收尾。
 
-    def end_process(self, steps: tuple[tuple[int, float], ...]) -> bool:
-        """依序送訊號並等它結束；True＝已確認結束。拿不到讀取權就什麼都不做。"""
+        查存活與放開在同一把鎖內：分開的話，中間程序結束又被別人回收，就沒有人收尾了。
+        """
+        with self._state_lock:
+            is_alive = self._alive_locked()
+            if is_alive:
+                self._idle.set()
+            return is_alive
+
+    def end_process(self, steps: tuple[tuple[int, float], ...]) -> None:
+        """依序送訊號並等它結束。拿不到讀取權就什麼都不做。要先取得關閉權。"""
         with self.reading(_READ_RIGHT_WAIT_SECONDS) as is_mine:
             if not is_mine:
-                return not self.alive()
+                return
             for sig, limit in steps:
                 self.signal(sig)
                 deadline = time.monotonic() + limit
                 while self.alive() and time.monotonic() < deadline:
-                    self._drain()
+                    # 把輸出讀掉：不讀的話程序會卡在輸出，連 SIGKILL 都結束不了（實測）
+                    until = time.monotonic() + _DRAIN_SLICE_SECONDS
+                    while time.monotonic() < until and self._read_now():
+                        pass
                     time.sleep(_TRACKED_POLL_SECONDS)
-                if not self.alive():
-                    return True
-        return False
 
-    def _drain(self) -> None:
-        """關閉時把輸出讀掉：不讀的話程序會卡在輸出，連 SIGKILL 都結束不了（實測）。"""
-        until = time.monotonic() + _DRAIN_SLICE_SECONDS
-        while time.monotonic() < until and self.read_available(_READ_CHUNK, 0):
-            pass
+
+def _spawn_tracked(control: _TrackedControl, command: list[str], cwd: str, env: dict[str, str]) -> None:
+    """建立子程序，放進 `control.pty`。拿得到控制物件就算成功（中斷除外）。"""
+    owned = type("_OwnedPty", (_TrackedPty,), {"control": control})
+    parent = os.getpid()
+    try:
+        owned.spawn(command, cwd=cwd, env=env)
+    except BaseException as e:
+        if os.getpid() != parent:
+            # 這裡是 fork 出來的子程序，exec 之前就出錯（cwd 進不去、參數含 NUL）。讓它往外拋會變成
+            # 一個繼續跑的 sidecar 分身，父程序也永遠等不到它。鎖的狀態不可信，除了結束什麼都不做。
+            os._exit(1)
+        if control.pty is None or not isinstance(e, Exception):
+            raise
+        # 程序已經開過、也管得到，就是建立成功；拋錯會讓呼叫端以為可以重試，同一份工作開兩次。
+        # 只記類別與錯誤碼，訊息裡會有路徑。這裡看得到的是 exec 失敗；cwd 進不去是子程序
+        # 自己結束的，父程序收不到錯誤，不會有任何紀錄。
+        logger.warning("spawn 在取得控制物件之後出錯，照常登記：%s errno=%s",
+                       type(e).__name__, getattr(e, "errno", None))
+
+
+@dataclass
+class Session:
+    """一個終端機 session。三個方法只給 tracked 用。"""
+
+    session_id: str
+    pty: PtyProcess
+    project_path: str = ""
+    account: str = ""
+    tracked: bool = False
+    _control: _TrackedControl | None = field(default=None, repr=False, compare=False)
+
+    def alive(self) -> bool:
+        """作業系統是否還沒回報這個程序結束。不等待。
+
+        留著輸出沒被讀走的程序會停在結束途中，這時仍回 True；讀掉之後才會回報。
+        """
+        return self._control.alive()
+
+    def using_fd(self) -> AbstractContextManager[int | None]:
+        """使用終端機 fd 的期間包在裡面；已關或正在關閉給 None。最後一個離開的人負責關。"""
+        return self._control.using_fd()
+
+    def reading(self, timeout: float) -> AbstractContextManager[bool]:
+        """取得讀取權；時限內拿不到給 False。"""
+        return self._control.reading(timeout)
 
 
 @dataclass
@@ -368,7 +344,7 @@ class PtyBridge:
     _lock: threading.Lock = field(default_factory=threading.Lock)
     on_close: "Callable[[Session], None] | None" = None
     _is_shut_down: bool = False                                # close_all 之後建立的 tracked 由建立者自己關
-    _unreaped: list[int] = field(default_factory=list)         # 初始化失敗、還沒回收完的 pid
+    _unreaped: list[_TrackedControl] = field(default_factory=list)   # 建立失敗、還沒回收完的
 
     def create_session(
         self,
@@ -420,42 +396,51 @@ class PtyBridge:
         session_id: str, project_path: str, account: str,
     ) -> Session:
         """拿得到控制物件就返回（程序可能已經結束）；拿不到才拋錯，而且不留下子程序。"""
-        pty = _spawn_tracked(command, cwd, env)
-        if pty.init_error is not None:
-            self._discard_incomplete(pty)
-            raise pty.init_error
-        session = Session(
-            session_id=session_id, pty=pty, project_path=project_path, account=account, tracked=True)
-        with self._lock:
-            # 晚於 close_all 也照常登記：關不掉時才不會失聯
-            self.sessions[session_id] = session
-            is_late = self._is_shut_down
-        if is_late:
-            # close_all 的清單裡沒有它，不會有別人來關。不先送 SIGHUP 等它：sidecar 正在結束，
-            # 等待期間可能先消失，不理 SIGHUP 的程序就變成孤兒；剛建立的也沒有東西要保存
-            self._close_tracked(session, (_TRACKED_KILL_STEP,))
+        control = _TrackedControl()
+        try:
+            _spawn_tracked(control, command, cwd, env)
+            # 只有一個讀取者也不夠：select 說可讀之後，程序仍可以把輸出清掉（tcflush），
+            # 阻塞的 read 會就此卡住，關閉流程走不到 SIGKILL。
+            os.set_blocking(control.pty.fd, False)
+            session = Session(session_id=session_id, pty=control.pty, project_path=project_path,
+                              account=account, tracked=True, _control=control)
+            with self._lock:
+                # 晚於 close_all 也照常登記：關不掉時才不會失聯
+                self.sessions[session_id] = session
+                is_late = self._is_shut_down
+            if is_late:
+                # close_all 的清單裡沒有它，不會有別人來關。不先送 SIGHUP 等它：sidecar 正在結束，
+                # 等待期間可能先消失，不理 SIGHUP 的程序就變成孤兒；剛建立的也沒有東西要保存
+                self._close_tracked(session, (_TRACKED_KILL_STEP,))
+        except BaseException:
+            if control.pty is not None:
+                self._discard(session_id, control)
+            raise
         return session
 
-    def _discard_incomplete(self, pty: _TrackedPty) -> None:
-        """控制物件沒建完整：關終端機、強制結束、回收；時限內收不掉的記下來之後再試。"""
-        try:
-            pty.release_master()
-        except OSError as e:
-            logger.debug("release pty of %s failed: %s", pty.pid, e)
-        with contextlib.suppress(OSError):
-            os.kill(pty.pid, signal.SIGKILL)   # 還沒有人回收過它，pid 一定還是它的
-        deadline = time.monotonic() + _INIT_REAP_SECONDS
-        while not _poll_exit(pty.pid)[0]:
-            if time.monotonic() >= deadline:
-                with self._lock:
-                    self._unreaped.append(pty.pid)
-                return
+    def _discard(self, session_id: str, control: _TrackedControl) -> None:
+        """建立途中出錯：移出登記、關終端機、強制結束並回收；時限內收不掉的之後再試。"""
+        if not control.claim_close():
+            return   # 已登記而且有別人在關（或關完了）：由那邊收尾，不能兩邊都收
+        with self._lock:
+            self._unreaped.append(control)   # 先記下再動手，這之後再出錯也不會失聯
+            session = self.sessions.get(session_id)
+            if session is not None and session._control is control:
+                del self.sessions[session_id]
+        control.retire_fd()
+        control.signal(signal.SIGKILL)
+        deadline = time.monotonic() + _CREATE_FAILED_REAP_SECONDS
+        while control.alive() and time.monotonic() < deadline:
             time.sleep(_TRACKED_POLL_SECONDS)
+        self.reap_pending()
 
     def reap_pending(self) -> None:
-        """再試一次回收初始化失敗時留下的子程序。不等待、不拋例外。"""
-        with self._lock:   # 查與移出要在同一把鎖內：分開的話，另一個執行緒會去收剛被重用的 pid
-            self._unreaped = [pid for pid in self._unreaped if not _poll_exit(pid)[0]]
+        """再試一次回收建立失敗時留下的子程序。不等待、不拋例外。"""
+        with self._lock:
+            pending = list(self._unreaped)
+        ended = [control for control in pending if not control.alive()]
+        with self._lock:
+            self._unreaped = [control for control in self._unreaped if control not in ended]
 
     def attach(self, session_id: str) -> AbstractContextManager[None]:
         """有人在看的期間包在裡面，可以同時多個。只對 tracked 有作用。
@@ -465,7 +450,7 @@ class PtyBridge:
         session = self._get(session_id)
         if session is None or not session.tracked:
             return contextlib.nullcontext()
-        return session.attached()
+        return session._control.attached()
 
     def drain_unattended(self) -> None:
         """把沒人看的 tracked session 的輸出讀掉、丟棄。不等待、不拋例外。
@@ -473,11 +458,11 @@ class PtyBridge:
         沒人讀的話，程序會卡在輸出，結束了也查不出來。這裡只排空，不查存活、不關 session。
         """
         with self._lock:
-            sessions = [s for s in self.sessions.values() if s.tracked]
-        for session in sessions:
-            with session.reading(0) as is_mine:
+            controls = [s._control for s in self.sessions.values() if s.tracked]
+        for control in controls:
+            with control.reading(0) as is_mine:
                 until = time.monotonic() + _DRAIN_SLICE_SECONDS
-                while is_mine and time.monotonic() < until and session.discard_once():
+                while is_mine and time.monotonic() < until and control.discard_once():
                     pass
 
     def _get(self, session_id: str) -> Session | None:
@@ -497,7 +482,7 @@ class PtyBridge:
         if session is None:
             return
         if session.tracked:
-            session.write_all(data)
+            session._control.write_all(data)
             return
         try:
             session.pty.write(data)
@@ -517,7 +502,7 @@ class PtyBridge:
         if session is None:
             return b""
         if session.tracked:
-            return session.read_for_viewer(size, poll_timeout)
+            return session._control.read_for_viewer(size, poll_timeout)
         try:
             rlist, _, _ = select.select([session.pty.fd], [], [], poll_timeout)
             if not rlist:
@@ -584,25 +569,39 @@ class PtyBridge:
     def _close_tracked(
         self, session: Session, steps: tuple[tuple[int, float], ...] = _TRACKED_CLOSE_STEPS,
     ) -> bool:
-        """先確認程序結束，才移出登記、關終端機、收尾一次；沒確認結束就保持原狀。"""
-        if not session.begin_close():
-            return not session.alive()   # 別人正在關（或已關完）：回目前結果
+        """先確認程序結束，才移出登記、關終端機、收尾一次；沒確認結束就保持原狀。
+
+        回 True＝收尾已完成，或有握著關閉權的人保證會做。
+        """
+        control = session._control
+        if not control.claim_close():
+            if control.alive():
+                return False
+            # 已經結束。還有人握著關閉權 → 他放手前會看到、負責收尾；剛好放手了 → 自己收
+            if not control.claim_close():
+                return True
         try:
             # 已經結束的不必等讀取權：WebSocket 收尾會在事件迴圈裡呼叫這裡
-            if session.alive() and not session.end_process(steps):
-                return False
-            with self._lock:
-                if self.sessions.get(session.session_id) is session:
-                    del self.sessions[session.session_id]
-            session.retire_fd()
-            if self.on_close is not None:
-                try:
-                    self.on_close(session)
-                except Exception as e:   # callback 不得阻斷關閉
-                    logger.debug("on_close callback failed for %s: %s", session.session_id, e)
-            return True
+            if control.alive():
+                control.end_process(steps)
         finally:
-            session.end_close()
+            is_ended = not control.release_if_alive()
+            if is_ended:
+                self._finish_tracked(session)
+        return is_ended
+
+    def _finish_tracked(self, session: Session) -> None:
+        """收尾一次；要握著關閉權，而且程序已結束。"""
+        with self._lock:
+            if self.sessions.get(session.session_id) is session:
+                del self.sessions[session.session_id]
+        session._control.retire_fd()
+        if self.on_close is not None:
+            try:
+                self.on_close(session)
+            except Exception as e:   # callback 不得阻斷關閉
+                logger.debug("on_close callback failed for %s: %s", session.session_id, e)
+        session._control._idle.set()   # 叫醒等它收完的 close_all
 
     def _restore_if_alive(self, session_id: str, session: Session) -> bool:
         """close 失敗後決定 handle 去留（Codex 票 24 R2 Medium）。
@@ -656,7 +655,7 @@ class PtyBridge:
             self.sessions.clear()
             self.sessions.update((s.session_id, s) for s in tracked)   # 確認結束才移出
         for session in tracked:
-            session.signal(signal.SIGHUP)
+            session._control.signal(signal.SIGHUP)
         for session in sessions:
             if self.on_close is not None:
                 try:
@@ -676,12 +675,12 @@ class PtyBridge:
 
         def finish(session: Session) -> None:
             # 使用者的關閉可能正跑到一半：SIGKILL 已送出，它很快會收尾，等它做完才不會收兩次
-            session._idle.wait(max(0.0, deadline - time.monotonic()))
+            session._control._idle.wait(max(0.0, deadline - time.monotonic()))
             left = max(0.0, deadline - time.monotonic())
             self._close_tracked(session, ((signal.SIGKILL, left),))
 
         for session in sessions:
-            session.signal(signal.SIGKILL)
+            session._control.signal(signal.SIGKILL)
         threads = [threading.Thread(target=finish, args=(s,), daemon=True) for s in sessions]
         for thread in threads:
             thread.start()

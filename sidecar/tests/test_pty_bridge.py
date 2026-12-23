@@ -1,8 +1,8 @@
+import contextlib
 import errno
 import fcntl
 import gc
 import hashlib
-import io
 import os
 import select
 import signal
@@ -450,6 +450,14 @@ def _gone(pid: int) -> bool:
     return False
 
 
+def _same_open_file(fd: int, other: int) -> bool:
+    """fd 還開著，而且和 other 是同一個檔案。"""
+    try:
+        return os.path.sameopenfile(fd, other)
+    except OSError:
+        return False
+
+
 def _read_until(bridge, session, wanted: bytes, seconds: float = 5.0) -> bytes:
     got = bytearray()
 
@@ -509,6 +517,10 @@ def rig(tmp_path):
     yield rig
     left = {pid: what for pid, what in _children().items() if pid not in before}
     rig.cleanup()   # 先清掉再斷言，紅的測試才不會影響下一條
+    for pid in left:      # 建立失敗的拿不到 Session，只能直接清
+        with contextlib.suppress(OSError):
+            if os.waitpid(pid, os.WNOHANG)[0] == 0:
+                os.kill(pid, signal.SIGKILL)
     assert left == {}, "留下子程序"
 
 
@@ -542,11 +554,14 @@ def test_tracked_close_really_ends_process(rig, behaviour):
 def test_alive_never_blocks(rig, behaviour):
     session = rig.start_behaviour(behaviour)
     session.pty.flag_eof = True   # ptyprocess 看過 EOF 之後會改用會等待的 waitpid；alive() 不得受影響
-    for _ in range(20):
+
+    def timed():      # 在同一條執行緒內計時：量的是 alive() 本身，不含執行緒排程
         t = time.monotonic()
-        alive = _within(2, session.alive)
-        assert time.monotonic() - t < 0.1
-    assert alive is (behaviour != "already_exited")
+        return session.alive(), time.monotonic() - t
+
+    results = [_within(2, timed) for _ in range(20)]
+    assert max(took for _, took in results) < 0.1
+    assert {alive for alive, _ in results} == {behaviour != "already_exited"}
     _within(4, rig.bridge.close_session, session.session_id)
 
 
@@ -609,31 +624,137 @@ def test_close_without_read_right_does_nothing(rig, monkeypatch):
 
 def test_concurrent_close_and_alive(rig):
     session = rig.start_behaviour("ignores_hup")
-    barrier = threading.Barrier(3)
+    control = session._control
+    entered, second_done, real = threading.Event(), threading.Event(), control.end_process
 
-    def close():
-        barrier.wait(5)
-        return rig.bridge.close_session(session.session_id)
+    def end_process(steps):      # 第一個已握著關閉權，等第二個來過才繼續
+        entered.set()
+        second_done.wait(5)
+        real(steps)
+    control.end_process = end_process
 
     def poll():
-        barrier.wait(5)
         for _ in range(200):
             session.alive()
             time.sleep(0.01)      # 跨過整段 SIGHUP → SIGKILL
-    workers = [_spawned_thread(fn) for fn in (close, close, poll)]
-    for thread, _ in workers:
+    first = _spawned_thread(rig.bridge.close_session, session.session_id)
+    assert entered.wait(5)
+    poller = _spawned_thread(poll)
+    # 後來的那個直接回目前結果（還沒結束＝False），不會也去關
+    assert _within(1, rig.bridge.close_session, session.session_id) is False
+    second_done.set()
+    for thread, box in (first, poller):
         thread.join(6)
-        assert not thread.is_alive()
-    assert [box.get("error") for _, box in workers] == [None, None, None]
-    # 後來的那個直接回目前結果（還沒確認結束＝False），不會兩個都去關
-    assert sorted(box["value"] for _, box in workers[:2]) == [False, True]
+        assert not thread.is_alive() and "error" not in box
+    assert first[1]["value"] is True
     assert rig.closed == [session.session_id]
     assert rig.bridge.live_ids() == set()
 
 
+@pytest.mark.parametrize("died", ["before_release", "after_release", "reaped_by_poll"])
+def test_true_from_close_means_someone_finishes(rig, died):
+    # 甲關閉逾時、正要放棄時程序剛好結束：只要有人回 True，收尾就一定有人做，而且只做一次
+    session = rig.start_behaviour("ignores_hup")
+    control, sid = session._control, session.session_id
+    gave_up, first_go, refused, second_go = (threading.Event() for _ in range(4))
+    real_end, real_claim = control.end_process, control.claim_close
+
+    def end_process(_steps):
+        real_end(())             # 不送訊號：等同等到逾時、程序還在跑
+        gave_up.set()
+        first_go.wait(5)
+
+    def claim_close():
+        is_mine = real_claim()
+        if not is_mine and not refused.is_set():
+            refused.set()
+            second_go.wait(5)
+        return is_mine
+
+    def die():
+        os.kill(session.pty.pid, signal.SIGKILL)
+        _until(lambda: "Z" in _children().get(session.pty.pid, "").split(" ")[0], what="程序結束")
+
+    control.end_process = end_process
+    first, first_box = _spawned_thread(rig.bridge.close_session, sid)
+    assert gave_up.wait(5)
+    if died == "reaped_by_poll":
+        die()
+        assert session.alive() is False      # 更新面板時先回收了
+        first_go.set()
+        first.join(2)
+        assert first_box == {"value": True}
+    else:
+        control.claim_close = claim_close
+        second, second_box = _spawned_thread(rig.bridge.close_session, sid)
+        assert refused.wait(5)               # 乙搶不到關閉權，還沒查存活
+        if died == "before_release":
+            die()
+            second_go.set()
+            second.join(2)                   # 乙回收了程序，靠甲收尾
+            assert second_box == {"value": True}
+            first_go.set()
+            first.join(2)
+            assert first_box == {"value": True}
+        else:
+            first_go.set()
+            first.join(2)                    # 甲放手時程序還在跑
+            assert first_box == {"value": False}
+            die()
+            second_go.set()
+            second.join(2)                   # 甲已經走了，乙要自己收尾
+            assert second_box == {"value": True}
+    assert rig.closed == [sid]
+    assert rig.bridge.live_ids() == set()
+    assert session.pty.fd == -1
+
+
+class _PausingLock:
+    """`who` 這條執行緒第一次放開這把鎖之後，先停下來。"""
+
+    def __init__(self, real, who):
+        self.real, self.who = real, who
+        self.paused, self.go = threading.Event(), threading.Event()
+
+    def __enter__(self):
+        self.real.acquire()
+
+    def __exit__(self, *_a):
+        self.real.release()
+        if threading.current_thread() is self.who and not self.paused.is_set():
+            self.paused.set()
+            self.go.wait(5)
+
+
+def test_giving_up_and_checking_exit_are_one_step(rig):
+    # 甲查到「還在跑」與「放開關閉權」若是兩步，程序在中間結束又被乙回收，就沒有人收尾
+    session = rig.start_behaviour("ignores_hup")
+    control, sid = session._control, session.session_id
+    real_end, locks = control.end_process, []
+
+    def end_process(_steps):
+        real_end(())
+        locks.append(_PausingLock(control._state_lock, threading.current_thread()))
+        control._state_lock = locks[0]
+    control.end_process = end_process
+    first, first_box = _spawned_thread(rig.bridge.close_session, sid)
+    _until(lambda: locks, what="甲等到逾時")
+    assert locks[0].paused.wait(5)
+    os.kill(session.pty.pid, signal.SIGKILL)
+    _until(lambda: "Z" in _children().get(session.pty.pid, "").split(" ")[0], what="程序結束")
+    control.end_process = real_end
+    assert _within(4, rig.bridge.close_session, sid) is True
+    locks[0].go.set()
+    first.join(2)
+    assert not first.is_alive() and "error" not in first_box
+    assert rig.closed == [sid]
+    assert rig.bridge.live_ids() == set()
+    assert session.pty.fd == -1
+
+
 def test_never_signals_reaped_pid(rig, monkeypatch):
     session = rig.start_behaviour("already_exited")
-    assert session.alive() is False       # 已回收：這個 pid 之後可能是別人的
+    assert session.alive() is False       # 已被旁人回收：這個 pid 之後可能是別人的
     sent = []
     with monkeypatch.context() as m:
         m.setattr(os, "kill", lambda pid, sig: sent.append((pid, sig)))
@@ -641,6 +762,7 @@ def test_never_signals_reaped_pid(rig, monkeypatch):
         rig.bridge.close_session(session.session_id)
         rig.bridge.close_all()
     assert sent == []
+    assert rig.closed == [session.session_id] and session.pty.fd == -1   # 收尾照做，恰一次
 
 
 def test_close_all_order(rig, monkeypatch):
@@ -668,7 +790,7 @@ def test_close_all_order(rig, monkeypatch):
     for s in plain:
         record_close(s)
     for s in stuck:
-        s.alive = lambda: True       # 一直查不到結束：模擬核心還沒收完
+        s._control._alive_locked = lambda: True       # 一直查不到結束：模擬核心還沒收完
     with monkeypatch.context() as m:
         m.setattr(os, "kill", kill)
         t0 = time.monotonic()
@@ -686,7 +808,7 @@ def test_close_all_order(rig, monkeypatch):
     assert sorted(rig.closed) == sorted(s.session_id for s in normal_tracked + plain)
 
     for s in stuck:
-        del s.alive
+        del s._control._alive_locked
         # close_all 的執行緒可能還沒放手；放手後要能再關
         _until(lambda s=s: rig.bridge.close_session(s.session_id), what="卡住的再關一次")
     # 回 True 只代表程序已結束；收尾可能還在另一個執行緒上跑
@@ -698,7 +820,7 @@ def test_close_all_takes_over_running_close(rig):
     # 使用者按了關閉、還在等 SIGHUP 時 app 結束：不能等滿 1.5 秒，也不能收尾兩次
     session = rig.start_behaviour("ignores_hup")
     thread, box = _spawned_thread(rig.bridge.close_session, session.session_id)
-    _until(lambda: not session._idle.is_set(), what="關閉已開始")
+    _until(lambda: not session._control._idle.is_set(), what="關閉已開始")
     t = time.monotonic()
     _within(3, rig.bridge.close_all)
     assert time.monotonic() - t <= 1.0
@@ -728,13 +850,46 @@ def test_reader_attached_when_process_goes_quiet(rig):
     assert took > 1.4 and len(during) <= took / 0.2 * 2 + 3
 
 
-def test_reader_waits_when_right_is_taken(rig):
+@pytest.mark.parametrize("why", ["right_taken", "closing"])
+def test_reader_waits_when_it_may_not_read(rig, why):
+    # 不能讀的時候要把時間等掉才返回，否則 WebSocket 迴圈會空轉
     session = rig.start_behaviour("plain")
-    with session.reading(0) as mine:
+    taken = session.reading(0) if why == "right_taken" else contextlib.nullcontext(session._control.claim_close())
+    with taken as mine:
         assert mine
         t = time.monotonic()
         assert [rig.bridge.read_nonblocking(session.session_id) for _ in range(3)] == [b""] * 3
         assert 0.55 <= time.monotonic() - t < 1.5
+    if why == "closing":
+        assert session._control.release_if_alive()
+    assert _within(4, rig.bridge.close_session, session.session_id) is True
+
+
+def test_viewer_never_reads_while_right_is_taken(rig):
+    session = rig.start("stty -echo; echo READY; read l; echo KEEP; exec sleep 60")
+    rig.bridge.write(session.session_id, b"\n")
+    _until(lambda: _pending(session), what="還沒被讀走的輸出")
+    with session.reading(0) as mine:
+        assert mine
+        assert _within(1, rig.bridge.read_nonblocking, session.session_id) == b""
+        assert _pending(session)             # 沒有被搶讀
+    assert rig.bridge.read_nonblocking(session.session_id) == b"KEEP\r\n"
+    assert _within(4, rig.bridge.close_session, session.session_id) is True
+
+
+def test_closing_session_takes_no_new_input(rig):
+    session = rig.start("stty raw -echo; echo READY; exec cat")
+    assert session._control.claim_close()
+    with session.using_fd() as fd:
+        assert fd is None
+    rig.bridge.write(session.session_id, b"late")
+    rig.bridge.setwinsize(session.session_id, 53, 120)
+    assert session.pty.getwinsize() == (24, 80)
+    assert session._control.release_if_alive()     # 關不掉：恢復原狀
+    rig.bridge.setwinsize(session.session_id, 53, 120)
+    assert session.pty.getwinsize() == (53, 120)
+    rig.bridge.write(session.session_id, b"again")
+    assert _read_until(rig.bridge, session, b"again") == b"again"
     assert _within(4, rig.bridge.close_session, session.session_id) is True
 
 
@@ -768,7 +923,8 @@ def test_output_flushed_between_select_and_read(rig, monkeypatch):
     assert _within(4, rig.bridge.close_session, session.session_id) is True
 
 
-def test_slow_reader_gets_every_byte_in_order(rig):
+@pytest.mark.parametrize("closing", [False, True], ids=["idle", "closing"])
+def test_slow_reader_gets_every_byte_in_order(rig, closing):
     data = b"".join(b"%07d " % i for i in range(5000))   # 40 KB，遠超過終端機緩衝區；亂序或漏掉都會改變摘要
     child = (
         "import hashlib, os, sys, time, tty\n"
@@ -780,7 +936,14 @@ def test_slow_reader_gets_every_byte_in_order(rig):
         "os.write(1, h.hexdigest().encode()); time.sleep(60)\n"
     )
     session = rig.start(command=[sys.executable, "-c", child, str(len(data))])
-    _within(15, rig.bridge.write, session.session_id, data)
+    writer, _ = _spawned_thread(rig.bridge.write, session.session_id, data)
+    _until(lambda: not select.select([], [session.pty.fd], [], 0)[1], what="緩衝區寫滿")
+    if closing:      # 關閉開始之前已經進來的寫入照常做完
+        assert session._control.claim_close()
+    writer.join(15)
+    assert not writer.is_alive()
+    if closing:
+        assert session._control.release_if_alive()
     _read_until(rig.bridge, session, hashlib.sha256(data).hexdigest().encode())
     assert _within(4, rig.bridge.close_session, session.session_id) is True
 
@@ -852,55 +1015,74 @@ def _record_fork(monkeypatch) -> list[tuple[int, int]]:
     return made
 
 
-@pytest.mark.parametrize("stage", ["before_reader", "after_reader", "making_pair", "after_pair"])
+class _BrokenRegistry(dict):
+    """登記時出錯；is_stored＝已經放進去才出錯。"""
+
+    def __init__(self, is_stored: bool):
+        self.is_stored = is_stored
+
+    def __setitem__(self, key, value):
+        if self.is_stored:
+            super().__setitem__(key, value)
+        raise RuntimeError("建立途中出錯")
+
+
+@pytest.mark.parametrize("stage", ["spawn_interrupted", "set_blocking", "make_session", "register", "registered"])
 def test_init_failure_is_cleaned_up(rig, monkeypatch, stage):
+    # 從拿到子程序到完成登記，每一段出錯都要有人收拾；同時開著的一般分頁不受影響
+    from fledge_sidecar import pty_bridge
+
+    neighbour = rig.start("stty -echo; echo READY; exec cat", tracked=False)
     made = _record_fork(monkeypatch)
-    closed_fds: list[int] = []          # 每一次真的關掉 fd 都記下來，不管是誰關的
+    reused: list[int] = []
+    real_close, test_pid = os.close, os.getpid()
+    other = os.open("/dev/null", os.O_RDONLY)
 
-    class _Reader(io.FileIO):
-        def close(self):
-            if not self.closed:
-                closed_fds.append(self.fileno())
-            super().close()
+    def close(fd):
+        # 主控端一放開，編號就給別人用：再關一次（不論是誰、什麼時候）都會關到別人
+        real_close(fd)
+        if os.getpid() == test_pid and made and fd == made[-1][1] and not reused:
+            reused.append(os.dup2(other, fd))
+    monkeypatch.setattr(os, "close", close)
 
-    def fake_open(fd, mode, **kw):
-        if mode == "rb":
-            return _Reader(fd, "rb")
-        if stage == "after_reader":
-            raise RuntimeError(stage)
-        return io.open(fd, mode, **kw)
+    error = KeyboardInterrupt if stage == "spawn_interrupted" else RuntimeError
 
-    def fake_pair(*a):
-        if stage == "making_pair":
-            raise RuntimeError(stage)
-        return io.BufferedRWPair(*a)
+    def boom(*_a, **_k):
+        raise error("建立途中出錯")
 
-    def boom(*_a):
-        raise RuntimeError(stage)
-
-    real_close = os.close
-    monkeypatch.setattr(pp, "io", types.SimpleNamespace(open=fake_open, BufferedRWPair=fake_pair))
-    monkeypatch.setattr(os, "close", lambda fd: (closed_fds.append(fd), real_close(fd))[1])
-    if stage == "before_reader":
-        monkeypatch.setattr(pp, "_make_eof_intr", boom)
-    if stage == "after_pair":
-        monkeypatch.setattr(os, "set_blocking", boom)
-
-    gc.collect()
-    fds = len(os.listdir("/dev/fd"))
-    for i in range(20):
-        closed_fds.clear()
-        with pytest.raises(RuntimeError, match=stage) as caught:
-            _within(4, rig.start, _QUIET_LOOP)
-        assert len(made) == i + 1
-        pid, master = made[-1]
-        assert _gone(pid)
-        # 例外還握著父類別的區域變數；放掉之後也不能再關一次，那時編號可能已經是別的分頁的
-        del caught
+    with monkeypatch.context() as m:
+        if stage == "spawn_interrupted":        # 中斷不算「拿得到控制物件就是成功」，也不能吞掉
+            m.setattr(pp.PtyProcess, "setwinsize", boom)
+        elif stage == "set_blocking":
+            m.setattr(os, "set_blocking", boom)
+        elif stage == "make_session":
+            m.setattr(pty_bridge, "Session", boom)
+        else:
+            rig.bridge.sessions = _BrokenRegistry(is_stored=stage == "registered")
         gc.collect()
-        assert closed_fds.count(master) == 1
-    assert len(os.listdir("/dev/fd")) == fds
-    assert rig.bridge.live_ids() == set() and rig.closed == []
+        fds = len(os.listdir("/dev/fd"))
+        for i in range(20):
+            with pytest.raises(error, match="建立途中出錯") as caught:
+                _within(4, lambda: rig.start(_BEHAVIOURS["ignores_hup"], ready=False))
+            assert len(made) == i + 1
+            pid, master = made[-1]
+            assert _gone(pid)
+            del caught
+            gc.collect()
+            assert reused == [master]                # 關過
+            assert _same_open_file(master, other)   # 而且只關一次
+            real_close(reused.pop())
+        assert len(os.listdir("/dev/fd")) == fds
+    assert rig.bridge._unreaped == [] and rig.closed == []
+    if stage in ("register", "registered"):
+        assert rig.bridge.sessions == {}
+
+    neighbour.pty.setwinsize(30, 90)
+    assert neighbour.pty.getwinsize() == (30, 90)
+    neighbour.pty.write(b"ping\n")
+    assert select.select([neighbour.pty.fd], [], [], 5)[0] and b"ping" in neighbour.pty.read()
+    real_close(other)
+    neighbour.pty.close(force=True)
 
 
 @pytest.mark.parametrize("retry", ["reap_pending", "close_all"])
@@ -909,7 +1091,7 @@ def test_unreaped_child_is_retried(rig, monkeypatch, retry):
     with monkeypatch.context() as m:
         def broken(*_a):
             raise RuntimeError("初始化失敗")
-        m.setattr(pp, "_make_eof_intr", broken)
+        m.setattr(os, "set_blocking", broken)
         m.setattr(os, "waitpid", lambda pid, flags: (0, 0))     # 一直查不到結束
         t = time.monotonic()
         with pytest.raises(RuntimeError, match="初始化失敗"):
@@ -917,7 +1099,7 @@ def test_unreaped_child_is_retried(rig, monkeypatch, retry):
         assert 1.9 <= time.monotonic() - t < 3
         pid = made[0][0]
         rig.bridge.reap_pending()       # 還查不到 → 留在清單，不拋、不等
-        assert rig.bridge._unreaped == [pid]
+        assert [control.pty.pid for control in rig.bridge._unreaped] == [pid]
     again = getattr(rig.bridge, retry)
 
     def done():
@@ -972,29 +1154,6 @@ def test_exec_failure_is_logged_without_paths(rig, tmp_path, caplog):
     assert rig.bridge.close_session(session.session_id) is True
 
 
-@pytest.mark.parametrize("where", ["during_init", "after_init"])
-def test_interrupt_while_creating_is_cleaned_up_and_raised(rig, monkeypatch, where):
-    # KeyboardInterrupt 之類不能被吞掉，也不能留下沒人管的程序或不完整的 Session
-    made = _record_fork(monkeypatch)
-
-    def interrupted(*_a):
-        raise KeyboardInterrupt(where)
-    if where == "during_init":
-        monkeypatch.setattr(pp, "_make_eof_intr", interrupted)
-    else:
-        monkeypatch.setattr(pp.PtyProcess, "setwinsize", interrupted)
-    gc.collect()
-    fds = len(os.listdir("/dev/fd"))
-    with pytest.raises(KeyboardInterrupt, match=where):
-        _within(4, lambda: rig.start(_QUIET_LOOP, ready=False))
-    pid, master = made[0]
-    assert _gone(pid)
-    with pytest.raises(OSError):
-        os.fstat(master)
-    assert len(os.listdir("/dev/fd")) == fds     # exec 用的 pipe 也要關掉
-    assert rig.bridge.live_ids() == set() and rig.closed == []
-
-
 def test_create_after_close_all_snapshot(rig, monkeypatch):
     from fledge_sidecar import pty_bridge
 
@@ -1023,18 +1182,29 @@ def test_create_after_close_all_snapshot(rig, monkeypatch):
     assert rig.closed == [session.session_id]
 
 
-def test_closed_session_never_touches_reused_fd(rig):
+def test_closed_session_never_touches_reused_fd(rig, monkeypatch):
     old = rig.start_behaviour("plain")
-    old_fd = old.pty.fd
-    assert _within(4, rig.bridge.close_session, old.session_id) is True
     new = rig.start("stty raw -echo; echo READY; exec cat", tracked=False)
-    assert new.pty.fd == old_fd          # 前提：編號真的被重用
-    rig.bridge.setwinsize(old.session_id, 50, 132)
-    rig.bridge.write(old.session_id, b"stray")
-    with old.using_fd() as fd:           # 手上還握著舊 Session 的人也拿不到
-        assert fd is None
-    assert new.pty.getwinsize() == (24, 80)
-    assert b"stray" not in rig.bridge.read_nonblocking(new.session_id)
+    old_fd, real_close = old.pty.fd, os.close
+
+    def close(fd):               # 舊編號一放開就指到新分頁的終端機，不靠運氣拿到同一個
+        real_close(fd)
+        if fd == old_fd:
+            os.dup2(new.pty.fd, old_fd)
+    with monkeypatch.context() as m:
+        m.setattr(os, "close", close)
+        assert _within(4, rig.bridge.close_session, old.session_id) is True
+    try:
+        assert _same_open_file(old_fd, new.pty.fd)           # 前提：編號真的被重用
+        rig.bridge.setwinsize(old.session_id, 50, 132)
+        rig.bridge.write(old.session_id, b"stray")
+        old._control.write_all(b"stray")     # 手上還握著舊 Session 的人也碰不到
+        with old.using_fd() as fd:
+            assert fd is None
+        assert new.pty.getwinsize() == (24, 80)
+        assert b"stray" not in rig.bridge.read_nonblocking(new.session_id)
+    finally:
+        real_close(old_fd)
     rig.bridge.close_session(new.session_id)
 
 
@@ -1151,8 +1321,9 @@ def test_drain_never_eats_output_after_attach(rig, no_grace, monkeypatch, tmp_pa
 def test_drain_returns_while_output_keeps_coming(rig, no_grace, monkeypatch):
     session = rig.start_behaviour("floods_output")
     # 真的程序有時輸出得比排空慢，迴圈會自然停下、驗不到上限；當成永遠還有下一段
-    real = type(session).discard_once
-    monkeypatch.setattr(type(session), "discard_once", lambda self: (real(self), True)[1])
+    control = type(session._control)
+    real = control.discard_once
+    monkeypatch.setattr(control, "discard_once", lambda self: (real(self), True)[1])
     for _ in range(5):
         t = time.monotonic()
         _within(2, rig.bridge.drain_unattended)
@@ -1179,19 +1350,19 @@ def test_drain_skips_what_it_must_not_touch(rig, no_grace):
     plain = rig.start("echo KEEP; exec sleep 60", tracked=False, ready=False)
     taken, taken2 = rig.start(script), rig.start(script)
     closing = rig.start("trap '' HUP; stty -echo; echo READY; read l; echo KEEP; exec sleep 60")
-    assert closing.begin_close()             # 關閉中：排空由關閉流程獨自做
     rig.bridge.write(closing.session_id, b"\n")
     for s in (taken, taken2):
         rig.bridge.write(s.session_id, b"KEEP")       # 回顯，確保有未讀輸出
     sessions = (plain, taken, taken2, closing)
     _until(lambda: all(_pending(s) for s in sessions), what="每個都有未讀輸出")
+    assert closing._control.claim_close()    # 關閉中：排空由關閉流程獨自做
     with taken.reading(0) as mine, taken2.reading(0) as mine2:
         assert mine and mine2
         t = time.monotonic()
         _within(1, rig.bridge.drain_unattended)
         assert time.monotonic() - t < 0.3    # 都不等；兩個被占住，各等 0.2 秒就會超過
         assert all(_pending(s) for s in sessions)
-    closing.end_close()
+    assert closing._control.release_if_alive()
     for bad_id in ("沒有這個", plain.session_id):
         with rig.bridge.attach(bad_id):      # 對不存在或一般 session 什麼都不做
             pass
@@ -1280,17 +1451,18 @@ def test_untracked_session_behaviour_unchanged(monkeypatch):
             raise OSError("關不掉")
 
     class _Forbidden:
-        def _no(self, *a, **k):
-            pytest.fail("一般 session 不得經過新的鎖")
-        __enter__ = __exit__ = acquire = release = is_set = wait = set = clear = _no
+        def __getattr__(self, name):
+            pytest.fail(f"一般 session 不得經過調度專用的鎖與狀態：{name}")
 
     def no_alive():
         pytest.fail("一般 session 不得走 alive()")
 
     pty = _Pty()
     session = Session(session_id="s", pty=pty)  # type: ignore[arg-type]
-    for name in ("_state_lock", "_read_right", "_write_turn", "_idle"):
-        setattr(session, name, _Forbidden())
+    # 建構時就不建立任何鎖或狀態：除了原本四個欄位，只多這兩個
+    assert vars(session) == {"session_id": "s", "pty": pty, "project_path": "", "account": "",
+                             "tracked": False, "_control": None}
+    session._control = _Forbidden()  # type: ignore[assignment]
     session.alive = no_alive  # type: ignore[attr-defined,method-assign]
     bridge.sessions["s"] = session
 
@@ -1334,4 +1506,5 @@ def test_untracked_close_reports_result(monkeypatch):
     assert _bridge_with_bad_close(alive=False).close_session("s") is True
     assert bridge.close_session("沒有這個") is True
     s = bridge.create_session(command=["cat"], cwd=".", env_overrides={})
+    assert s._control is None
     assert bridge.close_session(s.session_id) is True
