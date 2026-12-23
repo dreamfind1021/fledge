@@ -7,6 +7,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
 
 from fledge_sidecar import auth
+from fledge_sidecar.dispatch.registry import registry
 from fledge_sidecar.routes import (
     backup, config, health, memory, pi, projects, restore, sessions, setup, tasks, usage,
 )
@@ -35,6 +36,8 @@ async def _lifespan(app: FastAPI):
     stop_codex_poll = usage.start_codex_account_poller()  # Codex 帳號每日用量背景更新（spec 5.4）
     yield
     stop_codex_poll.set()   # 只發停止旗標、不等在途的查詢：關閉不能被拖慢
+    # 先不准再開工，才關 session：反過來的話，關完之後還可能有新的工作開出來
+    registry.shutdown()
     # shutdown：關所有 PTY session，避免 claude 子進程 orphan
     sessions.close_all_sessions()
 

@@ -39,6 +39,22 @@ def _no_real_dispatch_dir(monkeypatch, tmp_path):
     monkeypatch.setenv("FLEDGE_DISPATCH_DIR", str(tmp_path / "no-dispatch"))
 
 
+def _reset_dispatch_registry() -> None:
+    # 已經載入才重設：為了重設而匯入，會讓沒用到調度的測試也付匯入的時間，還會改變匯入順序
+    module = sys.modules.get("fledge_sidecar.dispatch.registry")
+    if module is not None:
+        module.reset_for_tests()
+
+
+@pytest.fixture(autouse=True)
+def _fresh_dispatch_registry():
+    """調度登記表整個程序共用一份。`with TestClient(...)` 結束時會把它標成正在關閉，不清掉的話，
+    之後每條測試都開不了工；前一條開過的一輪也會留下來。"""
+    _reset_dispatch_registry()
+    yield
+    _reset_dispatch_registry()
+
+
 # 假 codex：講 app-server 同一套 JSON-RPC 的 Python 腳本（test_codex_usage 與 test_codex_account_poll 共用，
 # 出現第二個使用點才抽進來，比照 make_staging）。FAKE_CODEX_MODE：normal／noise（夾雜通知與非 JSON 行）／
 # silent（不讀 stdin、睡 60 秒）／exit-after-init／hang-usage（account/usage/read 不回，寫 FAKE_CODEX_MARKER 後

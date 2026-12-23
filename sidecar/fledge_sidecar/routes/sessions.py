@@ -6,8 +6,11 @@ import json
 import logging
 import os
 import shutil
+import threading
 import time
 import uuid
+from collections import deque
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Literal
 
@@ -26,8 +29,9 @@ from fledge_sidecar.backup.script import (
     script_available,
     scripts_root,
 )
+from fledge_sidecar.dispatch.registry import Gate, registry
 from fledge_sidecar.paths import expand_and_validate, probe_dir
-from fledge_sidecar.pty_bridge import PtyBridge
+from fledge_sidecar.pty_bridge import PtyBridge, Session
 from fledge_sidecar.routes.pi import judge_error_response
 from fledge_sidecar.setup.install_specs import get_install_command
 from fledge_sidecar.usage import account_activity
@@ -50,22 +54,112 @@ _vault_session_ids: set[str] = set()
 # 讀完緩衝區的時間上限：子程序結束後，若還有別的程序握著終端機一直寫，不設上限會永遠讀不完。
 _DRAIN_MAX_SECONDS = 2.0
 
+# ---- 以下只用在調度建立的 session（tracked）----
+# 關閉回 False 時再試多久：可能只是別人正在關（連按兩次），一下子就會有結果；真的關不掉的，
+# 一次關閉本身就會花滿這段時間，不會再試第二輪。
+_CLOSE_RETRY_SECONDS = 3.5
+_CLOSE_RETRY_INTERVAL_SECONDS = 0.1
+# 每個 session 待寫輸入的上限：程式一直不讀時，記憶體才不會一直長。
+_MAX_PENDING_INPUT_BYTES = 4 * 1024 * 1024
+_ROOM_POLL_SECONDS = 0.05
+# 連線斷了之後，收完已經進到連線層的輸入最多等多久；最後一筆一定是斷線訊息，平常不會等到。
+_LEFTOVER_INPUT_SECONDS = 1.0
+
+
+def _record_close_once(session_id: str) -> None:
+    """補 close 事件，恰好一次。
+
+    查與拿掉是同一個動作：分成兩步的話，兩條執行緒同時收尾會都通過檢查，記兩次結束。"""
+    try:
+        _opened_session_ids.remove(session_id)
+    except KeyError:
+        return
+    account_activity.record_close(session_id, time.time())
+
 
 def _on_close(sess) -> None:
-    """session 關閉 → 補 close 事件（live span 收尾），但僅限有 record_open 的 claude session。"""
+    """session 關閉 → 補 close 事件（live span 收尾），但僅限有 record_open 的 claude session。
+
+    可能在調度登記表的鎖與建立閘門都被握著時呼叫（bridge 關閉後才建立的 session 會當場關掉）：
+    這裡與它呼叫的一切不得取設定檔的鎖，也不得呼叫登記表。"""
     _vault_session_ids.discard(sess.session_id)
-    if sess.session_id in _opened_session_ids:
-        _opened_session_ids.discard(sess.session_id)
-        account_activity.record_close(sess.session_id, time.time())
+    _record_close_once(sess.session_id)
 
 
 # 單一共用 bridge（spec：共用一個 sidecar 管理多 session）；on_close wiring 收尾 live span。
 _bridge = PtyBridge(on_close=_on_close)
+# 每次都重新取 `_bridge`：測試會換掉它
+registry.close_session = lambda session_id: _bridge.close_session(session_id)
+
+
+class _TrackedInput:
+    """調度 session 還沒寫進終端機的輸入，依 session 分開排隊。
+
+    程式不讀輸入時，寫入會一直等；在事件迴圈裡等會卡住整個 sidecar，在接收迴圈裡等會收不到
+    「恢復讀取」而互等。所以接收迴圈只管放進來，由寫入執行緒一筆一筆寫。
+
+    - 跟著 session 走、不跟著連線走：斷線後繼續寫，重新連上的新輸入排在舊的後面。
+    - 佇列存在＝有一條執行緒正在寫它；寫完最後一筆就連佇列一起拿掉、結束，沒有人在空等。
+      session 沒了以後 bridge 的寫入會立刻返回，剩下的很快清空，所以不必另外通知。
+    - 不用 asyncio 的共用執行緒池：卡住的寫入會占掉其他分頁讀輸出用的執行緒。
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()               # 短鎖（事件迴圈也會拿）：握著時不寫入
+        self._queues: dict[str, deque[bytes]] = {}
+
+    def put(self, session_id: str, data: bytes) -> None:
+        with self._lock:
+            queue = self._queues.get(session_id)
+            if queue is not None:
+                queue.append(data)
+                return
+            # 先啟動再登記：啟動失敗時不能留下一個沒有人寫的佇列。新執行緒要等這把鎖放開才會動手
+            queue = deque([data])
+            threading.Thread(target=self._write_out, args=(session_id, queue),
+                             name=f"dispatch-input-{session_id}", daemon=True).start()
+            self._queues[session_id] = queue
+
+    def size(self, session_id: str) -> int:
+        """還沒寫完的位元組數，正在寫的那一筆整筆算在內。"""
+        with self._lock:
+            return sum(map(len, self._queues.get(session_id, ())))
+
+    def _write_out(self, session_id: str, queue: deque[bytes]) -> None:
+        while True:
+            with self._lock:
+                if not queue:       # 看有沒有下一筆與拿掉佇列同一步，才不會漏掉剛好放進來的
+                    del self._queues[session_id]
+                    return
+                data = queue[0]
+            try:
+                _bridge.write(session_id, data)
+            except Exception:       # 一筆出錯不能讓後面的永遠沒有人寫
+                logger.exception("session %s 的輸入沒有寫進去", session_id)
+            with self._lock:
+                queue.popleft()
+
+
+_tracked_input = _TrackedInput()
+
+
+def _is_tracked(session_id: str) -> bool:
+    # 要經過 bridge 的鎖：close_all 會先清空名單再放回調度的，直接讀 sessions 可能剛好看到空的
+    session = _bridge._get(session_id)
+    return session is not None and session.tracked
 
 
 def live_session_ids() -> set[str]:
     """存活 session id 集合（給 usage route 取活躍歸屬的 live 集合）。"""
     return _bridge.live_ids()
+
+
+def close_session_by_id(session_id: str) -> bool:
+    """關閉任何一種 session；是調度的總調度就先撤銷角色，關不掉也不會再開出新的工作。
+
+    True＝已經不在，或保證有人會收尾；False＝程序還在，可以再關。會等，不能在事件迴圈裡呼叫。"""
+    registry.end_run_by_session(session_id)     # 不是總調度的不拿任何鎖，立刻返回
+    return _bridge.close_session(session_id)
 
 
 def close_all_sessions() -> None:
@@ -217,6 +311,45 @@ def _restore_gate(
     return (bundle_abs, dest_abs) if verdict == "ok" else f"dest_{verdict}"
 
 
+class AgentNotFound(RuntimeError):
+    """這台機器上找不到 claude。"""
+
+
+def start_claude_session(
+    *, path: str, account: str, config_dir: str, session_id: str,
+    extra_args: Sequence[str] = (), extra_env: Mapping[str, str] | None = None,
+    gate: Gate | None = None,
+) -> Session:
+    """開一個 claude session，並記帳號活動。一般分頁與調度共用。
+
+    有 `gate` 就是調度的 session：由閘門決定能不能建立，閘門拋的例外原樣往外拋。
+    找不到 claude 時拋 `AgentNotFound`，不留活動紀錄。"""
+    # binary 先解析再 record_open：找不到就不留 phantom live span
+    command = _resolve_command("claude")
+    if command is None:
+        raise AgentNotFound("claude")
+    options = {
+        "command": [*command, *extra_args],
+        "cwd": path,
+        "env_overrides": {**(extra_env or {}), "CLAUDE_CONFIG_DIR": str(Path(config_dir).expanduser())},
+        "project_path": path,
+        "account": account,
+        "session_id": session_id,
+    }
+    # spawn 前記 open（消除 claude 先吐 usage 的競態）
+    account_activity.record_open(path, account, session_id, time.time())
+    _opened_session_ids.add(session_id)            # 標記為被歸屬，on_close 才會補 close
+    try:
+        if gate is None:
+            return _bridge.create_session(**options)
+        return gate(lambda: _bridge.create_session(**options, tracked=True))
+    except Exception:                              # spawn 失敗 → 補 close（不留 phantom live span）
+        # 建立之後才出錯的，程序可能還在 bridge 裡跑：真的結束時由 on_close 記
+        if not _bridge.has_session(session_id):
+            _record_close_once(session_id)
+        raise
+
+
 def _unattributed_session(command: list[str], project_path: str) -> dict:
     """開一個不綁帳號的 session（安裝、codex 登入）：跑在 home、不注入帳號 env 且主動剔除
     `CLAUDE_CONFIG_DIR`（即便 sidecar 自身環境有），不進活動歸屬。
@@ -351,39 +484,38 @@ def create_session(req: CreateSessionRequest):
         return JSONResponse(status_code=400, content={"error": "unknown_account"})
     account = config.accounts[req.account]
     config_dir = account.get("config_dir", "~/.claude")
-    # binary 先解析再 record_open：找不到就 400，不留 phantom live span
-    command = _resolve_command(req.kind, req.login_target, req.agent)
-    if command is None:
-        return JSONResponse(status_code=400, content={"error": "agent_not_found", "agent": req.agent})
-    env_overrides = {"CLAUDE_CONFIG_DIR": str(Path(config_dir).expanduser())}
-
     session_id = uuid.uuid4().hex
-    attributed = req.kind == "claude"              # 帳號活動只記 claude agent（Pi 在上面另走、不屬於任何帳號）
-    if attributed:                                 # spawn 前記 open（消除 claude 先吐 usage 的競態）
-        account_activity.record_open(req.path, req.account, session_id, time.time())
-        _opened_session_ids.add(session_id)        # 標記為被歸屬，on_close 才會補 close
-    try:
+    if req.kind == "claude":                       # 帳號活動只記 claude agent（Pi 在上面另走、不屬於任何帳號）
+        try:
+            session = start_claude_session(
+                path=req.path, account=req.account, config_dir=config_dir, session_id=session_id)
+        except AgentNotFound:
+            return JSONResponse(status_code=400, content={"error": "agent_not_found", "agent": req.agent})
+    else:
         session = _bridge.create_session(
-            command=command,
+            command=_resolve_command(req.kind, req.login_target),
             # 登入不屬於任何專案（它也不進活動歸屬），跑在 home——與 kind=install 一致。
             # 精靈的登入頁沒有專案路徑可傳，沿用 req.path 只會逼前端編一個假路徑。
             cwd=str(Path.home()) if req.kind == "login" else req.path,
-            env_overrides=env_overrides,
+            env_overrides={"CLAUDE_CONFIG_DIR": str(Path(config_dir).expanduser())},
             project_path=req.path,
             account=req.account,
             session_id=session_id,
         )
-    except Exception:                              # spawn 失敗 → 補 close（不留 phantom live span）
-        if attributed:
-            _opened_session_ids.discard(session_id)
-            account_activity.record_close(session_id, time.time())
-        raise
     return {"session_id": session.session_id, "ws_url": f"/ws/{session.session_id}"}
 
 
 @router.delete("/api/sessions/{session_id}")
 def delete_session(session_id: str):
-    _bridge.close_session(session_id)
+    is_tracked = _is_tracked(session_id)           # 關掉之後就查不到了
+    deadline = time.monotonic() + _CLOSE_RETRY_SECONDS
+    is_closed = close_session_by_id(session_id)
+    if is_tracked:
+        while not is_closed and time.monotonic() < deadline:
+            time.sleep(_CLOSE_RETRY_INTERVAL_SECONDS)
+            is_closed = _bridge.close_session(session_id)
+        if not is_closed:
+            return JSONResponse(status_code=409, content={"error": "still_running"})
     return {"closed": session_id}
 
 
@@ -403,7 +535,13 @@ async def session_ws(websocket: WebSocket, session_id: str):
     if not _bridge.has_session(session_id):
         await websocket.close(code=1008)
         return
+    # 掛著的整段期間（含暫停讀取）都算有人在看，輸出不能被當成沒人要；對一般 session 什麼都不做
+    with _bridge.attach(session_id):
+        await _stream_session(websocket, session_id)
 
+
+async def _stream_session(websocket: WebSocket, session_id: str) -> None:
+    is_tracked = _is_tracked(session_id)
     loop = asyncio.get_running_loop()
 
     # flow control gate：connection-scoped，初始 set()=可讀。clear()=暫停讀 PTY、set()=恢復。
@@ -436,10 +574,25 @@ async def session_ws(websocket: WebSocket, session_id: str):
                     break
                 await websocket.send_bytes(data)
 
+    async def wait_for_input_room():
+        # 待寫的輸入到上限：先不收新的，讓壓力往前傳到前端。這段期間收不到「恢復讀取」，所以先把閘
+        # 打開、輸出照送：程式可能正卡在輸出而不讀輸入，不送就兩邊互等。連線已經斷了（pump 結束）
+        # 就不等：剩下的已經在記憶體裡，不收會丟掉。
+        if _tracked_input.size(session_id) < _MAX_PENDING_INPUT_BYTES:
+            return
+        was_open = flow_gate.is_set()
+        flow_gate.set()
+        while _tracked_input.size(session_id) >= _MAX_PENDING_INPUT_BYTES and not pump_task.done():
+            await asyncio.sleep(_ROOM_POLL_SECONDS)
+        if not was_open:
+            flow_gate.clear()
+
     async def pump_ws_to_pty():
         # WS → PTY：receive() 通用分支。receive() 不像 receive_bytes() 會自動拋
         # WebSocketDisconnect → 手動拋，保留「recv task 結束 → FIRST_COMPLETED → 收尾」競賽語義。
         while True:
+            if is_tracked:
+                await wait_for_input_room()
             message = await websocket.receive()
             if message["type"] == "websocket.disconnect":
                 raise WebSocketDisconnect(message.get("code", 1000))
@@ -448,7 +601,9 @@ async def session_ws(websocket: WebSocket, session_id: str):
                 _apply_flow_control(text, flow_gate)  # text frame＝控制訊息，永不入 PTY
                 continue
             data = message.get("bytes")
-            if data is not None:
+            if data is not None and is_tracked:
+                _tracked_input.put(session_id, data)
+            elif data is not None:
                 _bridge.write(session_id, data)
 
     pump_task = asyncio.create_task(pump_pty_to_ws())
@@ -456,6 +611,10 @@ async def session_ws(websocket: WebSocket, session_id: str):
 
     # 兩 task 競賽：先結束的決定走哪條（pump 完＝PTY EOF；recv 拋＝client 斷）
     await asyncio.wait({pump_task, recv_task}, return_when=asyncio.FIRST_COMPLETED)
+
+    if is_tracked and pump_task.done() and _bridge.is_alive(session_id):
+        # 送輸出失敗才發現連線斷了：已經收進來的輸入先收完，不能跟著接收迴圈一起取消
+        await asyncio.wait({recv_task}, timeout=_LEFTOVER_INPUT_SECONDS)
 
     # 收尾兩 task（cancel + 等結束；CancelledError/WebSocketDisconnect 預期、其餘 log）
     for t in (pump_task, recv_task):
@@ -472,7 +631,12 @@ async def session_ws(websocket: WebSocket, session_id: str):
     # 死了 → 清 session 並送 4001（client 還連著才送得出，已斷則 except 吞、前端下次 reconnect 收 1008）。
     # 仍 alive（client 自己斷）→ 保留 session（模式 A：可重連）。
     if not _bridge.is_alive(session_id):
-        _bridge.close_session(session_id)
+        if is_tracked:
+            # 送 4001 就是對外宣告總調度結束，之前一定要先撤銷角色；撤銷要等進行中的開工，
+            # 不能在事件迴圈裡等
+            await loop.run_in_executor(None, close_session_by_id, session_id)
+        else:
+            _bridge.close_session(session_id)
         try:
             await websocket.close(code=4001)
         except Exception:
