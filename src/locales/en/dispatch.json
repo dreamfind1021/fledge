@@ -1,5 +1,11 @@
 {
   "ended": {
-    "hint": "The process may still be running. You can reattach it from the dispatch panel."
+    "hint": "The connection was lost. If the process is still running, you can reattach it from the dispatch panel."
+  },
+  "close_confirm": {
+    "title": "Close the dispatcher?",
+    "desc": "Closing \"<name/>\" ends this run, and it can't start any new work. Worker tabs that are already open aren't affected. Close it anyway?",
+    "cancel": "Cancel",
+    "confirm": "Close dispatcher"
   }
 }

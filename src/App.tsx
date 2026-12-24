@@ -9,7 +9,7 @@ import { applyTermFontAction, termFontActionForKey } from "./lib/termFontSize";
 import { useAppStore } from "./store/useAppStore";
 import { useDispatchStore } from "./store/useDispatchStore";
 import { useDispatchPoller } from "./lib/dispatchPoll";
-import { isLiveClaudeTab } from "./lib/liveTab";
+import { isDispatcherGone, needsCloseConfirm } from "./lib/liveTab";
 import { displayTabTitle } from "./lib/tabTitle";
 import { Sidebar } from "./components/Sidebar";
 import { Workspace } from "./components/Workspace";
@@ -26,16 +26,19 @@ const resetDispatch = () => useDispatchStore.getState().resetForSidecar();
 
 // 關閉存活 session 的確認框（app 內 modal——window.confirm 在 Tauri webview 不彈）。
 // 只在 requestCloseTab 判定分頁有 live session 時掛載；Enter＝確認（autofocus 鈕原生觸發）、Esc／點背景＝取消。
+// 總調度分頁用 dispatch 語系的同名 key：關掉它是結束一輪，不只是關一個 session。
 function CloseConfirm({
   title,
+  isDispatcher,
   onConfirm,
   onCancel,
 }: {
   title: string;
+  isDispatcher: boolean;
   onConfirm: () => void;
   onCancel: () => void;
 }) {
-  const { t } = useTranslation("app");
+  const { t } = useTranslation(isDispatcher ? "dispatch" : "app");
   const confirmRef = useRef<HTMLButtonElement>(null);
   // 一次性 autofocus（deps=[]）：與 Escape listener 分開，避免父層 re-render 重觸發、把焦點從「取消」拉回危險鈕（Codex Area 6）
   useEffect(() => {
@@ -148,12 +151,18 @@ function App() {
   // 只取 pending tab 的標題（primitive string|null，避免訂閱整個 tabs 陣列、在 activity churn 時狂 re-render）。
   // 回 null＝框該收掉：驅動「框是否顯示」與下方懸空清理。判斷式與 store requestCloseTab 一致：
   // status==="ready" && sessionId（working/idle 等 ready 子狀態都續顯示）；tab 變 offline/ended/消失 → null
-  // → 框自動收掉並清 pending（修 Codex 抓的懸空鎖死）。
+  // → 框自動收掉並清 pending（修 Codex 抓的懸空鎖死）。總調度分頁斷線時框留著，程序確定不在了才收。
+  // 調度狀態在另一個 store、每 2 秒換一份，所以先各取一個 primitive，結果真的變了才重畫。
+  const pendingRunId = useAppStore((s) => {
+    const dispatch = s.tabs.find((x) => x.id === s.pendingCloseTabId)?.dispatch;
+    return dispatch?.role === "dispatcher" ? dispatch.runId : null;
+  });
+  const isPendingGone = useDispatchStore((s) => isDispatcherGone(s.data, pendingRunId));
   const pendingTitle = useAppStore((s) => {
     const id = s.pendingCloseTabId;
     if (!id) return null;
     const t = s.tabs.find((x) => x.id === id);
-    return t && isLiveClaudeTab(t) ? displayTabTitle(s.tabs, t) : null;
+    return t && needsCloseConfirm(t, isPendingGone) ? displayTabTitle(s.tabs, t) : null;
   });
   // 確認框「實際顯示中」：用 pendingTitle 而非 raw id——id 懸空時框不顯示，下方懸空清理 effect 執行前的那一
   // render tick 也不能算開著，否則快捷鍵會被靜默鎖死。兩邊都寫 !== null：寫成 `pendingCloseTabId && …` 型別會是
@@ -406,6 +415,7 @@ function App() {
       {closeConfirmOpen && (
         <CloseConfirm
           title={pendingTitle}
+          isDispatcher={pendingRunId !== null}
           onConfirm={() => {
             const id = pendingCloseTabId;
             setPendingCloseTab(null);

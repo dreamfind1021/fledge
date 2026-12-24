@@ -1,9 +1,10 @@
 import { create } from "zustand";
 import { nextBackendState, type BackendStatus } from "../lib/backendStatus";
-import { isLiveClaudeTab } from "../lib/liveTab";
+import { isDispatcherGone, needsCloseConfirm } from "../lib/liveTab";
 import { reorderTabs, insertTabAdjacent } from "../lib/tabOrder";
 import { findReusablePiTab, isPiErrorTab } from "../lib/piTabs";
-import { notifyDispatcherClosed } from "../lib/dispatchPoll";   // 循環匯入：兩邊的模組頂層都不能用到對方
+import { notifyDispatcherClosed } from "../lib/dispatchPoll";   // 這個與下一個是循環匯入：模組頂層都不能用到對方
+import { useDispatchStore } from "./useDispatchStore";
 import {
   Project,
   AppConfigData,
@@ -551,9 +552,10 @@ export const useAppStore = create<AppState>((set, get) => ({
   // （使用者裁示 offline 不需擋；誤關仍可 /resume 救對話）。
   // 為何不只擋「AI 處理中」：activity 只有 working/idle（餵自 PTY 輸出量），回覆完成/等待選擇/等待輸入
   // 在它眼中都是 idle、分不出來；要分得解析 claude TUI 畫面＝脆弱且違背套殼架構，故改成「ready 一律確認」。
+  // 總調度分頁例外：程序還在就先確認，不看連線（needsCloseConfirm）。
   requestCloseTab: (tabId) => {
     const tab = get().tabs.find((t) => t.id === tabId);
-    if (tab && isLiveClaudeTab(tab)) {
+    if (tab && needsCloseConfirm(tab, isDispatcherGone(useDispatchStore.getState().data, tab.dispatch?.runId ?? null))) {
       set({ pendingCloseTabId: tabId });
     } else {
       get().closeTab(tabId);

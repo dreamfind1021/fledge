@@ -1,12 +1,15 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, cleanup, act, waitFor } from "@testing-library/react";
+import { Profiler } from "react";
 import i18n from "./i18n";
 import { invoke } from "@tauri-apps/api/core";
 import { useAppStore } from "./store/useAppStore";
 import type { BootstrapResult, Tab } from "./store/useAppStore";
 import type { Project } from "./lib/sidecar";
 import appEn from "./locales/en/app.json";
+import dispatchEn from "./locales/en/dispatch.json";
+import { useDispatchStore } from "./store/useDispatchStore";
 import { registerTerminal, unregisterTerminal } from "./lib/terminalRegistry";
 import { applyTermFontAction, getTermFontSize } from "./lib/termFontSize";
 
@@ -702,5 +705,160 @@ describe("App：保險室工作區對話框的開關", () => {
     expect(ui.queryByTestId("vault-ws-dialog")).toBeNull();
     // 沒擋掉預設的話，Tauri 會把 Cmd+W 當成關掉整個視窗；jsdom 不會真的關，只能看 defaultPrevented
     expect(e.defaultPrevented).toBe(true);
+  });
+});
+
+// 關總調度分頁＝結束一輪：斷線的也要先確認。框要不要顯示跟按關閉是同一個判斷，而且會跟著調度狀態更新
+describe("App：關閉確認框與總調度分頁", () => {
+  const { requestCloseTab, closeTab } = useAppStore.getState();   // 前面有一組換掉沒換回來（見上一個 describe）
+  const app = () => useAppStore.getState();
+  const dispatcherTab = (over: Partial<Tab> = {}): Tab => ({
+    ...liveTab("總調度"), dispatch: { role: "dispatcher", runId: "r1", ws: null, reattached: false }, ...over });
+  let runs: { run_id: string; active: boolean; dispatcher: { alive: boolean } }[];
+  let sent: string[];
+
+  beforeEach(async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    await i18n.changeLanguage("zh-TW");
+    runs = [{ run_id: "r1", active: true, dispatcher: { alive: true } }];
+    sent = [];
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      const path = url.replace("http://127.0.0.1:1234", "");
+      if (path.startsWith("/api/dispatch/state?")) {
+        return { ok: true, status: 200, json: async () => ({ enabled: true, boot_id: "b1", runs }) };
+      }
+      // App 每 5 秒問一次健康狀態；答不出來的話調度輪詢會停下來
+      if (path === "/api/health") return { ok: true, status: 200, json: async () => ({ ok: true, version: "t", claude_found: true }) };
+      sent.push(`${init?.method} ${path}`);
+      if (path === "/api/dispatch/runs/r1/end" || path === "/api/sessions/s-1") {
+        return { ok: true, status: 200, json: async () => ({ boot_id: "b1", run_id: "r1", ended: true }) };
+      }
+      return fakeFetch(url);
+    });
+    useDispatchStore.setState({ data: null, failures: 0, localEnded: [], pendingEnds: [], lastBootId: null });
+    useAppStore.setState({
+      startup: "running", startupError: null, port: 1234, config: null, tabs: [], activeTabId: null,
+      backendStatus: "up", claudeFound: true, permissionError: false, pendingCloseTabId: null,
+      bootstrap: stubBootstrap({ firstRun: false, projectsError: null }), requestCloseTab, closeTab,
+    });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    cleanup();
+    localStorage.removeItem("fledge.dispatch.pendingEnds");
+    useDispatchStore.setState({ data: null, localEnded: [], pendingEnds: [], lastBootId: null });
+    vi.stubGlobal("fetch", fakeFetch);
+  });
+
+  const start = async (tab: Tab) => {
+    useAppStore.setState({ tabs: [tab], activeTabId: tab.id });
+    const ui = render(<App />);
+    await settleSplash();
+    return ui;
+  };
+  const pressClose = () => act(() => {
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "w", metaKey: true, cancelable: true, bubbles: true }));
+  });
+  const nextPoll = () => act(async () => { await vi.advanceTimersByTimeAsync(2100); });
+  const setStatus = (status: Tab["status"]) => act(() => app().setTabStatus("tab-1", status));
+
+  it.each(["ready", "offline", "ended"] as const)("總調度分頁 %s：先確認，按下確認才結束這一輪", async (status) => {
+    const ui = await start(dispatcherTab({ status }));
+    pressClose();
+    expect(ui.queryByRole("alertdialog")).not.toBeNull();
+    await nextPoll();
+    expect(sent).toEqual([]);
+    expect(app().tabs).toHaveLength(1);
+    await act(async () => { ui.getByText("關閉總調度").click(); });
+    expect(app().tabs).toEqual([]);
+    expect(ui.queryByRole("alertdialog")).toBeNull();
+    await nextPoll();
+    expect(sent).toEqual(["POST /api/dispatch/runs/r1/end"]);
+  });
+
+  it("總調度分頁：按取消，分頁與這一輪都留著", async () => {
+    const ui = await start(dispatcherTab({ status: "ended" }));
+    pressClose();
+    act(() => { ui.getByText("取消").click(); });
+    await nextPoll();
+    expect(ui.queryByRole("alertdialog")).toBeNull();
+    expect(app().tabs).toHaveLength(1);
+    expect(sent).toEqual([]);
+  });
+
+  it("總調度分頁：框開著時斷線，框還在；程序確定結束才收掉，不留下 pendingCloseTabId", async () => {
+    const ui = await start(dispatcherTab());
+    pressClose();
+    for (const status of ["offline", "ended"] as const) {
+      setStatus(status);
+      await nextPoll();
+      expect(ui.queryByRole("alertdialog"), status).not.toBeNull();
+      expect(app().pendingCloseTabId).toBe("tab-1");
+    }
+    runs = [{ run_id: "r1", active: false, dispatcher: { alive: false } }];
+    await nextPoll();
+    expect(ui.queryByRole("alertdialog")).toBeNull();
+    expect(app().pendingCloseTabId).toBeNull();
+    expect(app().tabs).toHaveLength(1);                    // 只是收掉框，分頁沒有被關
+  });
+
+  it("總調度分頁：框開著時 sidecar 重啟，框收掉；之後按關閉直接關", async () => {
+    const ui = await start(dispatcherTab());
+    pressClose();
+    expect(ui.queryByRole("alertdialog")).not.toBeNull();
+    act(() => app().markAllTabsEnded());
+    expect(ui.queryByRole("alertdialog")).toBeNull();
+    expect(app().pendingCloseTabId).toBeNull();
+    pressClose();
+    expect(app().tabs).toEqual([]);
+  });
+
+  it.each([
+    ["一般 claude 分頁", undefined],
+    ["工作分頁", { role: "worker", runId: "r1", ws: "w1", reattached: false }],
+  ] as const)("%s：框開著時變成 offline，框自動收掉；offline 直接關", async (_name, dispatch) => {
+    const ui = await start({ ...liveTab("demo"), ...(dispatch ? { dispatch } : {}) });
+    pressClose();
+    expect(ui.queryByRole("alertdialog")).not.toBeNull();
+    expect(ui.queryByText(i18n.t("app:close_confirm.title"))).not.toBeNull();
+    setStatus("offline");
+    expect(ui.queryByRole("alertdialog")).toBeNull();
+    expect(app().pendingCloseTabId).toBeNull();
+    pressClose();
+    await nextPoll();
+    expect(app().tabs).toEqual([]);
+    expect(sent).toEqual(["DELETE /api/sessions/s-1"]);
+  });
+
+  it("框開著時，內容沒變的輪詢不會讓整個 App 重畫", async () => {
+    let commits = 0;
+    useAppStore.setState({ tabs: [dispatcherTab()], activeTabId: "tab-1" });
+    const ui = render(<Profiler id="app" onRender={() => { commits += 1; }}><App /></Profiler>);
+    await settleSplash();
+    pressClose();
+    expect(commits).toBeGreaterThan(0);
+    commits = 0;
+    const before = useDispatchStore.getState().data;
+    await nextPoll();
+    expect(useDispatchStore.getState().data).not.toBe(before);   // 真的換了一份
+    expect(ui.queryByRole("alertdialog")).not.toBeNull();
+    expect(commits).toBe(0);
+  });
+
+  it("框裡的文字：總調度用自己的，中英都有；名稱照原樣顯示", async () => {
+    const title = "a <b>x</b> {{title}}";
+    const ui = await start(dispatcherTab({ title }));
+    pressClose();
+    const desc = () => ui.container.querySelector("#close-confirm-desc")!;
+    expect(ui.queryByText("關閉總調度？")).not.toBeNull();
+    expect(desc().textContent).toBe(
+      `關閉「${title}」會結束這一輪，不能再開新工作。已經開出去的工作分頁不受影響。確定要關閉嗎？`);
+    expect(desc().querySelector("b")).toBeNull();
+    await act(async () => { await i18n.changeLanguage("en"); });
+    expect(ui.queryByText(dispatchEn.close_confirm.title)).not.toBeNull();
+    expect(ui.queryByText(dispatchEn.close_confirm.cancel)).not.toBeNull();
+    expect(ui.queryByText(dispatchEn.close_confirm.confirm)).not.toBeNull();
+    expect(desc().textContent).toBe(dispatchEn.close_confirm.desc.replace("<name/>", title));
+    expect(ui.queryByText(appEn.close_confirm.title)).toBeNull();
   });
 });

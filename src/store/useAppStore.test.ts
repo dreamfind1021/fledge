@@ -764,11 +764,50 @@ describe("調度分頁", () => {
     expect(sidecar.closeSession).not.toHaveBeenCalled();
   });
 
-  it("關閉調度分頁要先確認，跟一般 claude 分頁一樣", () => {
-    const id = attach({ ...dispatcher });
-    app().requestCloseTab(id);
-    expect(app().pendingCloseTabId).toBe(id);
-    expect(app().tabs).toHaveLength(1);
-    expect(isOperable()).toBe(true);
+  describe("按下關閉要不要先確認", () => {
+    /** 按關閉；回有沒有跳確認。跳了就不能動到分頁與這一輪 */
+    const asks = (over: Partial<Tab>, args: Parameters<typeof attach>[0]) => {
+      useAppStore.setState({ tabs: [], pendingCloseTabId: null });
+      const id = attach(args);
+      useAppStore.setState({ tabs: app().tabs.map((t) => ({ ...t, ...over })) });
+      app().requestCloseTab(id);
+      const isAsking = app().pendingCloseTabId === id;
+      expect(app().tabs).toHaveLength(isAsking ? 1 : 0);
+      return isAsking;
+    };
+    const setRuns = (runs: { run_id: string; alive: boolean }[] | null) => useDispatchStore.setState({
+      data: runs && { enabled: true, boot_id: "b1", runs: runs.map((r) => ({
+        run_id: r.run_id, active: r.alive, dispatcher: { alive: r.alive } })) } as unknown as DispatchState,
+    });
+
+    it("總調度：程序還在，不管連線狀態都先確認，這一輪沒有被結束", () => {
+      setRuns([{ run_id: "r1", alive: true }]);
+      for (const status of ["ready", "offline", "ended"] as const) {
+        expect(asks({ status }, dispatcher), status).toBe(true);
+        expect(isOperable(), status).toBe(true);
+      }
+    });
+
+    it("總調度：狀態還沒讀到、或找不到這一輪，當成還在，先確認", () => {
+      for (const runs of [null, [], [{ run_id: "r2", alive: false }]]) {
+        setRuns(runs);
+        expect(asks({ status: "ended" }, dispatcher), JSON.stringify(runs)).toBe(true);
+      }
+    });
+
+    it("總調度：狀態說程序結束了，或 sidecar 重啟過（sessionId 清掉），直接關", () => {
+      setRuns([{ run_id: "r1", alive: false }]);
+      expect(asks({ status: "ready" }, dispatcher)).toBe(false);
+      expect(asks({ status: "ended" }, dispatcher)).toBe(false);
+      setRuns(null);
+      expect(asks({ status: "ended", sessionId: null }, dispatcher)).toBe(false);
+    });
+
+    it("工作分頁：跟一般 claude 分頁一樣，只有 ready 確認", () => {
+      setRuns([{ run_id: "r1", alive: true }]);
+      expect((["ready", "offline", "ended"] as const).map((status) => asks({ status }, {}))).toEqual([true, false, false]);
+      setRuns([{ run_id: "r1", alive: false }]);           // 總調度結束了也不影響
+      expect(asks({ status: "ready" }, {})).toBe(true);
+    });
   });
 });

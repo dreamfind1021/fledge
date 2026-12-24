@@ -53,5 +53,7 @@ describe("dispatch catalog 註冊", () => {
     const zh = (await import("./locales/zh-TW/dispatch.json")).default;
     expect(i18n.t("dispatch:ended.hint", { lng: "en" })).toBe(en.ended.hint);
     expect(i18n.t("dispatch:ended.hint", { lng: "zh-TW" })).toBe(zh.ended.hint);
+    // 分頁停下來不一定是程序還在：只能說「如果」，不能說「可能還在」
+    expect(zh.ended.hint).toBe("連線已中斷。如果程序還在，可以到調度面板重新掛上。");
   });
 });
