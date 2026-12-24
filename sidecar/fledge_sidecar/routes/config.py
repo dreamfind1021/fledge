@@ -12,6 +12,8 @@ from fledge_sidecar import app_config
 from fledge_sidecar.app_config import AppConfig, vault_marker_path
 from fledge_sidecar.backup.containment import check_backup_dir, source_roots
 from fledge_sidecar.backup.script import scripts_root
+from fledge_sidecar.dispatch.registry import registry
+from fledge_sidecar.dispatch.view import known_project_path
 from fledge_sidecar.paths import canonicalize, expand_and_validate, probe_dir, resolve_best_effort
 from fledge_sidecar.project_scanner import scan_all
 from fledge_sidecar.vault.workspace import is_valid_workspace, workspace_taken
@@ -319,6 +321,27 @@ def put_kms_root(body: KmsRootBody):
         config.set_kms_root(body.path)
         config.save()
         return {"ok": True, "kms_root": config.kms_root}
+
+
+class DispatcherProjectBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    path: str                    # 沒有預設值：空字串＝清除，漏帶不能當成清除
+
+
+@router.put("/api/config/dispatcher-project")
+def put_dispatcher_project(body: DispatcherProjectBody):
+    """設總調度專案，只收側欄上已有的；空字串＝清除，等於關閉調度。錯誤只回英文判別碼。"""
+    with _config_lock:
+        # 檢查與存檔在同一次鎖內：開工全程握著這把鎖，所以正在建立的第一個總調度，這裡一定看得到
+        if registry.has_live():
+            return JSONResponse(status_code=409, content={"error": "dispatch_in_use"})
+        config = AppConfig.load()
+        path = known_project_path(config, body.path) if body.path else ""
+        if path is None:
+            return JSONResponse(status_code=400, content={"error": "unknown_project"})
+        config.dispatcher_project = path
+        config.save()
+        return config.to_dict()
 
 
 class BackupDirBody(BaseModel):

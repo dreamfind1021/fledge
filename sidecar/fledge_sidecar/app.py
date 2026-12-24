@@ -9,7 +9,7 @@ from starlette.responses import JSONResponse
 from fledge_sidecar import auth
 from fledge_sidecar.dispatch.registry import registry
 from fledge_sidecar.routes import (
-    backup, config, health, memory, pi, projects, restore, sessions, setup, tasks, usage,
+    backup, config, dispatch, health, memory, pi, projects, restore, sessions, setup, tasks, usage,
 )
 
 logger = logging.getLogger(__name__)
@@ -74,4 +74,5 @@ def create_app() -> FastAPI:
     app.include_router(backup.router)
     app.include_router(restore.router)
     app.include_router(pi.router)
+    app.include_router(dispatch.router)
     return app

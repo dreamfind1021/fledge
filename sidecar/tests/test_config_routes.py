@@ -1,5 +1,6 @@
 import json
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -8,6 +9,10 @@ from fastapi.testclient import TestClient
 from conftest import make_vault_env
 from fledge_sidecar.app import create_app
 from fledge_sidecar.app_config import AppConfig, vault_marker_path
+from fledge_sidecar.dispatch import view
+from fledge_sidecar.dispatch.registry import registry
+from fledge_sidecar.routes import config as config_routes
+from test_dispatch_registry import Background, FakeSession
 
 
 def _write_config(tmp_path: Path, monkeypatch):
@@ -504,3 +509,105 @@ def test_put_vault_leaves_the_marker_when_the_save_fails(tmp_path, monkeypatch, 
     resp = TestClient(create_app(), raise_server_exceptions=False).put("/api/config/vault", json=body)
     assert resp.status_code == 500
     assert vault_marker_path(env.config_path).exists()   # 打開先寫記號、關掉存好才刪：停在不放行那邊
+
+
+# --- 總調度專案 ---
+
+@pytest.fixture
+def dispatcher_setting(tmp_path, monkeypatch):
+    """根目錄 projects/ 下有 hub、app-a；回（client, 設定檔, projects/）。"""
+    cfg_path = _write_config(tmp_path, monkeypatch)
+    root = (tmp_path / "projects").resolve()
+    for name in ("hub", "app-a"):
+        (root / name).mkdir(parents=True)
+    data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    data["roots"] = [{"path": str(root), "default_account": "work"}]
+    cfg_path.write_text(json.dumps(data), encoding="utf-8")
+    return TestClient(create_app(), raise_server_exceptions=False), cfg_path, root
+
+
+def _put_dispatcher(client: TestClient, path) -> tuple[int, dict]:
+    response = client.put("/api/config/dispatcher-project", json={"path": str(path)})
+    assert response.status_code < 500, response.text
+    return response.status_code, response.json()
+
+
+def _saved_dispatcher(cfg_path: Path) -> str:
+    return json.loads(cfg_path.read_text(encoding="utf-8")).get("dispatcher_project", "")
+
+
+def _launch_dispatcher(project: Path, spawn=None):
+    """開一個假的總調度；回登記表的結果。"""
+    loaded = view.load_launch("manual", "", "m1", "zh-TW")
+    assert loaded.blocked is None and loaded.snapshot.project_path == str(project)
+    return registry.launch(loaded.key, "a1", loaded.snapshot, "", loaded.digest, None,
+                           spawn or (lambda _s, sid, gate: gate(lambda: FakeSession(sid))))
+
+
+def test_put_dispatcher_project_saves_the_canonical_path(dispatcher_setting, tmp_path):
+    client, cfg_path, root = dispatcher_setting
+    alias = tmp_path / "alias"
+    alias.symlink_to(root / "hub")
+    status, body = _put_dispatcher(client, alias)
+    assert (status, body["dispatcher_project"]) == (200, str(root / "hub"))
+    assert body["accounts"]["work"]["label"] == "工作"          # 回的是整份設定
+    assert _saved_dispatcher(cfg_path) == str(root / "hub")
+    assert _put_dispatcher(client, "")[1]["dispatcher_project"] == ""
+    assert _saved_dispatcher(cfg_path) == ""
+
+
+@pytest.mark.parametrize("wanted", ["elsewhere", "missing", "relative", "nul"])
+def test_put_unknown_dispatcher_project_is_400(dispatcher_setting, tmp_path, monkeypatch, wanted):
+    client, cfg_path, root = dispatcher_setting
+    assert _put_dispatcher(client, root / "hub")[0] == 200
+    (tmp_path / "elsewhere").mkdir()
+    monkeypatch.chdir(root)                                     # 相對路徑不能用工作目錄解析
+    path = {"elsewhere": tmp_path / "elsewhere", "missing": root / "nope",
+            "relative": "app-a", "nul": f"{root}/app-a\0"}[wanted]
+    assert _put_dispatcher(client, path) == (400, {"error": "unknown_project"})
+    assert _saved_dispatcher(cfg_path) == str(root / "hub")
+
+
+def test_put_dispatcher_project_rejects_unknown_fields(dispatcher_setting):
+    client, _, root = dispatcher_setting
+    body = {"path": str(root / "hub"), "account": "work"}
+    assert client.put("/api/config/dispatcher-project", json=body).status_code == 422
+    assert client.put("/api/config/dispatcher-project", json={}).status_code == 422      # 漏帶不能當成清除
+
+
+def test_dispatcher_project_cannot_change_while_in_use(dispatcher_setting):
+    client, cfg_path, root = dispatcher_setting
+    _put_dispatcher(client, root / "hub")
+    assert _launch_dispatcher(root / "hub").outcome == "created"
+    before = cfg_path.read_bytes()
+    for path in (root / "app-a", ""):
+        assert _put_dispatcher(client, path) == (409, {"error": "dispatch_in_use"})
+    assert cfg_path.read_bytes() == before
+
+
+def test_clearing_waits_for_the_first_dispatcher(dispatcher_setting):
+    """第一個總調度正在建立、還沒登記：清除要等它，然後被拒絕。卡在進閘門之前，檢查若不在
+    設定檔的鎖內，這時去問會得到「沒有活著的」。"""
+    client, cfg_path, root = dispatcher_setting
+    _put_dispatcher(client, root / "hub")
+    is_creating, go = threading.Event(), threading.Event()
+
+    def slow(_snap, session_id, gate):
+        is_creating.set()
+        assert go.wait(10)
+        return gate(lambda: FakeSession(session_id))
+
+    def launch():
+        with config_routes._config_lock:                        # 開工全程握著它
+            return _launch_dispatcher(root / "hub", slow)
+
+    launching = Background(launch)
+    try:
+        assert is_creating.wait(5)
+        clearing = Background(lambda: _put_dispatcher(client, ""))
+        assert clearing.is_waiting()
+    finally:
+        go.set()
+    assert launching.result().outcome == "created"
+    assert clearing.result() == (409, {"error": "dispatch_in_use"})
+    assert _saved_dispatcher(cfg_path) == str(root / "hub")

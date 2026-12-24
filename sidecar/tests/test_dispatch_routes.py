@@ -1,0 +1,1039 @@
+"""調度的狀態與結束一輪的端點（票 68）。
+
+登記表多半用假程序：這裡要看的是「檔案、設定、登記表」怎麼組成畫面，不是程序本身。要看真的關閉與
+收尾的，才開真的子程序（`Rig.start`）。
+
+`TestClient` 會等背景工作做完才返回，所以「多快回應」量的是最後一段內容送出的時刻（`Rig.end_timed`）。
+"""
+import ast
+import json
+import logging
+import os
+import signal
+import threading
+import time
+from dataclasses import asdict
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from fledge_sidecar import project_scanner, pty_bridge
+from fledge_sidecar.app import create_app
+from fledge_sidecar.app_config import AppConfig
+from fledge_sidecar.dispatch import files, limits, view
+from fledge_sidecar.dispatch.registry import Outcome, registry
+from fledge_sidecar.paths import dir_identity
+from fledge_sidecar.pty_bridge import PtyBridge
+from fledge_sidecar.routes import dispatch as dispatch_routes
+from fledge_sidecar.routes import sessions as sr
+from test_dispatch_registry import Background, FakeSession
+from test_sessions import _until
+
+ZH, EN = "zh-TW", "en"
+IGNORES_HANGUP = "trap '' HUP\nwhile :; do sleep 0.05; done\n"
+
+
+class Rig:
+    """tmp 裡的設定檔、專案與調度資料夾，加上全新的 bridge。
+
+        projects/hub（總調度）、projects/app-a、projects/app-b   ← 根目錄，帳號 work
+    """
+
+    def __init__(self, tmp_path: Path, monkeypatch) -> None:
+        self.tmp = tmp_path.resolve()
+        self.monkeypatch = monkeypatch
+        self.root = self.tmp / "projects"
+        for name in ("hub", "app-a", "app-b"):
+            (self.root / name).mkdir(parents=True)
+        self.dispatch = self.tmp / "dispatch"
+        self.dispatch.mkdir()
+        self.config_path = self.tmp / "config.json"
+        self.config = {
+            "version": 1,
+            "accounts": {name: {"config_dir": str(self.tmp / f"claude-{name}"), "label": ""}
+                         for name in ("work", "home")},
+            "roots": [{"path": str(self.root), "default_account": "work"}],
+            "manual_projects": [],
+            "project_overrides": {},
+            "dispatcher_project": self.path("hub"),
+        }
+        self.save_config()
+        self.activity = self.tmp / "activity.jsonl"
+        monkeypatch.setenv("FLEDGE_CONFIG_PATH", str(self.config_path))
+        monkeypatch.setenv("FLEDGE_DISPATCH_DIR", str(self.dispatch))
+        monkeypatch.setenv("FLEDGE_ACCOUNT_ACTIVITY", str(self.activity))
+        self.bridge = PtyBridge(on_close=sr._on_close)
+        monkeypatch.setattr(sr, "_bridge", self.bridge)
+        self.app = create_app()
+        # 不用 with：結束時會把登記表標成正在關閉。伺服器出錯要看到 500，不是把例外拋進測試
+        self.client = TestClient(self.app, raise_server_exceptions=False)
+        self.fakes: dict[str, FakeSession] = {}
+        self.real: list[pty_bridge.Session] = []
+        self._attempts = 0
+
+    def path(self, name: str) -> str:
+        return str(self.root / name)
+
+    def save_config(self, **changes) -> None:
+        self.config.update(changes)
+        self.config_path.write_text(json.dumps(self.config), encoding="utf-8")
+
+    # --- 請求檔 ---
+
+    def folder(self, run_id: str | None = None) -> Path:
+        """None＝inbox。"""
+        return self.dispatch / "runs" / run_id / "proposals" if run_id else self.dispatch / "inbox"
+
+    def write(self, request_id: str, run_id: str | None = None, *, mtime: float | None = None,
+              **fields) -> Path:
+        body = {"id": request_id, "title": f"標題 {request_id}", "brief": "交接內容"}
+        if run_id:
+            body["project"] = self.path("app-a")
+        folder = self.folder(run_id)
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"{request_id}.json"
+        path.write_text(json.dumps(body | fields), encoding="utf-8")
+        if mtime is not None:
+            os.utime(path, (mtime, mtime))
+        return path
+
+    # --- 開工（票 69 的端點還沒有，這裡照它要做的順序：重算、登記）---
+
+    def fake(self, session_id: str) -> FakeSession:
+        self.fakes[session_id] = FakeSession(session_id)
+        return self.fakes[session_id]
+
+    def agree(self, kind: str, request_id: str, run_id: str = "", *, lang: str = ZH, spawn=None) -> Outcome:
+        """同意一筆；預設開假程序。"""
+        loaded = view.load_launch(kind, run_id, request_id, lang)
+        assert loaded is not None and loaded.blocked is None, loaded
+        self._attempts += 1
+        return registry.launch(
+            loaded.key, f"attempt-{self._attempts}", loaded.snapshot, loaded.title, loaded.digest,
+            loaded.stamp, spawn or (lambda _s, sid, gate: gate(lambda: self.fake(sid))))
+
+    def lose(self, kind: str, request_id: str, run_id: str = "") -> Outcome:
+        """進了閘門卻沒拿到程序：start_lost。"""
+        def broken():
+            raise OSError("no pty")
+        outcome = self.agree(kind, request_id, run_id, spawn=lambda _s, _sid, gate: gate(broken))
+        assert outcome.code == "start_lost"
+        return outcome
+
+    def open_run(self, request_id: str = "m1", *, spawn=None) -> Outcome:
+        outcome = self.agree("manual", request_id, spawn=spawn)
+        assert outcome.outcome == "created"
+        files.create_run_dir(outcome.run_id)
+        return outcome
+
+    def start(self, body: str):
+        """真的開一個程序；回可以交給 `agree` 的 spawn。"""
+        script = self.tmp / f"program-{len(list(self.tmp.glob('program-*')))}"
+        script.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+        script.chmod(0o755)
+
+        def spawn(snap, session_id, gate):
+            self.monkeypatch.setenv("FLEDGE_TEST_COMMAND", str(script))
+            session = sr.start_claude_session(
+                path=snap.project_path, account=snap.account, config_dir=snap.config_dir,
+                session_id=session_id, gate=gate)
+            self.real.append(session)
+            return session
+        return spawn
+
+    # --- 端點 ---
+
+    def state(self, lang: str = ZH) -> dict:
+        response = self.client.get("/api/dispatch/state", params={"lang": lang})
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    def run(self, run_id: str, lang: str = ZH) -> dict:
+        return next(r for r in self.state(lang)["runs"] if r["run_id"] == run_id)
+
+    def proposals(self, run_id: str, lang: str = ZH) -> dict[str, dict]:
+        return {i["id"]: i for i in self.run(run_id, lang)["proposals"]["items"]}
+
+    def inbox(self) -> dict[str, dict]:
+        return {i["id"]: i for i in self.state()["inbox"]["items"]}
+
+    def end(self, run_id: str, **body):
+        return self.client.post(f"/api/dispatch/runs/{run_id}/end",
+                                json={"boot_id": registry.boot_id} | body)
+
+    def end_timed(self, run_id: str) -> tuple[Background, threading.Event]:
+        """回（請求, 內容送完的事件）。請求要等背景關閉做完才會返回。"""
+        sent = threading.Event()
+
+        async def app(scope, receive, send):
+            async def note(message):
+                await send(message)
+                if message["type"] == "http.response.body" and not message.get("more_body"):
+                    sent.set()
+            await self.app(scope, receive, note)
+
+        return Background(lambda: TestClient(app).post(
+            f"/api/dispatch/runs/{run_id}/end", json={"boot_id": registry.boot_id})), sent
+
+    def set_dispatcher(self, path: str):
+        return self.client.put("/api/config/dispatcher-project", json={"path": path})
+
+    def events(self, session_id: str) -> list[str]:
+        rows = map(json.loads, self.activity.read_text(encoding="utf-8").splitlines())
+        return [row["event"] for row in rows if row["session"] == session_id]
+
+    def cleanup(self) -> None:
+        self.bridge.close_all()
+        for session in self.real:
+            session._control.signal(signal.SIGKILL)      # 已經回收的不會送
+
+
+@pytest.fixture
+def rig(tmp_path: Path, monkeypatch):
+    rig = Rig(tmp_path, monkeypatch)
+    yield rig
+    rig.cleanup()
+    _until(lambda: not [s for s in rig.real if s.alive()], what="子程序都結束")
+
+
+# --- 開著還是關著 ---
+
+def _forbid_files(monkeypatch) -> list[str]:
+    """`files` 的函式一被呼叫就記下名字。"""
+    called: list[str] = []
+    for name in ("dispatch_root", "list_requests", "read_request", "create_run_dir", "_walk", "_open_dir"):
+        def spy(*_args, _name=name, **_kwargs):
+            called.append(_name)
+            raise AssertionError(f"不該碰調度資料夾：{_name}")
+        monkeypatch.setattr(files, name, spy)
+    return called
+
+
+def test_disabled_does_not_touch_folder(rig, monkeypatch):
+    rig.write("i1")
+    rig.save_config(dispatcher_project="")
+    called = _forbid_files(monkeypatch)
+    state = rig.state()
+    assert called == []
+    assert state["enabled"] is False and view.is_enabled() is False
+    assert state["inbox"] == {"status": "absent", "truncated": False, "skipped": 0, "items": []}
+    assert state["runs"] == []
+
+
+def test_enabled_state_shape(rig):
+    state = rig.state()
+    assert state["enabled"] is True and view.is_enabled() is True
+    assert state["boot_id"] == registry.boot_id
+    assert state["limits"] == {"per_run": 3, "total": 6} and state["total_active"] == 0
+
+
+def test_first_use_without_config_file_is_disabled(rig, monkeypatch):
+    """還沒做初始設定：不算打開，也不能因此多出一份設定檔。"""
+    rig.config_path.unlink()
+    called = _forbid_files(monkeypatch)
+    assert rig.state()["enabled"] is False and view.is_enabled() is False
+    assert called == [] and not rig.config_path.exists()
+
+
+def test_broken_config_is_not_the_same_as_disabled(rig):
+    rig.write("i1")
+    rig.config_path.write_text("{", encoding="utf-8")
+    assert rig.state()["enabled"] is True and view.is_enabled() is True
+    assert rig.inbox()["i1"]["blocked"] == "config_unreadable"
+
+
+def test_live_sessions_stay_visible_when_setting_vanishes(rig):
+    run = rig.open_run()
+    rig.write("p1", run.run_id)
+    rig.write("p2", run.run_id)
+    worker = rig.agree("proposal", "p1", run.run_id)
+    rig.write("i1")
+    rig.save_config(dispatcher_project="")
+
+    state = rig.state()
+    assert state["enabled"] is True and view.is_enabled() is True
+    assert state["total_active"] == 1
+    [seen] = state["runs"]
+    assert [w["session_id"] for w in seen["workers"]] == [worker.session_id]
+    assert seen["dispatcher"]["alive"] is True
+    by_id = {i["id"]: i for i in seen["proposals"]["items"]}
+    assert by_id["p2"]["blocked"] == "project_unknown" and by_id["p2"]["snapshot"] is None
+    assert state["inbox"]["items"] == []              # 設定沒了就不讀 inbox
+
+    for fake in rig.fakes.values():
+        fake.is_running = False
+    assert rig.state()["enabled"] is False
+
+
+def test_language_must_be_known(rig):
+    assert rig.client.get("/api/dispatch/state", params={"lang": "fr"}).status_code == 422
+    assert rig.client.get("/api/dispatch/state").status_code == 422
+
+
+# --- 卡片 ---
+
+def test_cards_show_what_will_be_launched(rig):
+    run = rig.open_run()
+    rig.write("p1", run.run_id, title="改登入頁", brief="請看 @README.md")
+    rig.write("i1", brief="開始吧")
+
+    card = rig.proposals(run.run_id)["p1"]
+    snap = card["snapshot"]
+    assert (card["kind"], card["run_id"], card["title"]) == ("proposal", run.run_id, "改登入頁")
+    assert (card["state"], card["blocked"], card["result"], card["maybe_processed"]) == (
+        "pending", None, None, False)
+    assert card["mtime"] == pytest.approx((rig.folder(run.run_id) / "p1.json").stat().st_mtime)
+    assert (snap["project_path"], snap["account"]) == (rig.path("app-a"), "work")
+    assert snap["config_dir"] == str(rig.tmp / "claude-work")
+    assert snap["ws"] == registry.ws_for(run.run_id, "p1") and snap["ws"] in snap["preamble"]
+    assert snap["session_name"] == f"{snap['ws']} 改登入頁"
+    assert f"dispatcher-{run.run_id}" in snap["preamble"]
+    assert set(snap) == {"project_path", "account", "config_dir", "ws", "session_name", "preamble", "brief"}
+
+    inbox = rig.inbox()["i1"]
+    assert inbox["run_id"] == registry.run_id_for("inbox", "i1")
+    assert inbox["snapshot"]["ws"] is None
+    assert inbox["snapshot"]["project_path"] == rig.path("hub")
+    assert str(rig.dispatch / "runs" / inbox["run_id"]) in inbox["snapshot"]["preamble"]
+    assert "交接內容 ---" in inbox["snapshot"]["preamble"]
+
+
+def test_message_never_contains_halfwidth_at(rig):
+    """初始訊息裡的 @檔名 會被 Claude Code 真的拿去讀檔。"""
+    run = rig.open_run()
+    rig.write("p1", run.run_id, brief="看 @a 與 @b")
+    rig.write("i1", brief="看 @a 與 @b")
+    cards = [("proposal", run.run_id, rig.proposals(run.run_id)["p1"]), ("inbox", "", rig.inbox()["i1"])]
+    for kind, run_id, card in cards:
+        snap = card["snapshot"]
+        assert snap["brief"] == "看 ＠a 與 ＠b"
+        assert "@" not in snap["preamble"] + snap["brief"] + snap["session_name"]
+        assert "@" not in view.load_launch(kind, run_id, card["id"], ZH).snapshot.message
+
+
+def test_state_fingerprints_stable_across_polls(rig):
+    run = rig.open_run()
+    for request_id in ("p1", "p2", "p3"):
+        rig.write(request_id, run.run_id)
+    rig.write("bad", run.run_id, title="")
+    rig.write("i1")
+    rig.agree("proposal", "p1", run.run_id)
+    rig.write("p1", run.run_id, mtime=2_000_000_000)      # 內容沒變、時間變了：第一次讀內容，之後不讀
+    first = rig.state()
+    assert rig.state() == first
+    cards = first["runs"][0]["proposals"]["items"] + first["inbox"]["items"]
+    assert len({card["fingerprint"] for card in cards}) == 5
+
+
+def test_language_switch_changes_fingerprint(rig):
+    run = rig.open_run()
+    rig.write("p1", run.run_id)
+    zh, en = rig.proposals(run.run_id, ZH)["p1"], rig.proposals(run.run_id, EN)["p1"]
+    assert zh["snapshot"]["preamble"].startswith("[Fledge 開工]")
+    assert en["snapshot"]["preamble"].startswith("[Fledge work start]")
+    assert zh["fingerprint"] != en["fingerprint"]
+
+
+def test_half_written_proposal_is_isolated(rig):
+    run = rig.open_run()
+    path = rig.write("p1", run.run_id)
+    whole = path.read_bytes()
+    path.write_bytes(whole[:len(whole) // 2])
+    rig.write("p2", run.run_id)
+
+    cards = rig.proposals(run.run_id)
+    assert set(cards) == {"p1", "p2"}
+    assert cards["p1"]["blocked"] == "unreadable" and cards["p1"]["snapshot"] is None
+    assert cards["p2"]["blocked"] is None and cards["p2"]["snapshot"] is not None
+
+    path.write_bytes(whole)
+    assert rig.proposals(run.run_id)["p1"]["blocked"] is None
+
+
+def test_many_proposals_scan_projects_once(rig, monkeypatch):
+    """每 2 秒輪詢一次：沒有要處理的就不掃專案，有好幾筆也只掃一次。"""
+    run = rig.open_run()
+    rig.write("p1", run.run_id)
+    rig.agree("proposal", "p1", run.run_id)
+    scans: list[int] = []
+    monkeypatch.setattr(view, "scan_all", lambda config: scans.append(1) or project_scanner.scan_all(config))
+    rig.state()
+    assert scans == []
+    for request_id in ("p2", "p3", "p4"):
+        rig.write(request_id, run.run_id)
+    rig.write("i1")
+    rig.state()
+    assert scans == [1]
+
+
+# --- 處理過的 ---
+
+def test_reused_id_is_blocked_not_hidden(rig):
+    run = rig.open_run()
+    rig.write("p7", run.run_id)
+    created = rig.agree("proposal", "p7", run.run_id)
+    rig.write("p7", run.run_id, brief="另一件事")
+    card = rig.proposals(run.run_id)["p7"]
+    assert (card["state"], card["blocked"], card["snapshot"]) == ("created", "id_reused", None)
+    assert card["result"] == asdict(created)
+
+
+def test_reuse_detected_after_worker_exit(rig):
+    run = rig.open_run()
+    rig.write("p7", run.run_id)
+    created = rig.agree("proposal", "p7", run.run_id)
+    rig.fakes[created.session_id].is_running = False
+    assert rig.run(run.run_id)["workers"] == []
+    rig.write("p7", run.run_id, brief="標題一樣，內容不同")
+    assert rig.proposals(run.run_id)["p7"]["blocked"] == "id_reused"
+    assert view.load_launch("proposal", run.run_id, "p7", ZH).blocked == "id_reused"
+
+
+def test_reuse_with_invisible_title_change_is_detected(rig):
+    """禁用字元在顯示前會被拿掉，摘要因此跟原本一樣；只比摘要會說成同一份。"""
+    run = rig.open_run()
+    rig.write("p7", run.run_id, title="改登入頁")
+    rig.agree("proposal", "p7", run.run_id)
+    rig.write("p7", run.run_id, title="改登\u200b入頁")
+    assert rig.proposals(run.run_id)["p7"]["blocked"] == "id_reused"
+    assert view.load_launch("proposal", run.run_id, "p7", ZH).blocked == "id_reused"
+
+
+def test_handled_file_being_rewritten_is_unreadable_not_reused(rig):
+    """寫到一半還看不出是不是同一份，不能先說編號被重用，也不能當成驗過。"""
+    run = rig.open_run()
+    path = rig.write("p7", run.run_id)
+    whole = path.read_bytes()
+    rig.agree("proposal", "p7", run.run_id)
+    path.write_bytes(whole[:-5])
+    for _ in range(2):
+        card = rig.proposals(run.run_id)["p7"]
+        assert (card["state"], card["blocked"]) == ("created", "unreadable")
+    path.write_bytes(whole)
+    assert rig.proposals(run.run_id)["p7"]["blocked"] is None
+
+
+def test_created_item_same_content_shows_result(rig):
+    run = rig.open_run()
+    rig.write("p1", run.run_id)
+    created = rig.agree("proposal", "p1", run.run_id)
+
+    def check(lang: str = ZH) -> None:
+        card = rig.proposals(run.run_id, lang)["p1"]
+        assert (card["state"], card["blocked"], card["title"]) == ("created", None, "標題 p1")
+        assert card["result"] == asdict(created) and card["result"]["outcome"] == "created"
+
+    check()
+    rig.write("p1", run.run_id, mtime=2_000_000_000)      # 相同內容重新寫入
+    check()
+    check()
+    check(EN)
+    rig.save_config(project_overrides={rig.path("app-a"): {"account": "home"}})
+    rig.write("p1", run.run_id, mtime=2_000_000_100)      # 逼它在新設定下重讀一次
+    check(EN)
+    rig.config_path.unlink()
+    rig.write("p1", run.run_id, mtime=2_000_000_200)
+    check()
+
+
+def test_card_of_deleted_proposal_disappears(rig):
+    run = rig.open_run()
+    path = rig.write("p1", run.run_id)
+    rig.agree("proposal", "p1", run.run_id)
+    path.unlink()
+    assert rig.proposals(run.run_id) == {}
+    assert len(rig.run(run.run_id)["workers"]) == 1
+
+
+def test_results_survive_unreadable_folder(rig):
+    """資料夾暫時讀不到，不等於處理過的紀錄不見了。"""
+    run = rig.open_run()
+    rig.write("p1", run.run_id)
+    rig.agree("proposal", "p1", run.run_id)
+    folder = rig.folder(run.run_id)
+    folder.rename(folder.with_name("moved"))
+    folder.symlink_to("moved")
+    seen = rig.run(run.run_id)["proposals"]
+    assert seen["status"] == "unreadable"
+    assert [(i["id"], i["state"]) for i in seen["items"]] == [("p1", "created")]
+
+
+@pytest.mark.parametrize("kind", ["proposal", "inbox"])
+def test_start_lost_stays_listed(rig, kind):
+    run = rig.open_run()
+    run_id = run.run_id if kind == "proposal" else None
+    path = rig.write("x1", run_id)
+    lost = rig.lose(kind, "x1", run_id or "")
+
+    def card() -> dict:
+        cards = rig.proposals(run_id) if run_id else rig.inbox()
+        assert "x1" in cards, "卡片不見了"
+        return cards["x1"]
+
+    for mtime in (None, 2_000_000_000):                   # 檔案沒動過、動過但內容相同
+        rig.write("x1", run_id, mtime=mtime)
+        for _ in range(2):
+            assert (card()["state"], card()["blocked"]) == ("pending", "start_lost")
+            assert card()["result"] == asdict(lost) and card()["title"] == "標題 x1"
+    assert view.load_launch(kind, run_id or "", "x1", ZH).blocked == "start_lost"
+    assert rig.state()["total_active"] == 1
+    rig.write("x1", run_id, brief="換了內容")
+    assert card()["blocked"] == "id_reused"
+    path.unlink()
+    assert (rig.proposals(run_id) if run_id else rig.inbox()) == {}
+
+
+@pytest.mark.parametrize("kind", ["proposal", "inbox"])
+def test_launch_finishing_midway_does_not_hide_the_card(rig, monkeypatch, kind):
+    """讀完登記表、還沒列檔時剛好開好一筆：這次照舊顯示成未處理，不能兩邊都沒有它。"""
+    run = rig.open_run()
+    run_id = run.run_id if kind == "proposal" else None
+    rig.write("x1", run_id)
+    real, pending = registry.settled, [1]
+
+    def settled(asked_kind, asked_run):
+        if asked_kind == kind and pending:
+            pending.pop()
+            rig.agree(kind, "x1", run_id or "")
+        return real(asked_kind, asked_run)
+
+    monkeypatch.setattr(registry, "settled", settled)
+    cards = rig.proposals(run_id) if run_id else rig.inbox()
+    assert pending == [] and "x1" in cards, "卡片不見了"
+    assert cards["x1"]["state"] == "pending"
+    assert (rig.proposals(run_id)["x1"]["state"] == "created") if run_id else (rig.inbox() == {})
+
+
+def test_total_active_is_not_clipped(rig):
+    """失聯的總調度也占名額，可能超過上限；照實回傳。"""
+    run = rig.open_run()
+    for number in range(limits.MAX_TOTAL + 1):
+        rig.write(f"i{number}")
+        rig.lose("inbox", f"i{number}")
+    assert rig.state()["total_active"] == limits.MAX_TOTAL + 1
+    assert rig.run(run.run_id)["active"] is True
+
+
+def test_rejected_result_is_shown_and_can_retry(rig):
+    run = rig.open_run()
+    rig.write("p1", run.run_id)
+    key = ("proposal", run.run_id, "p1")
+    registry.reject(key, "a-stale", "標題 p1", "stale")
+    card = rig.proposals(run.run_id)["p1"]
+    assert (card["state"], card["blocked"], card["result"]["code"]) == ("pending", None, "stale")
+
+
+# --- inbox ---
+
+def test_inbox_present_at_first_listing_is_maybe_processed(rig):
+    rig.write("old")
+    assert rig.inbox()["old"]["maybe_processed"] is True
+    rig.write("old", mtime=2_000_000_000)
+    assert rig.inbox()["old"]["maybe_processed"] is True
+    rig.write("old", brief="換了內容")
+    rig.write("new")
+    seen = rig.inbox()
+    assert seen["old"]["maybe_processed"] is True and seen["new"]["maybe_processed"] is False
+
+
+def test_inbox_unreadable_first_then_recovers(rig):
+    folder = rig.folder()
+    folder.write_text("這裡應該是資料夾", encoding="utf-8")
+    assert rig.state()["inbox"]["status"] == "unreadable"
+    folder.unlink()
+    rig.write("i1")
+    rig.write("i2")
+    assert [i["maybe_processed"] for i in rig.inbox().values()] == [True, True]
+    rig.write("i3")
+    assert {i: c["maybe_processed"] for i, c in rig.inbox().items()} == {"i1": True, "i2": True, "i3": False}
+
+
+def _handle_many(rig: Rig, count: int) -> None:
+    assert count > limits.INBOX_MAX
+    for number in range(count):
+        rig.write(f"old{number}", mtime=1_000_000_000 + number)
+        rig.agree("inbox", f"old{number}")
+
+
+def test_many_handled_inbox_files_do_not_hide_new_one(rig):
+    _handle_many(rig, 30)
+    rig.write("new", mtime=900_000_000)                   # 比處理過的都舊，排在最後
+    seen = rig.state()["inbox"]
+    assert [i["id"] for i in seen["items"]] == ["new"] and seen["truncated"] is False
+
+
+def test_rewritten_handled_files_do_not_hide_new_one(rig):
+    _handle_many(rig, 30)
+    for number in range(30):
+        rig.write(f"old{number}", mtime=2_000_000_000 + number)
+    rig.write("new", mtime=1_500_000_000)
+    polls = [set(rig.inbox()) for _ in range(4)]
+    assert polls[-1] == {"new"}, polls
+
+
+def test_handled_inbox_is_hidden_and_file_untouched(rig):
+    path = rig.write("i1")
+    before = (path.read_bytes(), path.stat().st_mtime_ns, path.stat().st_ino)
+    rig.agree("inbox", "i1")
+    assert rig.inbox() == {} and rig.inbox() == {}
+    assert (path.read_bytes(), path.stat().st_mtime_ns, path.stat().st_ino) == before
+    rig.write("i1", brief="另一件事")
+    card = rig.inbox()["i1"]
+    assert (card["state"], card["blocked"]) == ("created", "id_reused")
+
+
+# --- 為什麼不能同意 ---
+
+def _alias(rig: Rig, name: str) -> str:
+    alias = rig.tmp / f"alias-{name}"
+    alias.symlink_to(rig.path(name))
+    return str(alias)
+
+
+def _move_running_dispatcher(rig: Rig) -> str:
+    (rig.root / "hub").rename(rig.root / "hub-moved")
+    return rig.path("hub-moved")
+
+
+def _change_setting_by_hand(rig: Rig) -> str:
+    """執行中的總調度在 hub，設定檔被改成 app-b。"""
+    rig.save_config(dispatcher_project=rig.path("app-b"))
+    return rig.path("app-b")
+
+
+def _elsewhere(rig: Rig) -> str:
+    (rig.tmp / "elsewhere").mkdir()
+    return str(rig.tmp / "elsewhere")
+
+
+def _with_manual_project(rig: Rig, name: str = "manual", **entry) -> Path:
+    folder = rig.tmp / name
+    folder.mkdir()
+    rig.save_config(manual_projects=[{"path": str(folder), "account": "work"} | entry])
+    return folder
+
+
+def _deleted_manual_project(rig: Rig) -> str:
+    folder = _with_manual_project(rig)
+    folder.rmdir()
+    return str(folder)
+
+
+def _file_as_project(rig: Rig) -> str:
+    (rig.root / "note").write_text("x", encoding="utf-8")
+    return rig.path("note")
+
+
+def _two_rows(rig: Rig) -> None:
+    if not (rig.root / "APP-A").exists():
+        pytest.skip("這個磁碟分大小寫，同一個資料夾不會有兩種寫法")
+    rig.save_config(manual_projects=[{"path": rig.path("APP-A"), "account": "home"}])
+
+
+def _set_config_dir(rig: Rig, value) -> None:
+    rig.save_config(accounts={"work": {"config_dir": value, "label": ""}})
+
+
+# 每一項在總調度開好之後才動手；回傳值是提案要寫的專案，None＝app-a
+MUTATIONS = {
+    "unknown": _elsewhere,
+    "dispatcher_alias": lambda rig: _alias(rig, "hub"),
+    "no_account": lambda rig: rig.save_config(
+        roots=[{"path": str(rig.root), "default_account": "ghost"}]),
+    "empty_config_dir": lambda rig: _set_config_dir(rig, ""),
+    "no_config_file": lambda rig: rig.config_path.unlink(),
+    "config_dir_is_number": lambda rig: _set_config_dir(rig, 5),
+    "deleted_manual_project": _deleted_manual_project,
+    "path_is_file": _file_as_project,
+    "alias_rows_two_accounts": _two_rows,
+    "running_dispatcher_dir_moved": _move_running_dispatcher,
+    "setting_changed_by_hand": _change_setting_by_hand,
+    "at_in_run_dir": lambda rig: None,
+}
+
+
+@pytest.mark.parametrize("mutate,code", [
+    ("unknown", "project_unknown"), ("dispatcher_alias", "project_is_dispatcher"),
+    ("no_account", "account_unresolved"), ("empty_config_dir", "account_unresolved"),
+    ("no_config_file", "config_unreadable"), ("config_dir_is_number", "config_unreadable"),
+    ("deleted_manual_project", "project_missing"), ("path_is_file", "project_missing"),
+    ("alias_rows_two_accounts", "account_ambiguous"),
+    ("running_dispatcher_dir_moved", "project_is_dispatcher"),
+    ("setting_changed_by_hand", "project_is_dispatcher"),
+    ("at_in_run_dir", "path_unsupported")])
+def test_blocked_reasons(rig, monkeypatch, mutate, code):
+    if mutate == "at_in_run_dir":                         # 只有總調度的前言會寫出資料夾
+        rig.dispatch = rig.tmp / "dis@patch"
+        rig.dispatch.mkdir()
+        monkeypatch.setenv("FLEDGE_DISPATCH_DIR", str(rig.dispatch))
+        rig.write("x1")
+        card, loaded = rig.inbox()["x1"], view.load_launch("inbox", "", "x1", ZH)
+    else:
+        run = rig.open_run()
+        project = MUTATIONS[mutate](rig)
+        rig.write("x1", run.run_id, **({"project": project} if project else {}))
+        card, loaded = rig.proposals(run.run_id)["x1"], view.load_launch("proposal", run.run_id, "x1", ZH)
+    assert (card["blocked"], card["state"], card["snapshot"]) == (code, "pending", None)
+    assert (loaded.blocked, loaded.snapshot) == (code, None)
+    assert loaded.fingerprint == card["fingerprint"]
+
+
+@pytest.mark.parametrize("project", ["app-a", "./app-a", "~", "~nobody-here/app-a"])
+def test_non_absolute_project_is_missing(rig, monkeypatch, project):
+    """相對路徑不能拿 sidecar 的工作目錄去解析，即使那裡剛好有同名的專案。"""
+    monkeypatch.chdir(rig.root)
+    run = rig.open_run()
+    rig.write("p1", run.run_id, project=project)
+    assert rig.proposals(run.run_id)["p1"]["blocked"] == "project_missing"
+
+
+@pytest.mark.parametrize("changes", [
+    {"accounts": {"work": {"config_dir": "~nobody-here/claude", "label": ""}}},
+    {"accounts": {"work": 5}},
+    {"project_overrides": {"PROJECT": {"account": ["work"]}}},
+    {"manual_projects": 5},
+], ids=["unknown-home", "account-not-object", "account-is-list", "manual-not-list"])
+def test_malformed_config_never_breaks_state(rig, changes):
+    run = rig.open_run()
+    rig.write("p1", run.run_id)
+    rig.write("i1")
+    text = json.dumps(rig.config | changes).replace("PROJECT", rig.path("app-a"))
+    rig.config_path.write_text(text, encoding="utf-8")
+    assert rig.proposals(run.run_id)["p1"]["blocked"] == "config_unreadable"
+    assert rig.state()["inbox"]["status"] == "ok"
+
+
+def test_malformed_other_project_does_not_block(rig):
+    """別的專案路徑寫壞了，跟這一筆無關。"""
+    rig.save_config(manual_projects=[{"path": "/bad\0path", "account": "work"}])
+    run = rig.open_run()
+    rig.write("p1", run.run_id)
+    assert rig.proposals(run.run_id)["p1"]["blocked"] is None
+
+
+def test_lone_surrogate_never_breaks_state(rig):
+    """不成對的半個字元可以用 JSON 跳脫寫進檔案，直接編成 UTF-8 會變成 500。"""
+    run = rig.open_run()
+    bad = "壞\ud800字"
+    rig.write("brief", run.run_id, brief=bad)
+    rig.write("title", run.run_id, title=bad)
+    rig.write("project", run.run_id, project=f"/{bad}")
+    rig.write("inbox", brief=bad)
+    cards = rig.proposals(run.run_id)
+    assert {i: c["blocked"] for i, c in cards.items()} == {
+        "brief": "brief_has_control", "title": "title_invalid", "project": "project_missing"}
+    assert cards["title"]["title"] == "壞字"
+    assert rig.inbox()["inbox"]["blocked"] == "brief_has_control"
+
+    rig.write("good", run.run_id)                         # 設定檔裡的帳號代號也可能帶著
+    rig.save_config(accounts={bad: rig.config["accounts"]["work"]},
+                    roots=[{"path": str(rig.root), "default_account": bad}])
+    assert rig.proposals(run.run_id)["good"]["snapshot"]["account"] == bad
+
+
+@pytest.mark.parametrize("has_override", [False, True], ids=["plain", "override"])
+@pytest.mark.parametrize("in_root", [True, False], ids=["root-and-manual", "manual-only"])
+def test_account_equals_sidebar_account(rig, in_root, has_override):
+    project = rig.path("app-a") if in_root else str(_with_manual_project(rig))
+    rig.save_config(
+        manual_projects=[{"path": project, "account": "home"}],
+        accounts=rig.config["accounts"] | {"third": {"config_dir": "/third", "label": ""}},
+        project_overrides={project: {"account": "third"}} if has_override else {})
+    run = rig.open_run()
+    rig.write("p1", run.run_id, project=project)
+    sidebar = {p["path"]: p["account"] for p in rig.client.get("/api/projects").json()["projects"]}
+    snap = rig.proposals(run.run_id)["p1"]["snapshot"]
+    assert snap["account"] == sidebar[project] == (
+        "third" if has_override else "work" if in_root else "home")
+    assert snap["config_dir"] == rig.config["accounts"][snap["account"]]["config_dir"]
+
+
+def test_unreadable_differs_from_absent(rig):
+    run = rig.open_run()
+    folder = rig.folder(run.run_id)
+    assert rig.run(run.run_id)["proposals"]["status"] == "ok"
+    folder.rmdir()
+    assert rig.run(run.run_id)["proposals"]["status"] == "absent"
+    (rig.tmp / "real").mkdir()
+    folder.symlink_to(rig.tmp / "real")
+    assert rig.run(run.run_id)["proposals"]["status"] == "unreadable"
+
+
+def test_skipped_files_are_counted(rig):
+    run = rig.open_run()
+    (rig.folder(run.run_id) / "Bad Name.json").write_text("{}", encoding="utf-8")
+    assert rig.run(run.run_id)["proposals"]["skipped"] == 1
+
+
+# --- 重算單一請求（票 69 會用）---
+
+def test_resolve_project_uses_the_sidebar_row(rig):
+    """請求裡寫的是連結，回的是側欄上那一列的路徑：分頁要開在跟平常點開時一樣的地方。"""
+    config = AppConfig.load_existing()
+    found = view.resolve_project(config, _alias(rig, "app-a"))
+    assert found == view.ResolvedProject(
+        path=rig.path("app-a"), identity=dir_identity(rig.path("app-a")), account="work",
+        config_dir=str(rig.tmp / "claude-work"))
+    assert view.resolve_project(config, _elsewhere(rig)) == "project_unknown"
+
+
+@pytest.mark.parametrize("kind", ["proposal", "inbox", "manual"])
+def test_consented_card_still_matches_after_creation(rig, kind):
+    """連按兩下：第二次要由登記表回「處理過了」，不能因為預先配的編號換新就變成「內容變了」。"""
+    run = rig.open_run()
+    run_id = run.run_id if kind == "proposal" else ""
+    if kind != "manual":
+        rig.write("x1", run_id or None)
+    before = view.load_launch(kind, run_id, "x1", ZH)
+    rig.agree(kind, "x1", run_id)
+    after = view.load_launch(kind, run_id, "x1", ZH)
+    assert (after.blocked, after.fingerprint) == (None, before.fingerprint)
+    again = registry.launch(after.key, "second", after.snapshot, after.title, after.digest, after.stamp,
+                            lambda *_: pytest.fail("不能再開一次"))
+    assert again.code == "already_handled"
+
+
+def test_load_launch_matches_the_card(rig):
+    run = rig.open_run()
+    path = rig.write("p1", run.run_id)
+    rig.write("i1")
+    for kind, run_id, card in (("proposal", run.run_id, rig.proposals(run.run_id)["p1"]),
+                               ("inbox", "", rig.inbox()["i1"])):
+        loaded = view.load_launch(kind, run_id, card["id"], ZH)
+        assert loaded.key == (kind, run_id, card["id"]) and loaded.title == card["title"]
+        assert loaded.fingerprint == card["fingerprint"]
+        assert loaded.snapshot.message == card["snapshot"]["preamble"] + card["snapshot"]["brief"]
+        assert loaded.stamp is not None
+    assert view.load_launch("proposal", run.run_id, "p1", ZH).stamp[1] == path.stat().st_ino
+    path.unlink()
+    assert view.load_launch("proposal", run.run_id, "p1", ZH) is None
+    assert view.load_launch("inbox", "", "never", ZH) is None
+
+
+def test_load_launch_manual_has_no_handoff(rig):
+    loaded = view.load_launch("manual", "", "m9", ZH)
+    assert loaded.key == ("manual", "", "m9") and loaded.stamp is None and loaded.title == ""
+    assert loaded.snapshot.role == "dispatcher" and loaded.snapshot.brief == ""
+    assert "交接內容 ---" not in loaded.snapshot.message
+
+
+def test_proposal_of_unknown_run_is_ended(rig):
+    """上一次啟動留下的資料夾：這次沒有這一輪。"""
+    rig.write("p1", "leftover")
+    assert view.load_launch("proposal", "leftover", "p1", ZH).blocked == "run_ended"
+
+
+# --- 結束一輪 ---
+
+def test_ended_run_blocks_all_proposals(rig):
+    run = rig.open_run()
+    for request_id in ("p1", "p2", "p3"):
+        rig.write(request_id, run.run_id)
+    rig.write("bad", run.run_id, title="")
+    created = rig.agree("proposal", "p1", run.run_id)
+    assert rig.end(run.run_id).status_code == 200
+    seen = rig.run(run.run_id)
+    assert (seen["active"], seen["ended_reason"]) == (False, "closed")
+    blocked = {i["id"]: i["blocked"] for i in seen["proposals"]["items"]}
+    assert blocked == {"p1": None, "p2": "run_ended", "p3": "run_ended", "bad": "run_ended"}
+    assert [w["session_id"] for w in seen["workers"]] == [created.session_id]     # 工作不受影響
+
+
+def test_end_run_is_idempotent_and_confirms(rig):
+    run = rig.open_run()
+    for _ in range(2):
+        response = rig.end(run.run_id)
+        assert response.status_code == 200
+        assert response.json() == {"boot_id": registry.boot_id, "run_id": run.run_id, "ended": True}
+    response = rig.end("nope")
+    assert response.status_code == 404
+    assert response.json() == {"boot_id": registry.boot_id, "error": "not_found"}
+
+
+def test_end_run_responds_before_process_exits(rig):
+    run = rig.open_run(spawn=rig.start(IGNORES_HANGUP))
+    [session] = rig.real
+    request, sent = rig.end_timed(run.run_id)
+    assert sent.wait(1), "回應要等程序結束"
+    assert session.alive()                                # 不理 SIGHUP，還要 1.5 秒才會被強制結束
+    assert request.result(10).json()["ended"] is True
+    assert not session.alive() and rig.bridge.live_ids() == set()
+    assert rig.events(run.session_id) == ["open", "close"]
+
+
+def _failing_close(rig: Rig, monkeypatch, result: bool | Exception = False) -> list[str]:
+    """bridge 一直關不掉；回被要求關閉的 session。"""
+    asked: list[str] = []
+
+    def close(session_id: str) -> bool:
+        asked.append(session_id)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    monkeypatch.setattr(rig.bridge, "close_session", close)
+    monkeypatch.setattr(sr, "_CLOSE_RETRY_SECONDS", 0.25)
+    return asked
+
+
+def test_failed_background_close_is_tried_again(rig, monkeypatch):
+    run = rig.open_run()
+    asked = _failing_close(rig, monkeypatch)
+    assert rig.end(run.run_id).status_code == 200
+    first = len(asked)
+    assert first > 1 and set(asked) == {run.session_id}   # 一次請求裡就會重試
+    assert rig.end(run.run_id).json()["ended"] is True
+    assert len(asked) > first
+
+
+def test_background_close_error_is_logged(rig, monkeypatch, caplog):
+    run = rig.open_run()
+    _failing_close(rig, monkeypatch, RuntimeError("boom"))
+    with caplog.at_level(logging.WARNING, logger="fledge_sidecar.routes.dispatch"):
+        assert rig.end(run.run_id).json()["ended"] is True
+    records = [r for r in caplog.records if r.name == "fledge_sidecar.routes.dispatch"]
+    assert len(records) == 1
+    assert run.run_id in records[0].getMessage() and records[0].exc_info is not None
+
+
+def test_end_run_returns_while_a_launch_is_stuck(rig):
+    run = rig.open_run()
+    rig.write("i1")
+    is_stuck, go = threading.Event(), threading.Event()
+
+    def slow(_snap, session_id, gate):
+        is_stuck.set()
+        assert go.wait(10)
+        return gate(lambda: rig.fake(session_id))
+
+    launching = Background(lambda: rig.agree("inbox", "i1", spawn=slow))
+    try:
+        assert is_stuck.wait(5)
+        request, _ = rig.end_timed(run.run_id)
+        assert request.result(1).json()["ended"] is True  # 連背景關閉都不等那一筆
+        assert not launching.done.is_set()
+    finally:
+        go.set()
+    assert launching.result().outcome == "created"
+
+
+def test_ended_dispatcher_still_alive_is_manageable(rig, monkeypatch):
+    run = rig.open_run()
+    asked = _failing_close(rig, monkeypatch)
+    rig.end(run.run_id)
+    seen = rig.run(run.run_id)
+    assert (seen["active"], seen["dispatcher"]["alive"]) == (False, True)
+    assert seen["dispatcher"]["session_id"] == run.session_id
+    for path in (rig.path("app-a"), ""):
+        response = rig.set_dispatcher(path)
+        assert (response.status_code, response.json()) == (409, {"error": "dispatch_in_use"})
+    before = len(asked)
+    assert rig.end(run.run_id).json()["ended"] is True and len(asked) > before
+    assert rig.run(run.run_id)["active"] is False
+
+    rig.fakes[run.session_id].is_running = False          # 終於結束
+    assert rig.run(run.run_id)["dispatcher"]["alive"] is False
+    assert rig.set_dispatcher(rig.path("app-a")).status_code == 200
+
+
+def test_boot_id_mismatch_is_409(rig):
+    run = rig.open_run()
+    response = rig.end(run.run_id, boot_id="another-boot")
+    assert response.status_code == 409
+    assert response.json() == {"boot_id": registry.boot_id, "error": "boot_changed"}
+    assert rig.run(run.run_id)["active"] is True
+
+
+# --- 沒有人在看的時候 ---
+
+def test_dead_unmounted_worker_is_reaped(rig, monkeypatch):
+    monkeypatch.setattr(pty_bridge, "_UNATTENDED_SECONDS", 0)
+    run = rig.open_run()
+    rig.write("p1", run.run_id)
+    # 有輸出沒被讀走的程序，作業系統會一直說它還活著：狀態端點要自己把輸出讀掉
+    worker = rig.agree("proposal", "p1", run.run_id, spawn=rig.start("echo 做完了\n"))
+    assert worker.outcome == "created" and rig.bridge.live_ids() == {worker.session_id}
+    _until(lambda: rig.run(run.run_id)["workers"] == [], what="工作從清單消失")
+    assert rig.bridge.live_ids() == set()
+    assert rig.events(worker.session_id) == ["open", "close"]
+    assert rig.proposals(run.run_id)["p1"]["result"]["outcome"] == "created"
+
+
+def test_state_reaps_and_drains_every_time(rig, monkeypatch):
+    called: list[str] = []
+    for name in ("reap_pending", "drain_unattended"):
+        monkeypatch.setattr(rig.bridge, name, lambda _name=name: called.append(_name))
+    rig.state()
+    rig.save_config(dispatcher_project="")
+    rig.state()
+    assert sorted(called) == ["drain_unattended"] * 2 + ["reap_pending"] * 2
+
+
+def test_one_failed_cleanup_does_not_skip_the_rest(rig, monkeypatch):
+    """每個只交出一次：前面那個出錯就停的話，後面的再也沒有人收。"""
+    runs = [rig.open_run(f"m{number}") for number in range(3)]
+    asked: list[str] = []
+    locks_held: list[bool] = []          # 只記下來：在這裡斷言會被端點當成關閉失敗接走
+
+    def close(session_id: str) -> bool:
+        asked.append(session_id)
+        locks_held.append(registry._lock.locked() or registry._gate.locked())
+        if len(asked) == 1:
+            raise RuntimeError("boom")
+        return True
+
+    monkeypatch.setattr(rig.bridge, "close_session", close)
+    for fake in rig.fakes.values():
+        fake.is_running = False
+    rig.state()
+    assert asked == [run.session_id for run in runs]
+    assert locks_held == [False] * 3
+
+
+# --- 不送任何輸入、都要認證 ---
+
+def _dispatch_routes() -> set[tuple[str, str]]:
+    return {(method, route.path) for route in dispatch_routes.router.routes for method in route.methods}
+
+
+def test_dispatch_code_never_writes_pty(rig, monkeypatch):
+    written: list = []
+
+    def refuse(_self, *args):
+        written.append(args)             # 拋的錯可能被接走，所以也記下來
+        raise AssertionError("調度不得寫終端機")
+
+    monkeypatch.setattr(PtyBridge, "write", refuse)
+    run = rig.open_run(spawn=rig.start("cat\n"))
+    rig.write("p1", run.run_id)
+    rig.agree("proposal", "p1", run.run_id, spawn=rig.start("cat\n"))
+    rig.write("p2", run.run_id)
+    rig.write("i1")
+    rig.state()
+    assert rig.end(run.run_id).status_code == 200
+    rig.state()
+    assert written == []
+    # 加了端點就要一起跑過
+    assert _dispatch_routes() == {
+        ("GET", "/api/dispatch/state"), ("POST", "/api/dispatch/runs/{run_id}/end")}
+
+    sources = [*Path(view.__file__).parent.glob("*.py"), Path(dispatch_routes.__file__)]
+    assert len(sources) >= 7
+    for source in sources:
+        names = {node.attr if isinstance(node, ast.Attribute) else node.id
+                 for node in ast.walk(ast.parse(source.read_text(encoding="utf-8")))
+                 if isinstance(node, (ast.Attribute, ast.Name))}
+        assert not names & {"write", "write_all", "_tracked_input"}, source.name
+
+
+def test_all_routes_require_token(rig, monkeypatch):
+    monkeypatch.delenv("FLEDGE_TEST_UNAUTH")
+    monkeypatch.setenv("FLEDGE_TOKEN", "secret")
+    routes = _dispatch_routes() | {("PUT", "/api/config/dispatcher-project")}
+    assert len(routes) >= 3
+    for method, path in routes:
+        url = path.replace("{run_id}", "r1")
+        assert rig.client.request(method, url).status_code == 401, (method, path)
+        allowed = rig.client.request(method, url, headers={"X-Fledge-Token": "secret"})
+        assert allowed.status_code == 422, (method, path)      # 過了認證，缺參數
