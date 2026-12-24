@@ -1246,6 +1246,61 @@ def test_redraw_nudges_rows_and_puts_them_back(rig, sizes, rows, nudged):
     assert session.pty.getwinsize() == (rows, 120)
 
 
+@pytest.fixture
+def pauses(monkeypatch):
+    """重畫停在「縮了、還沒放回」的那一刻。`reached` 每停一次放一張票，`resume` 收一張票才往下走。"""
+    reached, resume = threading.Semaphore(0), [threading.Event(), threading.Event()]
+    turn = iter(resume)
+
+    class _Time:
+        @staticmethod
+        def sleep(_seconds):
+            mine = next(turn)
+            reached.release()
+            assert mine.wait(10)
+
+    monkeypatch.setattr(dispatch_routes, "time", _Time)
+    yield reached, resume
+    for event in resume:
+        event.set()
+
+
+def _resize(rig, session_id: str, rows: int, cols: int):
+    return rig.client.post(f"/api/sessions/{session_id}/resize", json={"rows": rows, "cols": cols})
+
+
+# (39, 120) 剛好是暫時縮成的大小；(40, 120) 剛好是重畫要放回的大小
+@pytest.mark.parametrize("newer", [(55, 90), (39, 120), (40, 120)], ids=["other", "nudged", "same"])
+def test_redraw_never_overrides_a_newer_size(rig, sizes, pauses, newer):
+    reached, resume = pauses
+    run = rig.open_run(spawn=rig.start("cat\n"))
+    [session] = rig.real
+    sizes.clear()
+    old = Background(lambda: rig.redraw(run.session_id, 40, 120))
+    assert reached.acquire(timeout=5)
+    assert session.pty.getwinsize() == (39, 120)
+    assert _resize(rig, run.session_id, *newer).status_code == 200
+    resume[0].set()
+    assert old.result(5).status_code == 200
+    assert session.pty.getwinsize() == newer
+    assert [(r, c) for r, c, _ in sizes] == [(39, 120), newer]     # 舊的沒有再改一次
+
+
+@pytest.mark.parametrize("first_back", [0, 1], ids=["older-first", "newer-first"])
+def test_overlapping_redraws_end_at_the_later_size(rig, sizes, pauses, first_back):
+    reached, resume = pauses
+    run = rig.open_run(spawn=rig.start("cat\n"))
+    [session] = rig.real
+    redraws = []
+    for rows, cols in ((40, 120), (55, 90)):
+        redraws.append(Background(lambda rows=rows, cols=cols: rig.redraw(run.session_id, rows, cols)))
+        assert reached.acquire(timeout=5)
+    for index in (first_back, 1 - first_back):
+        resume[index].set()
+        assert redraws[index].result(5).status_code == 200
+    assert session.pty.getwinsize() == (55, 90)
+
+
 def test_redraw_works_for_workers(rig, sizes):
     run = rig.open_run()
     rig.write("p1", run.run_id)
@@ -1276,7 +1331,7 @@ def test_redraw_checks_boot_id_and_size(rig, sizes):
     assert (stale.status_code, stale.json()) == (
         409, {"boot_id": registry.boot_id, "error": "boot_changed"})
     for rows, cols in ((0, 80), (24, 0), (-1, 80), (2001, 80), (24, 2001)):
-        assert rig.redraw(run.session_id, rows, cols).status_code == 422, (rows, cols)
+        _assert_invalid(rig.redraw(run.session_id, rows, cols))
     assert sizes == []
     assert rig.redraw(run.session_id, 2000, 2000).status_code == 200
 
@@ -1292,6 +1347,38 @@ def test_redraw_while_closing_is_skipped_without_error(rig, sizes):
     assert session._control.release_if_alive()
     assert rig.redraw(run.session_id).status_code == 200
     assert [r for r, _, _ in sizes] == [39, 40]
+
+
+# --- 參數不對 ---
+
+def _assert_invalid(response) -> None:
+    """跟其他錯誤同一個形狀，而且不把送來的內容照樣送回去。"""
+    assert (response.status_code, response.json()) == (
+        422, {"boot_id": registry.boot_id, "error": "invalid_request"})
+
+
+def test_invalid_requests_say_which_boot(rig):
+    run = rig.open_run()
+    end, redraw = f"/api/dispatch/runs/{run.run_id}/end", f"/api/dispatch/sessions/{run.session_id}/redraw"
+    boot = {"boot_id": registry.boot_id}
+    _assert_invalid(rig.client.get("/api/dispatch/state"))
+    _assert_invalid(rig.client.get("/api/dispatch/state", params={"lang": "SECRET"}))
+    for url in (end, redraw):
+        _assert_invalid(rig.client.post(url))
+        _assert_invalid(rig.client.post(url, content=b"{SECRET", headers={"Content-Type": "application/json"}))
+        _assert_invalid(rig.client.post(url, json={"boot_id": 1, "rows": 24, "cols": 80}))
+        _assert_invalid(rig.client.post(url, json=boot | {"rows": 24, "cols": 80, "extra": "SECRET"}))
+    _assert_invalid(rig.client.post(redraw, json=boot | {"rows": "SECRET", "cols": 80}))
+    assert rig.run(run.run_id)["active"] is True
+
+
+def test_other_routes_keep_their_own_invalid_response(rig):
+    for response in (rig.client.put("/api/config/dispatcher-project", json={}),
+                     rig.client.post("/api/sessions/s1/resize", json={"rows": "x", "cols": 1}),
+                     rig.client.post("/api/sessions", json={})):
+        assert response.status_code == 422
+        assert set(response.json()) == {"detail"}
+        assert {"loc", "msg", "type"} <= set(response.json()["detail"][0])
 
 
 # --- 不送任何輸入、都要認證 ---

@@ -431,9 +431,11 @@ describe.each([
     expect(status()).toBe("offline");
     await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
     await open();
+    act(() => flushRaf());
+    await settle();
     expect(status()).toBe("ready");
     expect(sockets).toHaveLength(2);
-    expect(posts()).toEqual([resizePost(40, 120)]);
+    expect(posts()).toEqual([resizePost(40, 120)]);           // 只有掛上時那一次
     expect(writes()).toEqual(['write ""']);                   // 斷線時放掉燈號接管用的空寫入
     for (let i = 0; i < MAX_RECONNECT_ATTEMPTS; i++) {
       await drop();
@@ -637,16 +639,95 @@ describe("調度分頁", () => {
     expect(posts().slice(2)).toEqual([redrawPost(40, 120), resizePost(40, 120)]);
   });
 
-  it("畫好之後斷線再連上：跟一般分頁一樣，不再寫入序列、不再重畫", async () => {
-    await mount(true);
+  // 請求回來只代表大小改過了，不代表程式畫的東西都收到了；斷線那一刻還在路上的也可能丟掉
+  it.each([
+    ["重新掛上的", true],
+    ["全新開的", false],
+  ])("閒置時斷線，自動重連後重畫一次、補送一次大小：%s", async (_name, reattached) => {
+    await mount(reattached);
     await open();
     await settle();
     h.events.length = 0;
     await drop();
     await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(posts()).toEqual([]);                               // 還沒連上
     await open();
     await settle();
-    expect(h.events).toEqual(['write ""', WS]);
+    await refocus();
+    expect(h.events).toEqual(['write ""', WS, redrawPost(40, 120), resizePost(40, 120)]);   // 不再寫入序列
+  });
+
+  it("重畫回來了、補送大小還沒回來時斷線：重連後重畫一次、補送一次", async () => {
+    const release = hold("resize");
+    await mount(true);
+    await open();
+    await settle();
+    expect(posts()).toEqual([redrawPost(40, 120), resizePost(40, 120)]);
+    await drop();
+    await release();
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(posts()).toHaveLength(2);
+    await open();
+    await settle();
+    expect(posts().slice(2)).toEqual([redrawPost(40, 120), resizePost(40, 120)]);
+  });
+
+  it("連續斷線兩次才連上、期間改了大小也叫過重畫：只重畫一次，用最新的大小", async () => {
+    await mount(false);
+    await open();
+    await settle();
+    h.events.length = 0;
+    await drop();
+    await resizeTo(41, 121);
+    getTerminal("t1")!.redraw!();
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    await drop();                                              // 這次連都沒連上
+    await resizeTo(50, 130);
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+    expect(posts()).toEqual([]);
+    await open();
+    await settle();
+    expect(posts()).toEqual([redrawPost(50, 130), resizePost(50, 130)]);
+  });
+
+  it("重畫進行中一再斷線：每次連上只補一次，不累積", async () => {
+    const release = hold("redraw");
+    await mount(true);
+    await open();
+    for (let i = 0; i < 2; i++) {                              // 重畫一直沒回來，連上又斷
+      await drop();
+      await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+      await open();
+    }
+    expect(posts()).toEqual([redrawPost(40, 120)]);
+    await release();
+    expect(posts()).toEqual([
+      redrawPost(40, 120), resizePost(40, 120), redrawPost(40, 120), resizePost(40, 120)]);
+  });
+
+  it("重連時分頁藏著、從沒量到過大小：第一次看得見才重畫，只有一次", async () => {
+    visible = false;
+    const ui = await mount(false, { isActive: false });
+    await open();
+    await drop();
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    await open();
+    await settle();
+    expect(posts()).toEqual([]);
+    visible = true;
+    ui.rerender(element(false));
+    act(() => flushRaf());
+    await settle();
+    expect(posts()).toEqual([redrawPost(40, 120), resizePost(40, 120)]);
+  });
+
+  it("全新開的分頁第一次就沒連上、之後才連上：不算重連，不重畫", async () => {
+    await mount(false);
+    await drop();
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    await open();
+    await settle();
+    expect(posts()).toEqual([resizePost(40, 120)]);
   });
 
   it("不是重新掛上的調度分頁：直接連線、回報大小，不寫入序列、不重畫", async () => {

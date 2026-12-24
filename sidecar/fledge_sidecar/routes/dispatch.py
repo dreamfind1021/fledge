@@ -9,10 +9,13 @@ import json
 import logging
 import threading
 import time
+from collections.abc import Callable
 from typing import Any
 
-from fastapi import APIRouter, BackgroundTasks
+from fastapi import APIRouter, BackgroundTasks, Request, Response
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field
 
 from fledge_sidecar.dispatch import view
@@ -22,7 +25,27 @@ from fledge_sidecar.routes import sessions
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/dispatch")
+
+def _error(status: int, code: str) -> JSONResponse:
+    return JSONResponse(status_code=status, content={"boot_id": registry.boot_id, "error": code})
+
+
+class _DispatchRoute(APIRoute):
+    """參數不對時也回同一個形狀，帶 `boot_id`，而且不把送來的內容照樣送回去。只影響這個 router。"""
+
+    def get_route_handler(self) -> Callable[[Request], Any]:
+        handle = super().get_route_handler()
+
+        async def handle_or_reject(request: Request) -> Response:
+            try:
+                return await handle(request)
+            except RequestValidationError:
+                return _error(422, "invalid_request")
+
+        return handle_or_reject
+
+
+router = APIRouter(prefix="/api/dispatch", route_class=_DispatchRoute)
 
 _state_turn = threading.Lock()       # 正在讀狀態的人握著
 
@@ -45,10 +68,6 @@ class BootBody(BaseModel):
 class RedrawBody(BootBody):
     rows: int = Field(ge=1, le=_MAX_TERMINAL_SIDE)
     cols: int = Field(ge=1, le=_MAX_TERMINAL_SIDE)
-
-
-def _error(status: int, code: str) -> JSONResponse:
-    return JSONResponse(status_code=status, content={"boot_id": registry.boot_id, "error": code})
 
 
 # 以下用到的 bridge 每次都從 `sessions` 重新取：測試會換掉它
@@ -108,13 +127,14 @@ def _close_dispatcher(run_id: str) -> None:
 def redraw_session(session_id: str, body: RedrawBody) -> JSONResponse:
     """讓程式重畫整個畫面：改一下終端機大小再放回。不送任何輸入。
 
-    兩次改大小要在同一個請求裡：分成兩個的話，到達的順序不一定。關閉進行中改大小會被略過，不算錯。"""
+    兩次改大小要在同一個請求裡：分成兩個的話，到達的順序不一定。關閉進行中改大小會被略過，不算錯。
+    停的那段時間裡有人改了大小（另一個請求、另一次重畫），就不放回：較新的那次才是對的。"""
     if body.boot_id != registry.boot_id:
         return _error(409, "boot_changed")
     if not (sessions._is_tracked(session_id) and sessions._bridge.is_alive(session_id)):
         return _error(404, "not_found")
     nudged = body.rows - 1 if body.rows > 1 else body.rows + 1      # 不能縮成 0 列
-    sessions._bridge.setwinsize(session_id, nudged, body.cols)
+    version = sessions._bridge.setwinsize(session_id, nudged, body.cols)
     time.sleep(_REDRAW_PAUSE_SECONDS)
-    sessions._bridge.setwinsize(session_id, body.rows, body.cols)
+    sessions._bridge.setwinsize(session_id, body.rows, body.cols, if_version=version)
     return JSONResponse({"boot_id": registry.boot_id})

@@ -1,6 +1,7 @@
 import contextlib
 import errno
 import fcntl
+import functools
 import gc
 import hashlib
 import os
@@ -1424,6 +1425,75 @@ def test_create_after_close_all_snapshot(rig, monkeypatch):
     assert rig.closed == [session.session_id]
 
 
+def test_resize_with_version_yields_to_newer_size(rig):
+    session = rig.start_behaviour("plain")
+    resize = functools.partial(rig.bridge.setwinsize, session.session_id)
+    first = resize(39, 120)
+    assert resize(40, 120, if_version=first) == first + 1
+    assert session.pty.getwinsize() == (40, 120)
+    newest = resize(40, 120)                     # 大小一樣也算一次較新的
+    assert newest == first + 2
+    assert resize(50, 132, if_version=first) == newest
+    assert session.pty.getwinsize() == (40, 120)
+    assert resize(50, 132) == newest + 1         # 沒帶版本的一律照做
+    assert session.pty.getwinsize() == (50, 132)
+    rig.bridge.close_session(session.session_id)
+
+
+def test_skipped_or_failed_resize_is_not_a_newer_one(rig, monkeypatch):
+    session = rig.start_behaviour("plain")
+    resize = functools.partial(rig.bridge.setwinsize, session.session_id)
+    version = resize(40, 120)
+    assert session._control.claim_close()        # 正在關閉：略過，不算錯
+    assert resize(50, 132) == version
+    assert session.pty.getwinsize() == (40, 120)
+    assert session._control.release_if_alive()
+
+    def broken(rows, cols):
+        raise OSError(errno.EIO, "x")
+    with monkeypatch.context() as m:
+        m.setattr(session.pty, "setwinsize", broken, raising=False)
+        assert resize(50, 132) == version
+    assert resize(33, 100, if_version=version) == version + 1
+    assert rig.bridge.close_session(session.session_id) is True
+    assert resize(50, 132) is None               # 已經不在了
+
+
+def test_checking_version_and_resizing_are_one_step(rig):
+    """比完版本、還沒改之前讓較新的插進來的話，舊的就會蓋掉它。"""
+    session = rig.start_behaviour("plain")
+    resize = functools.partial(rig.bridge.setwinsize, session.session_id)
+    version = resize(39, 120)
+    entered, release, held = threading.Event(), threading.Event(), []
+    control, real = session._control, session.pty.setwinsize
+
+    def slow(rows, cols):
+        # 已經取得 fd，除了大小鎖沒有握著別的
+        held.append((control._fd_users >= 1, control._size_lock.locked(),
+                     control._state_lock.locked(), rig.bridge._lock.locked()))
+        entered.set()
+        assert release.wait(10)
+        real(rows, cols)
+
+    session.pty.setwinsize = slow
+    try:
+        newer, _ = _spawned_thread(resize, 55, 90)
+        assert entered.wait(5)
+        older, _ = _spawned_thread(functools.partial(resize, if_version=version), 40, 120)
+        _until(lambda: control._fd_users == 2, what="舊的也走到要拿大小鎖的地方")
+        older.join(0.2)
+        assert older.is_alive()                  # 等較新的改完
+    finally:
+        release.set()
+    newer.join(5)
+    older.join(5)
+    assert not newer.is_alive() and not older.is_alive()
+    del session.pty.setwinsize
+    assert session.pty.getwinsize() == (55, 90)
+    assert held == [(True, True, False, False)]
+    rig.bridge.close_session(session.session_id)
+
+
 def test_closed_session_never_touches_reused_fd(rig, monkeypatch):
     old = rig.start_behaviour("plain")
     new = rig.start("stty raw -echo; echo READY; exec cat", tracked=False)
@@ -1694,6 +1764,7 @@ def test_untracked_session_behaviour_unchanged(monkeypatch):
     class _Pty:
         fd = readable
         answer: object = True
+        size_error: object = None
 
         def read(self, size):
             calls.append(f"read:{size}")
@@ -1704,6 +1775,8 @@ def test_untracked_session_behaviour_unchanged(monkeypatch):
 
         def setwinsize(self, rows, cols):
             calls.append(f"setwinsize:{rows}x{cols}")
+            if isinstance(self.size_error, Exception):
+                raise self.size_error
 
         def isalive(self):
             calls.append("isalive")
@@ -1741,6 +1814,17 @@ def test_untracked_session_behaviour_unchanged(monkeypatch):
     bridge.write("s", b"in")
     bridge.setwinsize("s", 3, 4)
     assert calls == ["read:10", "write:b'in'", "setwinsize:3x4"]
+
+    # 改大小：同樣的大小也照送，一次呼叫送一次；這兩種錯誤吞掉，其他的往外拋；沒有版本可以回
+    calls.clear()
+    assert [bridge.setwinsize("s", 3, 4), bridge.setwinsize("s", 3, 4)] == [None, None]
+    for error in (OSError("壞了"), ValueError("壞了")):
+        pty.size_error = error
+        assert bridge.setwinsize("s", 5, 6) is None
+    pty.size_error = KeyError("別的錯")
+    with pytest.raises(KeyError):
+        bridge.setwinsize("s", 7, 8)
+    assert calls == ["setwinsize:3x4"] * 2 + ["setwinsize:5x6"] * 2 + ["setwinsize:7x8"]
 
     # 關不掉而且還活著：留著、不收尾；結束後再關：收尾恰一次
     pty.answer = True

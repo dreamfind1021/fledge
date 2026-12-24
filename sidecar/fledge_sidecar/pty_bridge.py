@@ -78,6 +78,8 @@ class _TrackedControl:
     - `_read_right`：讀取權，同一時間只有一個讀取者。
     - `_write_turn`：一次寫入分成好幾段時，不讓兩次寫入交錯。
     - `_idle`：清除＝有人握著關閉權。
+    - `_size_lock`：改大小與大小版本。葉節點，排在所有鎖的最後：先取得 fd 才拿它，握著時不得再取任何鎖，
+      也不得等待；拿它的人不得握著 `_state_lock`（放開 fd 時要拿那一把）。
     """
 
     def __init__(self) -> None:
@@ -92,6 +94,8 @@ class _TrackedControl:
         self._is_terminal_closed = False
         self._attached = 0
         self._unattended_since = time.monotonic()
+        self._size_lock = threading.Lock()
+        self._size_version = 0                # 每次真的改了大小就加一
 
     # --- 存活 ---
 
@@ -168,6 +172,17 @@ class _TrackedControl:
             self.pty.close()
         except OSError as e:
             logger.debug("close terminal of %s failed: %s", self.pty.pid, e)
+
+    def resize(self, rows: int, cols: int, if_version: int | None) -> int:
+        """改大小，回目前的版本。有給 `if_version` 就只在版本沒變時才改；已關或正在關閉就略過。
+
+        比版本、不比大小：較新的那次可能剛好改成同樣的大小。比完到改完在同一把鎖內，中間才插不進較新的。"""
+        with self.using_fd() as fd, self._size_lock:
+            if fd is not None and if_version in (None, self._size_version):
+                with contextlib.suppress(OSError, ValueError):
+                    self.pty.setwinsize(rows, cols)
+                    self._size_version += 1
+            return self._size_version
 
     # --- 讀寫 ---
 
@@ -526,15 +541,13 @@ class PtyBridge:
         except (EOFError, OSError):
             return b""
 
-    def setwinsize(self, session_id: str, rows: int, cols: int) -> None:
+    def setwinsize(self, session_id: str, rows: int, cols: int, *, if_version: int | None = None) -> int | None:
+        """tracked 回大小的版本，`if_version` 也只對它有用（見 `_TrackedControl.resize`）；其他一律回 None。"""
         session = self._get(session_id)
         if session is None:
             return
         if session.tracked:
-            with session.using_fd() as fd, contextlib.suppress(OSError, ValueError):
-                if fd is not None:
-                    session.pty.setwinsize(rows, cols)
-            return
+            return session._control.resize(rows, cols, if_version)
         try:
             session.pty.setwinsize(rows, cols)
         except (OSError, ValueError):

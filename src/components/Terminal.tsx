@@ -64,6 +64,8 @@ const OPEN_PASTE_MODE = "\x1b[?2004h";
  *  同一時間只有一個請求在路上：重畫會先改大小再放回，途中插進別的大小就亂了；兩個大小一起送，到達的順序也不一定。
  *  回來之後才看還有沒有更新的大小，或又有人要重畫。請求失敗不自己重試（sidecar 不在的話會一直送），
  *  只忘掉「上次回報的大小」，下一次量到時重送。
+ *
+ *  連線斷過就要重畫：請求回來只代表大小改過了，程式畫的東西收到多少並不知道。斷幾次都只記一個記號，連上後畫一次。
  *  @param isDisposed 終端機卸載或換了 session；之後才回來的請求什麼都不做 */
 function createDispatchSizer(port: number, sessionId: string, isReattached: boolean, isDisposed: () => boolean) {
   type Size = { rows: number; cols: number };
@@ -116,8 +118,8 @@ function createDispatchSizer(port: number, sessionId: string, isReattached: bool
     },
     opened: () => { isOpen = true; next(); },
     closed: () => {
+      if (isOpen) wantsRedraw = true;         // 從沒連上過的不算：第一次連上本來就會收到完整的輸出
       isOpen = false;
-      if (sending === "redraw") wantsRedraw = true;   // 正在畫的那一次可能沒收全，連回來再畫
     },
     redraw: () => { wantsRedraw = true; next(); },
   };
