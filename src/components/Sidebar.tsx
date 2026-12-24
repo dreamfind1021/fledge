@@ -90,8 +90,11 @@ export function Sidebar({ onOpenPicker, onOpenSettings, onSetVaultWorkspace }: {
   // （Zustand v5：selector 回新 array 會無限 re-render，見 zustand-v5-selector-stable-ref memory）。
   const config = useAppStore((s) => s.config);
   const port = useAppStore((s) => s.port);
-  // 調度入口：設定過總調度專案，或 sidecar 說功能開著才出現。只選布林與數字，輪詢內容變了不必重畫整個側欄
-  const isDispatchOn = useDispatchStore((s) => s.data?.enabled === true);
+  // 調度入口：設定過總調度專案，或 sidecar 說功能開著才出現。只選布林與數字，輪詢內容變了不必重畫整個側欄。
+  // 設定檔讀不出來時 sidecar 不知道功能有沒有打開、一律說開著，所以這時還要看得出用過調度：沒用過的人不該
+  // 因此多一顆按鈕，用過的人不該看到入口無聲消失
+  const isDispatchOn = useDispatchStore((s) => s.data?.enabled === true
+    && (s.data.config_readable || s.data.runs.length > 0 || s.data.inbox.status !== "absent"));
   const dispatchPending = useDispatchStore((s) => dispatchPendingTotal(s.data, s.localEnded));
   const showDispatch = readDispatcherProject(config) !== "" || isDispatchOn;
   const dispatchBadge = dispatchPending > 0 && <span className="dispatch-badge">{dispatchPending}</span>;

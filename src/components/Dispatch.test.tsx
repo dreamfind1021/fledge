@@ -517,6 +517,46 @@ describe("功能沒啟用時，畫面與加入調度前相同", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  describe.each([["展開", "0", SIDEBAR_EXPANDED], ["收合", "1", SIDEBAR_COLLAPSED]])("入口條件：%s", (_name, collapsed, disabled) => {
+    const unreadable = (over: Partial<DispatchState> = {}) => state({ config_readable: false, ...over });
+    const render_ = (data: DispatchState, dispatcher?: string) => {
+      cleanup();
+      localStorage.setItem("fledge.sidebarCollapsed", collapsed);
+      if (dispatcher !== undefined) {
+        useAppStore.setState((s) => ({ config: { ...s.config!, dispatcher_project: dispatcher } }));
+      }
+      useDispatchStore.setState({ data });
+      return snapshot(sidebar);
+    };
+    const entry = () => screen.queryByRole("button", { name: en.entry });
+
+    it.each<[string, Partial<DispatchState>]>([
+      ["有一輪", { runs: [run("aaaa1111")] }],
+      ["只有已結束的一輪", { runs: [run("aaaa1111", { active: false, ended_reason: "closed" })] }],
+      ["收件匣讀得到但是空的", { inbox: folder([], { status: "ok" }) }],
+      ["收件匣讀不出來", { inbox: folder([], { status: "unreadable" }) }],
+    ])("設定檔讀不出來、沒設總調度，%s：顯示", (_case, over) => {
+      render_(unreadable(over));
+      expect(entry()).not.toBeNull();
+    });
+
+    it("設定檔讀不出來、什麼用過的痕跡都沒有：側欄跟沒啟用時一樣", () => {
+      expect(render_(unreadable())).toBe(disabled);
+    });
+
+    it("設定檔讀不出來、前端設定有總調度：顯示", () => {
+      render_(unreadable(), "/p/dispatch");
+      expect(entry()).not.toBeNull();
+    });
+
+    it.each<[boolean, string, boolean]>([
+      [true, "/p/dispatch", true], [true, "", true], [false, "/p/dispatch", true], [false, "", false],
+    ])("設定檔讀得出來：enabled=%s、總調度「%s」→ 顯示=%s", (enabled, dispatcher, shown) => {
+      render_(state({ enabled }), dispatcher);
+      expect(entry() !== null).toBe(shown);
+    });
+  });
+
   it.each(cases)("%s：分頁列與工作區", (_name, data) => {
     useDispatchStore.setState({ data });
     useAppStore.setState({ activeTabId: "a", tabs: [
