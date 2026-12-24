@@ -381,9 +381,10 @@ describe.each([
 ])("一般分頁的連線與大小：%s", (_name, props) => {
   useFakeSidecar();
   const mount = async (extra: { onEnded?: () => void } = {}) => {
-    render(<Terminal port={1} sessionId="s1" tabId="t1" isActive {...props} {...extra} />);
+    const ui = render(<Terminal port={1} sessionId="s1" tabId="t1" isActive {...props} {...extra} />);
     act(() => flushRaf());
     await settle();
+    return ui;
   };
 
   it("一般分頁：不寫入序列、不呼叫 redraw、resize 失敗的行為不變", async () => {
@@ -442,6 +443,16 @@ describe.each([
     await drop();
     expect(status()).toBe("ended");
     expect(sockets).toHaveLength(2 + MAX_RECONNECT_ATTEMPTS);
+  });
+
+  // 真的瀏覽器關掉連線之後不會再開；釘住的是「沒有替一般分頁多加判斷」
+  it("卸載之後舊連線才開：照舊把分頁標成 ready", async () => {
+    const ui = await mount();
+    const socket = current();
+    ui.unmount();
+    useAppStore.getState().setTabStatus("t1", "offline");
+    await open(socket);
+    expect(status()).toBe("ready");
   });
 
   it("sidecar 不是 up 時斷線 → offline，不重連", async () => {
@@ -714,6 +725,24 @@ describe("調度分頁", () => {
     await act(async () => { await useAppStore.getState().closeTab("t1"); });
     expect(isOperable()).toBe(false);
     await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+    expect(ends()).toHaveLength(1);
+  });
+
+  it.each([4001, 1008])("總調度分頁收到 %i：變成 ended、不重連，沒有送 /end", async (code) => {
+    respond = (path) => reply(200, path.includes("/state")
+      ? { enabled: true, boot_id: "b1", runs: [{ run_id: "r1", active: true }] } : {});
+    const ends = () => h.events.filter((e) => e.includes("/end"));
+    const App = () => { useDispatchPoller(); return element(false); };
+    render(<App />);
+    await open();
+    await drop(code);
+    expect(status()).toBe("ended");
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(status()).toBe("ended");
+    expect(sockets).toHaveLength(1);
+    expect(ends()).toEqual([]);
+    // 使用者關分頁時才送
+    await act(async () => { await useAppStore.getState().closeTab("t1"); await vi.advanceTimersByTimeAsync(2000); });
     expect(ends()).toHaveLength(1);
   });
 

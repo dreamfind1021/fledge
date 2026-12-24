@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import * as sidecar from "../lib/sidecar";
 import { setDispatcherClosedHandler } from "../lib/dispatchPoll";
 import type { DispatchState } from "../lib/dispatchApi";
@@ -809,5 +809,93 @@ describe("調度分頁", () => {
       setRuns([{ run_id: "r1", alive: false }]);           // 總調度結束了也不影響
       expect(asks({ status: "ready" }, {})).toBe(true);
     });
+  });
+});
+
+// 調度分頁共用 closeTab／restartTab：這一組釘住一般分頁真的送出哪些請求、什麼時候送。
+// 用真的 sidecar 函式走到假的 fetch，網址與內容才驗得到
+describe("一般分頁關閉與重啟送出的請求", () => {
+  const app = () => useAppStore.getState();
+  const mocked = [sidecar.closeSession, sidecar.createSession, sidecar.fetchPiRoute] as const;
+  const vaultRoute = { route: "vault", session_id: "v-1", workspace: "proj-a" };
+  let requests: string[];
+  let tabsAtRequest: string[][];                       // 送出每個請求的當下，還有哪些分頁
+  let closing: Promise<void>;                          // 關閉的請求等它才回應
+  let piRoute: object;
+  const notified = vi.fn();
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    const actual = await vi.importActual<typeof import("../lib/sidecar")>("../lib/sidecar");
+    vi.mocked(sidecar.closeSession).mockImplementation(actual.closeSession);
+    vi.mocked(sidecar.createSession).mockImplementation(actual.createSession);
+    vi.mocked(sidecar.fetchPiRoute).mockImplementation(actual.fetchPiRoute);
+    requests = [];
+    tabsAtRequest = [];
+    closing = Promise.resolve();
+    piRoute = { route: "normal" };
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      const method = init?.method ?? "GET";
+      requests.push(`${method} ${url}`);
+      tabsAtRequest.push(app().tabs.map((t) => t.id));
+      if (method === "DELETE") await closing;
+      const body = url.includes("/api/pi/") ? piRoute : { session_id: "s-new" };
+      return { ok: true, status: 200, json: async () => body } as Response;
+    }));
+    setDispatcherClosedHandler(notified);
+  });
+  afterEach(() => {
+    mocked.forEach((fn) => vi.mocked(fn as () => unknown).mockReset());
+    vi.unstubAllGlobals();
+  });
+
+  const KINDS: [string, Partial<Tab>][] = [
+    ["claude", { kind: "claude" }],
+    ["終端機", { kind: "terminal" }],
+    ["Pi", { kind: "claude", agent: "pi" }],
+    ["保險室 Pi", { kind: "claude", agent: "pi", vault: { sessionId: "v-1", workspace: "proj-a" } }],
+  ];
+  const put = (over: Partial<Tab>) => useAppStore.setState({
+    port: 4321, projects: [proj("/p/a")], activeTabId: "old", piRouteChecking: [],
+    tabs: [
+      { id: "other", projectPath: "/p/b", account: "work", title: "b", sessionId: "s-other", status: "ready", kind: "claude" },
+      { id: "old", projectPath: "/p/a", account: "work", title: "a", sessionId: "s-old", status: "ready", kind: "claude", ...over },
+    ],
+  });
+  const CLOSE = "DELETE http://127.0.0.1:4321/api/sessions/s-old";
+  const CREATE = "POST http://127.0.0.1:4321/api/sessions";
+
+  it.each(KINDS)("關閉%s分頁：先移除分頁，再送一次關閉；沒有通知調度", async (_name, over) => {
+    for (const status of ["ready", "offline", "ended"] as const) {
+      requests = [];
+      tabsAtRequest = [];
+      put({ ...over, status });
+      await app().closeTab("old");
+      expect(requests, status).toEqual([CLOSE]);
+      expect(tabsAtRequest, status).toEqual([["other"]]);
+    }
+    expect(notified).not.toHaveBeenCalled();
+  });
+
+  it("上面用來看有沒有通知的那條線，關總調度分頁時是通的", async () => {
+    put({ dispatch: { role: "dispatcher", runId: "r1", ws: null, reattached: false } });
+    await app().closeTab("old");
+    expect(notified.mock.calls).toEqual([["r1"]]);
+    expect(requests).toEqual([]);
+  });
+
+  it.each(KINDS)("重啟%s分頁：先關舊的 session，關完才建新的，各一次", async (_name, over) => {
+    put({ ...over, status: "ended" });
+    if (over.vault) piRoute = vaultRoute;
+    let finishClosing!: () => void;
+    closing = new Promise((r) => { finishClosing = r; });
+    const restarting = app().restartTab("old");
+    await new Promise((r) => setTimeout(r));
+    expect(requests).toEqual([CLOSE]);                   // 舊的還沒關完，什麼都還沒開
+    finishClosing();
+    await restarting;
+    expect(requests.filter((r) => !r.includes("/api/pi/"))).toEqual([CLOSE, CREATE]);
+    expect(app().tabs.map((t) => t.sessionId)).toEqual(["s-other", "s-new"]);
+    expect(notified).not.toHaveBeenCalled();
   });
 });
