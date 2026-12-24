@@ -7,10 +7,11 @@ export const PENDING_ENDS_KEY = "fledge.dispatch.pendingEnds";
 /** 連續失敗幾次才告訴使用者讀取失敗、內容是什麼時候的。 */
 export const READ_FAILED_AFTER = 2;
 
-/** `boot_id` 是結束當下的 sidecar：換了一次啟動，那一輪就不存在了。 */
+/** `boot_id` 是結束當下的 sidecar：換了一次啟動，那一輪就不存在了。
+ *  null＝結束時還沒讀到過狀態，不知道是哪一次啟動；讀到之後才補上，在那之前不能送。 */
 export interface PendingEnd {
   run_id: string;
-  boot_id: string;
+  boot_id: string | null;
 }
 
 // 重新載入畫面後分頁都不見了，沒確認的關閉要留得住，否則那一輪的角色永遠不會撤銷
@@ -18,7 +19,8 @@ function loadPendingEnds(): PendingEnd[] {
   try {
     const raw: unknown = JSON.parse(localStorage.getItem(PENDING_ENDS_KEY) ?? "[]");
     if (!Array.isArray(raw)) return [];
-    return raw.filter((e): e is PendingEnd => typeof e?.run_id === "string" && typeof e?.boot_id === "string");
+    return raw.filter((e): e is PendingEnd =>
+      typeof e?.run_id === "string" && (e.boot_id === null || typeof e.boot_id === "string"));
   } catch {
     return [];
   }
@@ -31,6 +33,17 @@ function savePendingEnds(entries: PendingEnd[]): PendingEnd[] {
     console.error("寫不進待送的關閉（重新載入後會遺失）", e);
   }
   return entries;
+}
+
+/** 讀到狀態之後還要送的：啟動編號不同的不用送；還不知道編號的，狀態裡有那一輪才補上，
+ *  沒有就是屬於已經不在的 sidecar。`run_id` 是隨機的，不會認錯。 */
+function settlePending(entries: PendingEnd[], state: DispatchState): PendingEnd[] {
+  const settled = entries.flatMap((e) => {
+    if (e.boot_id !== null) return e.boot_id === state.boot_id ? [e] : [];
+    return state.runs.some((r) => r.run_id === e.run_id) ? [{ ...e, boot_id: state.boot_id }] : [];
+  });
+  const isSame = settled.length === entries.length && settled.every((e, i) => e === entries[i]);
+  return isSame ? entries : savePendingEnds(settled);
 }
 
 const union = (a: string[], b: string[]) => [...new Set([...a, ...b])];
@@ -72,7 +85,7 @@ export const useDispatchStore = create<DispatchStore>((set, get) => ({
       s.resetForSidecar();          // sidecar 在不知情的時候重啟過
       return;
     }
-    const pendingEnds = s.pendingEnds.filter((e) => e.boot_id === next.boot_id);
+    const pendingEnds = settlePending(s.pendingEnds, next);
     const isNewBoot = s.lastBootId !== null && s.lastBootId !== next.boot_id;
     // 本地結束與內容在同一次 set：畫面不會有一刻看到「還能操作」
     set({
@@ -80,7 +93,7 @@ export const useDispatchStore = create<DispatchStore>((set, get) => ({
       receivedAt: Date.now(),
       failures: 0,
       lastBootId: next.boot_id,
-      pendingEnds: pendingEnds.length === s.pendingEnds.length ? s.pendingEnds : savePendingEnds(pendingEnds),
+      pendingEnds,
       localEnded: union(isNewBoot ? [] : s.localEnded, pendingEnds.map((e) => e.run_id)),
     });
   },
@@ -93,7 +106,7 @@ export const useDispatchStore = create<DispatchStore>((set, get) => ({
       const isQueued = s.pendingEnds.some((e) => e.run_id === runId && e.boot_id === bootId);
       return {
         localEnded: union(s.localEnded, [runId]),
-        pendingEnds: bootId === null || isQueued
+        pendingEnds: isQueued
           ? s.pendingEnds
           : savePendingEnds([...s.pendingEnds, { run_id: runId, boot_id: bootId }]),
       };

@@ -9,6 +9,7 @@ import type { BootstrapResult, Tab } from "./store/useAppStore";
 import type { Project } from "./lib/sidecar";
 import appEn from "./locales/en/app.json";
 import dispatchEn from "./locales/en/dispatch.json";
+import type { DispatchState } from "./lib/dispatchApi";
 import { useDispatchStore } from "./store/useDispatchStore";
 import { registerTerminal, unregisterTerminal } from "./lib/terminalRegistry";
 import { applyTermFontAction, getTermFontSize } from "./lib/termFontSize";
@@ -714,18 +715,20 @@ describe("App：關閉確認框與總調度分頁", () => {
   const app = () => useAppStore.getState();
   const dispatcherTab = (over: Partial<Tab> = {}): Tab => ({
     ...liveTab("總調度"), dispatch: { role: "dispatcher", runId: "r1", ws: null, reattached: false }, ...over });
-  let runs: { run_id: string; active: boolean; dispatcher: { alive: boolean } }[];
+  const run = (alive: boolean) => ({
+    run_id: "r1", active: alive, dispatcher: { alive }, workers: [], proposals: { items: [] } });
+  let body: Record<string, unknown>;                         // 讀狀態的回應，除了 boot_id
   let sent: string[];
 
   beforeEach(async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     await i18n.changeLanguage("zh-TW");
-    runs = [{ run_id: "r1", active: true, dispatcher: { alive: true } }];
+    body = { enabled: true, runs: [run(true)], inbox: { items: [] } };
     sent = [];
     vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
       const path = url.replace("http://127.0.0.1:1234", "");
       if (path.startsWith("/api/dispatch/state?")) {
-        return { ok: true, status: 200, json: async () => ({ enabled: true, boot_id: "b1", runs }) };
+        return { ok: true, status: 200, json: async () => ({ boot_id: "b1", ...body }) };
       }
       // App 每 5 秒問一次健康狀態；答不出來的話調度輪詢會停下來
       if (path === "/api/health") return { ok: true, status: 200, json: async () => ({ ok: true, version: "t", claude_found: true }) };
@@ -795,7 +798,7 @@ describe("App：關閉確認框與總調度分頁", () => {
       expect(ui.queryByRole("alertdialog"), status).not.toBeNull();
       expect(app().pendingCloseTabId).toBe("tab-1");
     }
-    runs = [{ run_id: "r1", active: false, dispatcher: { alive: false } }];
+    body = { ...body, runs: [run(false)] };
     await nextPoll();
     expect(ui.queryByRole("alertdialog")).toBeNull();
     expect(app().pendingCloseTabId).toBeNull();
@@ -845,15 +848,40 @@ describe("App：關閉確認框與總調度分頁", () => {
     expect(commits).toBe(0);
   });
 
+  it.each([
+    ["沒有 runs", { runs: undefined }],
+    ["這一輪沒有 dispatcher", { runs: [{ ...run(true), dispatcher: undefined }] }],
+  ])("總調度的框開著時讀到不完整的狀態（%s）：畫面照常，照上一次的內容判斷", async (_name, broken) => {
+    const ui = await start(dispatcherTab({ status: "ended" }));
+    pressClose();
+    const before = useDispatchStore.getState().data;
+    expect(before?.runs).toHaveLength(1);
+    const whole = body;
+    body = { ...body, ...broken };
+    await nextPoll();
+    expect(ui.queryByRole("alertdialog")).not.toBeNull();
+    expect(useDispatchStore.getState().data).toBe(before);
+    expect(useDispatchStore.getState().failures).toBeGreaterThan(0);
+    act(() => { ui.getByText("取消").click(); });
+    pressClose();
+    expect(ui.queryByRole("alertdialog")).not.toBeNull();
+    body = { ...whole, runs: [run(false)] };                 // 之後讀到完整的，照常更新
+    await nextPoll();
+    expect(ui.queryByRole("alertdialog")).toBeNull();
+    expect(useDispatchStore.getState().failures).toBe(0);
+  });
+
+  // 讀取那一關已經擋下不完整的內容；這裡直接放進 store，守的是一般分頁本來就不看它
   it("調度狀態缺了欄位：一般分頁與工作分頁的畫面、關閉與確認框照常", async () => {
-    runs = undefined as unknown as typeof runs;
+    body = {};
+    const broken = { boot_id: "b1" } as unknown as DispatchState;
     const worker = { role: "worker" as const, runId: "r1", ws: "w1", reattached: false };
     for (const tab of [liveTab("一般"), { ...liveTab("工作"), dispatch: worker }]) {
       const ui = await start(tab);
-      await nextPoll();
-      expect(useDispatchStore.getState().data).not.toBeNull();   // 缺欄位的那份真的進來了
+      act(() => useDispatchStore.setState({ data: broken }));
       pressClose();
       expect(ui.queryByRole("alertdialog")).not.toBeNull();
+      expect(useDispatchStore.getState().data).toBe(broken);
       act(() => app().setPendingCloseTab(null));
       cleanup();
     }

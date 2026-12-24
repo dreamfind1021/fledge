@@ -21,7 +21,8 @@ const sent = (mock: ReturnType<typeof stubFetch>) => {
     headers: init?.headers as Record<string, string> };
 };
 
-const state = { boot_id: "b1", enabled: false, runs: [] };
+const run = { run_id: "r1", active: true, dispatcher: { alive: true }, workers: [], proposals: { items: [] } };
+const state = { boot_id: "b1", enabled: false, runs: [run], inbox: { items: [] } };
 const base = "http://127.0.0.1:1234";
 
 beforeEach(() => setAuthToken("tok"));
@@ -83,8 +84,35 @@ describe("失敗一律拋 DispatchError", () => {
     expect(offline).toMatchObject({ code: null, status: 0 });
     vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, status: 200, json: async () => { throw new SyntaxError("x"); } })));
     expect(await caught(endDispatchRun(1234, "r1", "b1"))).toBeInstanceOf(DispatchError);
-    stubFetch(200, { runs: [] });   // 沒有 boot_id：分不出是哪一次啟動，不能當成狀態套用
-    expect(await caught(fetchDispatchState(1234, "en"))).toBeInstanceOf(DispatchError);
+  });
+
+  // 少了這些欄位，讀它的畫面會直接出錯；當成讀取失敗，留著上一次的內容
+  it.each([
+    ["不是物件", null],
+    ["沒有 boot_id（分不出是哪一次啟動）", { ...state, boot_id: undefined }],
+    ["沒有 runs", { ...state, runs: undefined }],
+    ["runs 不是陣列", { ...state, runs: {} }],
+    ["run 是 null", { ...state, runs: [run, null] }],
+    ["run 沒有 run_id", { ...state, runs: [{ ...run, run_id: undefined }] }],
+    ["run 沒有 dispatcher", { ...state, runs: [run, { ...run, dispatcher: undefined }] }],
+    ["dispatcher 沒有 alive", { ...state, runs: [{ ...run, dispatcher: {} }] }],
+    ["run 沒有 workers", { ...state, runs: [{ ...run, workers: undefined }] }],
+    ["run 沒有 proposals", { ...state, runs: [{ ...run, proposals: undefined }] }],
+    ["proposals 沒有 items", { ...state, runs: [{ ...run, proposals: {} }] }],
+    ["沒有 inbox", { ...state, inbox: undefined }],
+    ["inbox 沒有 items", { ...state, inbox: {} }],
+  ])("狀態內容不完整算失敗：%s", async (_name, body) => {
+    stubFetch(200, body);
+    const error = await fetchDispatchState(1234, "en").catch((e) => e);
+    expect(error).toBeInstanceOf(DispatchError);
+    expect(error).toMatchObject({ code: null, status: 200 });
+  });
+
+  it("完整的狀態原樣交回，沒列在檢查裡的欄位不影響", async () => {
+    for (const whole of [state, { ...state, runs: [] }]) {
+      stubFetch(200, whole);
+      expect(await fetchDispatchState(1234, "en").catch((e) => e)).toEqual(whole);
+    }
   });
 
   it("超過時限就中止請求並拋錯，即使 fetch 不理會中止", async () => {

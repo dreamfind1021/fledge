@@ -705,7 +705,7 @@ describe("調度分頁", () => {
 
   it("總調度分頁重連次數用完變成 ended：沒有送 /end，run 仍可操作", async () => {
     respond = (path) => reply(200, path.includes("/state")
-      ? { enabled: true, boot_id: "b1", runs: [{ run_id: "r1", active: true }] } : {});
+      ? { enabled: true, boot_id: "b1", runs: [{ run_id: "r1", active: true, dispatcher: { alive: true }, workers: [], proposals: { items: [] } }], inbox: { items: [] } } : {});
     const isOperable = () => useDispatchStore.getState().isRunOperable("r1");
     const ends = () => h.events.filter((e) => e.includes("/end"));
     const App = () => { useDispatchPoller(); return element(false); };
@@ -730,7 +730,7 @@ describe("調度分頁", () => {
 
   it.each([4001, 1008])("總調度分頁收到 %i：變成 ended、不重連，沒有送 /end", async (code) => {
     respond = (path) => reply(200, path.includes("/state")
-      ? { enabled: true, boot_id: "b1", runs: [{ run_id: "r1", active: true }] } : {});
+      ? { enabled: true, boot_id: "b1", runs: [{ run_id: "r1", active: true, dispatcher: { alive: true }, workers: [], proposals: { items: [] } }], inbox: { items: [] } } : {});
     const ends = () => h.events.filter((e) => e.includes("/end"));
     const App = () => { useDispatchPoller(); return element(false); };
     render(<App />);

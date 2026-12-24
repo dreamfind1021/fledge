@@ -75,6 +75,7 @@ export function useDispatchPoller(): void {
     };
 
     const sendEnd = (entry: PendingEnd) => {
+      if (entry.boot_id === null) return;   // 還不知道是哪一次啟動；讀到狀態時會補上或清掉
       const key = `${generation}:${entry.run_id}`;
       if (endsInFlight.current.has(key)) return;
       endsInFlight.current.add(key);

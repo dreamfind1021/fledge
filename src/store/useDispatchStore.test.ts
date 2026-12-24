@@ -192,8 +192,34 @@ describe("store", () => {
     expect(stored()).toEqual([]);
   });
 
+  it("還沒讀到狀態就結束的那一輪：先排著；讀到時補上啟動編號，同一刻就不可操作", async () => {
+    s().endRunLocally("r1");
+    s().endRunLocally("r1");
+    expect(stored()).toEqual([{ run_id: "r1", boot_id: null }]);
+    await loadModules();                                // 重新載入畫面：只剩 localStorage 那一份
+    useAppStore.setState({ backendStatus: "up" });
+    expect(s().localEnded).toEqual([]);
+    const seen: boolean[] = [];
+    const off = useDispatchStore.subscribe(() => seen.push(s().isRunOperable("r1")));
+    s().applyState(0, live({ runs: [run("r1"), run("r2")] }));
+    off();
+    expect(seen).toEqual([false]);
+    expect(s().isRunOperable("r2")).toBe(true);
+    expect(stored()).toEqual([{ run_id: "r1", boot_id: "b1" }]);
+    expect(s().pendingEnds).toEqual(stored());
+  });
+
+  it("還沒讀到狀態就結束的那一輪：狀態裡沒有它就清掉，其他待送的不動", async () => {
+    localStorage.setItem(KEY, JSON.stringify([{ run_id: "r1", boot_id: "b1" }, { run_id: "gone", boot_id: null }]));
+    await loadModules();                                // 第一筆是舊格式，照樣讀得懂
+    expect(s().pendingEnds).toHaveLength(2);
+    s().applyState(0, live());
+    expect(stored()).toEqual([{ run_id: "r1", boot_id: "b1" }]);
+    expect(s().pendingEnds).toEqual(stored());
+  });
+
   it("localStorage 裡的內容壞掉時當成沒有待送的關閉", async () => {
-    for (const bad of ["{", "{}", '[1,null,{"run_id":2,"boot_id":"b1"}]']) {
+    for (const bad of ["{", "{}", '[1,null,{"run_id":2,"boot_id":"b1"},{"run_id":"r1"},{"run_id":"r1","boot_id":3}]']) {
       localStorage.setItem(KEY, bad);
       await loadModules();
       expect(s().pendingEnds).toEqual([]);
@@ -298,6 +324,45 @@ describe("輪詢", () => {
     expect(endCalls()).toHaveLength(1);
     expect(endCalls()[0].url).toBe("http://127.0.0.1:1234/api/dispatch/runs/r1/end");
     expect(JSON.parse(endCalls()[0].init!.body as string)).toEqual({ boot_id: "b1" });
+  });
+
+  it.each([["畫面沒有重新載入", false], ["重新載入過畫面", true]])(
+    "讀到狀態之前就關掉總調度（%s）：繼續問，讀到後送一次 /end，從頭到尾不可操作", async (_name, isReloaded) => {
+      onState = () => { throw new TypeError("Load failed"); };
+      let hook = await startPoller();
+      act(() => poll.notifyDispatcherClosed("r1"));
+      if (isReloaded) {
+        hook.unmount();
+        await loadModules();
+        hook = await startPoller();
+      }
+      const seen: boolean[] = [];
+      useDispatchStore.subscribe(() => seen.push(s().isRunOperable("r1")));
+      await tick(poll.POLL_INTERVAL_MS * 2);
+      expect(endCalls()).toHaveLength(0);                 // 不知道是哪一次啟動，不能送
+      const asked = stateCalls().length;
+      await tick(poll.POLL_INTERVAL_MS);
+      expect(stateCalls()).toHaveLength(asked + 1);       // 沒設定調度專案也要問到讀到為止
+      onState = () => reply(200, live());
+      await tick(poll.POLL_INTERVAL_MS * 4);
+      expect(endCalls().map((c) => [c.url, c.init!.body])).toEqual([
+        ["http://127.0.0.1:1234/api/dispatch/runs/r1/end", JSON.stringify({ boot_id: "b1" })]]);
+      expect(stored()).toEqual([]);
+      expect(seen.length).toBeGreaterThan(0);
+      expect(seen).not.toContain(true);
+      expect(s().canAct()).toBe(true);                    // 其他的可以操作，不是整個停住
+      hook.unmount();
+    });
+
+  it("讀到狀態之前就關掉、狀態裡沒有那一輪：清掉，不送 /end", async () => {
+    onState = () => { throw new TypeError("Load failed"); };
+    await startPoller();
+    act(() => poll.notifyDispatcherClosed("gone"));
+    onState = () => reply(200, live());
+    await tick(poll.POLL_INTERVAL_MS * 3);
+    expect(s().canAct()).toBe(true);
+    expect(stored()).toEqual([]);
+    expect(endCalls()).toHaveLength(0);
   });
 
   it("前一次請求沒回來時不送下一次", async () => {

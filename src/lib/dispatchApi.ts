@@ -142,10 +142,21 @@ async function request<T>(port: number, method: string, path: string, body?: obj
 
 const seg = encodeURIComponent;
 
+/** 只檢查少了會讓畫面出錯的欄位。不合的當成讀取失敗，上一次的內容照樣留著。 */
+function isUsableState(state: DispatchState | null): state is DispatchState {
+  return typeof state?.boot_id === "string"      // 沒有它就分不出是哪一次啟動的內容
+    && Array.isArray(state.inbox?.items)
+    && Array.isArray(state.runs)
+    && state.runs.every((r: RunView | null) =>
+      typeof r?.run_id === "string"
+      && typeof r.dispatcher?.alive === "boolean"
+      && Array.isArray(r.workers)
+      && Array.isArray(r.proposals?.items));
+}
+
 export async function fetchDispatchState(port: number, lang: DispatchLang): Promise<DispatchState> {
-  const state = await request<DispatchState>(port, "GET", `/api/dispatch/state?lang=${lang}`);
-  // 沒有 boot_id 就分不出是哪一次啟動的內容
-  if (typeof state?.boot_id !== "string") throw new DispatchError(null, 200);
+  const state = await request<DispatchState | null>(port, "GET", `/api/dispatch/state?lang=${lang}`);
+  if (!isUsableState(state)) throw new DispatchError(null, 200);
   return state;
 }
 
