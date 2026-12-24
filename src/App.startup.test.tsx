@@ -845,6 +845,20 @@ describe("App：關閉確認框與總調度分頁", () => {
     expect(commits).toBe(0);
   });
 
+  it("調度狀態缺了欄位：一般分頁與工作分頁的畫面、關閉與確認框照常", async () => {
+    runs = undefined as unknown as typeof runs;
+    const worker = { role: "worker" as const, runId: "r1", ws: "w1", reattached: false };
+    for (const tab of [liveTab("一般"), { ...liveTab("工作"), dispatch: worker }]) {
+      const ui = await start(tab);
+      await nextPoll();
+      expect(useDispatchStore.getState().data).not.toBeNull();   // 缺欄位的那份真的進來了
+      pressClose();
+      expect(ui.queryByRole("alertdialog")).not.toBeNull();
+      act(() => app().setPendingCloseTab(null));
+      cleanup();
+    }
+  });
+
   it("框裡的文字：總調度用自己的，中英都有；名稱照原樣顯示", async () => {
     const title = "a <b>x</b> {{title}}";
     const ui = await start(dispatcherTab({ title }));

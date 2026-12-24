@@ -9,8 +9,15 @@ export function isLiveClaudeTab(tab: Tab): boolean {
   return tab.kind === "claude" && tab.status === "ready" && tab.sessionId != null;
 }
 
-/** 確定知道這一輪的總調度程序已經不在。還沒讀到狀態、狀態裡找不到這一輪都回 false：不知道就當成還在。 */
+/** 總調度分頁屬於哪一輪；其他分頁是 null。 */
+export function dispatcherRunId(tab: Tab | undefined): string | null {
+  return tab?.dispatch?.role === "dispatcher" ? tab.dispatch.runId : null;
+}
+
+/** 確定知道這一輪的總調度程序已經不在。還沒讀到狀態、狀態裡找不到這一輪都回 false：不知道就當成還在。
+ *  `runId` 是 null（不是總調度分頁）就不碰調度狀態：一般分頁不能因為它的內容有問題而出錯。 */
 export function isDispatcherGone(state: DispatchState | null, runId: string | null): boolean {
+  if (runId === null) return false;
   return state?.runs.find((r) => r.run_id === runId)?.dispatcher.alive === false;
 }
 
@@ -21,6 +28,6 @@ export function isDispatcherGone(state: DispatchState | null, runId: string | nu
  * `isGone`＝`isDispatcherGone` 的結果，其他分頁用不到。
  */
 export function needsCloseConfirm(tab: Tab, isGone: boolean): boolean {
-  if (tab.dispatch?.role === "dispatcher") return tab.sessionId != null && !isGone;
+  if (dispatcherRunId(tab) !== null) return tab.sessionId != null && !isGone;
   return isLiveClaudeTab(tab);
 }

@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { nextBackendState, type BackendStatus } from "../lib/backendStatus";
-import { isDispatcherGone, needsCloseConfirm } from "../lib/liveTab";
+import { dispatcherRunId, isDispatcherGone, needsCloseConfirm } from "../lib/liveTab";
 import { reorderTabs, insertTabAdjacent } from "../lib/tabOrder";
 import { findReusablePiTab, isPiErrorTab } from "../lib/piTabs";
 import { notifyDispatcherClosed } from "../lib/dispatchPoll";   // 這個與下一個是循環匯入：模組頂層都不能用到對方
@@ -524,7 +524,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const { port, tabs, activeTabId } = get();
     const tab = tabs.find((t) => t.id === tabId);
     if (!tab) return;
-    const closingRun = tab.dispatch?.role === "dispatcher" ? tab.dispatch.runId : null;
+    const closingRun = dispatcherRunId(tab);
     // 要在分頁消失之前：關掉的那一刻起，這一輪就不能再開工。連線斷掉（ended）不走這裡，那不是使用者要結束
     if (closingRun !== null) notifyDispatcherClosed(closingRun);
     // 先移 tab（UI 即時）；active 落到最後一個剩下的 tab
@@ -555,7 +555,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   // 總調度分頁例外：程序還在就先確認，不看連線（needsCloseConfirm）。
   requestCloseTab: (tabId) => {
     const tab = get().tabs.find((t) => t.id === tabId);
-    if (tab && needsCloseConfirm(tab, isDispatcherGone(useDispatchStore.getState().data, tab.dispatch?.runId ?? null))) {
+    if (tab && needsCloseConfirm(tab, isDispatcherGone(useDispatchStore.getState().data, dispatcherRunId(tab)))) {
       set({ pendingCloseTabId: tabId });
     } else {
       get().closeTab(tabId);

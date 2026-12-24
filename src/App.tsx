@@ -9,7 +9,7 @@ import { applyTermFontAction, termFontActionForKey } from "./lib/termFontSize";
 import { useAppStore } from "./store/useAppStore";
 import { useDispatchStore } from "./store/useDispatchStore";
 import { useDispatchPoller } from "./lib/dispatchPoll";
-import { isDispatcherGone, needsCloseConfirm } from "./lib/liveTab";
+import { dispatcherRunId, isDispatcherGone, needsCloseConfirm } from "./lib/liveTab";
 import { displayTabTitle } from "./lib/tabTitle";
 import { Sidebar } from "./components/Sidebar";
 import { Workspace } from "./components/Workspace";
@@ -153,10 +153,7 @@ function App() {
   // status==="ready" && sessionId（working/idle 等 ready 子狀態都續顯示）；tab 變 offline/ended/消失 → null
   // → 框自動收掉並清 pending（修 Codex 抓的懸空鎖死）。總調度分頁斷線時框留著，程序確定不在了才收。
   // 調度狀態在另一個 store、每 2 秒換一份，所以先各取一個 primitive，結果真的變了才重畫。
-  const pendingRunId = useAppStore((s) => {
-    const dispatch = s.tabs.find((x) => x.id === s.pendingCloseTabId)?.dispatch;
-    return dispatch?.role === "dispatcher" ? dispatch.runId : null;
-  });
+  const pendingRunId = useAppStore((s) => dispatcherRunId(s.tabs.find((x) => x.id === s.pendingCloseTabId)));
   const isPendingGone = useDispatchStore((s) => isDispatcherGone(s.data, pendingRunId));
   const pendingTitle = useAppStore((s) => {
     const id = s.pendingCloseTabId;

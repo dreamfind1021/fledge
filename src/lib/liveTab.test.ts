@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { isDispatcherGone, isLiveClaudeTab, needsCloseConfirm } from "./liveTab";
+import { dispatcherRunId, isDispatcherGone, isLiveClaudeTab, needsCloseConfirm } from "./liveTab";
 import type { DispatchState } from "./dispatchApi";
 import type { Tab } from "../store/useAppStore";
 
@@ -33,6 +33,19 @@ describe("isDispatcherGone", () => {
     expect(isDispatcherGone(state(false), "r9")).toBe(false);   // 找不到這一輪＝不知道
     expect(isDispatcherGone(null, "r1")).toBe(false);           // 還沒讀到
     expect(isDispatcherGone(state(false), null)).toBe(false);
+  });
+});
+
+describe("dispatcherRunId", () => {
+  const dispatch = { runId: "r1", ws: null, reattached: false };
+  it("只有總調度分頁才有", () => {
+    expect(dispatcherRunId(mk({ dispatch: { ...dispatch, role: "dispatcher" } }))).toBe("r1");
+    expect(dispatcherRunId(mk({ dispatch: { ...dispatch, role: "worker" } }))).toBeNull();
+    expect(dispatcherRunId(mk({}))).toBeNull();
+    expect(dispatcherRunId(undefined)).toBeNull();
+  });
+  it("不是總調度的分頁完全不看調度狀態：內容缺欄位也不會出錯", () => {
+    expect(isDispatcherGone({} as DispatchState, null)).toBe(false);
   });
 });
 
