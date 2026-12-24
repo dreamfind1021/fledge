@@ -77,6 +77,13 @@ export function isUsableConfig(raw: unknown): raw is AppConfigData {
   return true;
 }
 
+/** 讀總調度的專案路徑；非字串一律當成沒設定。其他地方不直接讀這個欄位。
+ *  `isUsableConfig` 刻意不驗它：欄位壞掉只該讓調度功能關著，不該擋下整個 app 的啟動。 */
+export function readDispatcherProject(config: AppConfigData | null): string {
+  const v: unknown = config?.dispatcher_project;
+  return typeof v === "string" ? v : "";
+}
+
 /** 讀保險室設定：形狀不可信（`vault` 欄是 unknown），讀不懂的一律退回「關、路徑空」。
  *  `enabled` 只有 `=== true` 才算開——寧可誤判成關，也不要把字串 "true" 當成開。 */
 export function readVaultConfig(config: AppConfigData | null): VaultConfig {

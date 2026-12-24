@@ -7,6 +7,8 @@ import { getTerminal } from "./lib/terminalRegistry";
 import { formatPathsForPaste } from "./lib/dropPath";
 import { applyTermFontAction, termFontActionForKey } from "./lib/termFontSize";
 import { useAppStore } from "./store/useAppStore";
+import { useDispatchStore } from "./store/useDispatchStore";
+import { useDispatchPoller } from "./lib/dispatchPoll";
 import { isLiveClaudeTab } from "./lib/liveTab";
 import { displayTabTitle } from "./lib/tabTitle";
 import { Sidebar } from "./components/Sidebar";
@@ -18,6 +20,9 @@ import { Onboarding } from "./components/Onboarding";
 import type { MigrationResume } from "./components/RestoreCard";
 import { Splash } from "./components/Splash";
 import "./App.css";
+
+// sidecar 重啟時讓調度內容作廢。開始與結束都要呼叫：重啟期間舊 sidecar 的回應可能又把內容填回去
+const resetDispatch = () => useDispatchStore.getState().resetForSidecar();
 
 // 關閉存活 session 的確認框（app 內 modal——window.confirm 在 Tauri webview 不彈）。
 // 只在 requestCloseTab 判定分頁有 live session 時掛載；Enter＝確認（autofocus 鈕原生觸發）、Esc／點背景＝取消。
@@ -195,7 +200,9 @@ function App() {
   const runStartup = useCallback(
     async (opts?: { restart?: boolean }) => {
       setProjectsError(null); // 每次開跑先清上一輪
+      if (opts?.restart) resetDispatch();
       const r = await bootstrap(opts);
+      if (opts?.restart) resetDispatch(); // 成功或失敗都要
       if (!r) return; // null＝失敗；狀態已在 store，由 Splash 呈現錯誤與重試
       setProjectsError(r.projectsError);
       if (r.firstRun) {
@@ -283,6 +290,9 @@ function App() {
     setModalOpen(open);
   }, [splashDone, showSettings, showPicker, vaultWorkspaceTarget, showOnboarding, closeConfirmOpen, setModalOpen]);
 
+  // 調度面板的輪詢掛在這裡：面板開不開都要讀得到
+  useDispatchPoller();
+
   // 每 5s raw health poll → 餵 backendStatus 狀態機（suspect/down + up-hysteresis）
   useEffect(() => {
     if (port == null) return;
@@ -299,6 +309,7 @@ function App() {
     if (restarting) return;
     setRestarting(true);
     setBackendStatus("restarting"); // 停 poll/重連
+    resetDispatch();
     try {
       const newPort = await restartSidecar(); // Rust kill+respawn+新 port
       // 原子轉移：markAllTabsEnded 與 setPort 是連續同步 set()、會 batch 在同一次 render——
@@ -309,12 +320,14 @@ function App() {
       await fetchHealth(newPort); // restart-owned gate（與背景 poll 不同路徑）
       await useAppStore.getState().loadConfig();
       await useAppStore.getState().loadProjects();
+      resetDispatch();
       setBackendStatus("up"); // 恢復背景 poll
     } catch (e) {
       console.error("restart sidecar 失敗", e);
       // restartSidecar 失敗時 Rust 已先 kill 舊 sidecar（先 kill 再 spawn）→ 舊 session 必死。
       // 標 ended 避免 tab 卡在 ready/offline 指向死掉的 session（Codex 階段10 HIGH）。
       markAllTabsEnded();
+      resetDispatch();
       setBackendStatus("down"); // 失敗留在 down、banner 續顯示可重試
     } finally {
       setRestarting(false);

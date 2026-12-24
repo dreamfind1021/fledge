@@ -1,0 +1,189 @@
+// 調度面板的型別與全部 HTTP 呼叫。型別的欄位名稱與 sidecar 回的 JSON 相同。
+//
+// 跟一般分頁用的呼叫不同，這裡失敗一律拋 DispatchError：面板要靠結果決定能不能重送、要顯示哪句話。
+import { authHeaders } from "./sidecar";
+
+export { readDispatcherProject } from "./appConfigGuard";
+
+/** 每個請求的時限。沒有它的話，一個沒回應的請求會讓輪詢一直停在「進行中」。 */
+export const REQUEST_TIMEOUT_MS = 10_000;
+
+export type DispatchLang = "zh-TW" | "en";
+export type ReadStatus = "ok" | "absent" | "unreadable";
+
+export interface DispatchState {
+  enabled: boolean;
+  boot_id: string;
+  /** false＝設定檔在但讀不出來，畫面要說明。它只代表「檔案讀得出來」：
+   *  true 時卡片仍可能是 `config_unreadable`（內容讓專案掃不出來）。 */
+  config_readable: boolean;
+  limits: { per_run: number; total: number };
+  total_active: number;
+  /** `skipped`＝檔名不合格的檔案數。 */
+  inbox: { status: ReadStatus; truncated: boolean; skipped: number; items: LaunchItem[] };
+  /** 這次啟動建立的，含已結束。 */
+  runs: RunView[];
+}
+
+export interface RunView {
+  run_id: string;
+  active: boolean;
+  ended_reason: null | "closed" | "exited";
+  dispatcher: { session_id: string; alive: boolean; project_path: string; account: string };
+  proposals: { status: ReadStatus; truncated: boolean; skipped: number; items: LaunchItem[] };
+  /** 程序還沒確認結束的。 */
+  workers: WorkerView[];
+}
+
+export interface WorkerView {
+  ws: string;
+  session_id: string;
+  title: string;
+  project_path: string;
+  account: string;
+}
+
+export interface LaunchItem {
+  kind: "proposal" | "inbox" | "manual";
+  run_id: string;
+  id: string;
+  title: string;
+  mtime: number | null;
+  state: "pending" | "created";
+  /** 非 null 時不得提供同意按鈕。 */
+  blocked: string | null;
+  maybe_processed: boolean;
+  fingerprint: string;
+  snapshot: null | {
+    project_path: string;
+    account: string;
+    config_dir: string;
+    ws: string | null;
+    session_name: string;
+    preamble: string;
+    brief: string;
+  };
+  /** 最近一次的結果，含被拒絕的。 */
+  result: LaunchResult | null;
+}
+
+export interface LaunchResult {
+  attempt_id: string;
+  outcome: "created" | "rejected" | "failed" | "never_ran";
+  code: string | null;
+  role: "dispatcher" | "worker" | null;
+  run_id: string | null;
+  ws: string | null;
+  session_id: string | null;
+  title: string;
+  project_path: string;
+  account: string;
+}
+
+export interface LaunchRequestItem {
+  kind: LaunchItem["kind"];
+  run_id: string;
+  id: string;
+  fingerprint: string;
+  attempt_id: string;
+}
+
+export class DispatchError extends Error {
+  /** `code`＝sidecar 的判別碼，沒有就是 null；`status`＝HTTP 狀態，沒拿到回應是 0。 */
+  constructor(readonly code: string | null, readonly status: number) {
+    super(code ?? `HTTP ${status}`);
+    this.name = "DispatchError";
+  }
+}
+
+async function send(url: string, init: RequestInit): Promise<unknown> {
+  const resp = await fetch(url, init);
+  if (!resp.ok) {
+    let code: string | null = null;
+    try {
+      const body = await resp.json();
+      if (typeof body?.error === "string") code = body.error;
+    } catch {
+      /* 非 JSON → 只有狀態碼 */
+    }
+    throw new DispatchError(code, resp.status);
+  }
+  try {
+    return await resp.json();
+  } catch {
+    throw new DispatchError(null, resp.status);
+  }
+}
+
+async function request<T>(port: number, method: string, path: string, body?: object): Promise<T> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  // 自己比時間，不只靠中止：中止之後才回來的內容也不會被呼叫端拿到
+  const deadline = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(new DispatchError(null, 0));
+    }, REQUEST_TIMEOUT_MS);
+  });
+  const init: RequestInit = {
+    method,
+    headers: { ...(body ? { "Content-Type": "application/json" } : {}), ...authHeaders() },
+    ...(body ? { body: JSON.stringify(body) } : {}),
+    signal: controller.signal,
+  };
+  try {
+    return (await Promise.race([send(`http://127.0.0.1:${port}${path}`, init), deadline])) as T;
+  } catch (e) {
+    throw e instanceof DispatchError ? e : new DispatchError(null, 0);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const seg = encodeURIComponent;
+
+export async function fetchDispatchState(port: number, lang: DispatchLang): Promise<DispatchState> {
+  const state = await request<DispatchState>(port, "GET", `/api/dispatch/state?lang=${lang}`);
+  // 沒有 boot_id 就分不出是哪一次啟動的內容
+  if (typeof state?.boot_id !== "string") throw new DispatchError(null, 200);
+  return state;
+}
+
+export function endDispatchRun(
+  port: number, runId: string, bootId: string,
+): Promise<{ boot_id: string; run_id: string; ended: true }> {
+  return request(port, "POST", `/api/dispatch/runs/${seg(runId)}/end`, { boot_id: bootId });
+}
+
+export function fetchManualDraft(port: number, lang: DispatchLang): Promise<{ boot_id: string; item: LaunchItem }> {
+  return request(port, "GET", `/api/dispatch/manual-draft?lang=${lang}`);
+}
+
+export function postLaunch(
+  port: number, bootId: string, lang: DispatchLang, items: LaunchRequestItem[],
+): Promise<{ boot_id: string; results: LaunchResult[] }> {
+  return request(port, "POST", "/api/dispatch/launch", { boot_id: bootId, lang, items });
+}
+
+export function settleAttempt(
+  port: number, attemptId: string, bootId: string,
+): Promise<{ boot_id: string; result: LaunchResult }> {
+  return request(port, "POST", `/api/dispatch/attempts/${seg(attemptId)}/settle`, { boot_id: bootId });
+}
+
+export function redrawSession(
+  port: number, sessionId: string, bootId: string, rows: number, cols: number,
+): Promise<{ boot_id: string }> {
+  return request(port, "POST", `/api/dispatch/sessions/${seg(sessionId)}/redraw`, { boot_id: bootId, rows, cols });
+}
+
+export async function resizeDispatchSession(
+  port: number, sessionId: string, rows: number, cols: number,
+): Promise<void> {
+  await request(port, "POST", `/api/sessions/${seg(sessionId)}/resize`, { rows, cols });
+}
+
+/** 關不掉時拋 `code: "still_running"`，可以再試。 */
+export async function closeDispatchWorker(port: number, sessionId: string): Promise<void> {
+  await request(port, "DELETE", `/api/sessions/${seg(sessionId)}`);
+}

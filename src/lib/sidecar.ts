@@ -510,6 +510,7 @@ export interface AppConfigData {
   // 後端 to_dict 總是回傳；標選用是為相容舊前端快取（無此欄視為未設），讀取端一律 ?? "" 兜底
   kms_root?: string;  // KMS（Obsidian 知識庫）根目錄，raw 含 ~；未設為空字串
   backup_dir?: string;  // 備份輸出目錄，raw 含 ~；未設為空字串（刻意沒有預設值）
+  dispatcher_project?: string;  // 總調度的專案路徑；未設為空字串。讀取一律走 readDispatcherProject
   subscriptions?: SubscriptionItem[];  // 後端 to_dict 總是回傳此欄；舊前端快取若無此欄視為空陣列
   // startup-only metadata：僅 GET /api/config 與 onboard 回應帶（設定檔不存在為 true）。
   // 其他 config write 不帶 → 寫入後此欄位為 undefined 屬正常；只在 App 啟動讀一次決定是否進

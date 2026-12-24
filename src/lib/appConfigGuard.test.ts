@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { isUsableConfig, readVaultConfig } from "./appConfigGuard";
+import { isUsableConfig, readDispatcherProject, readVaultConfig } from "./appConfigGuard";
 
 // 一份合法的最小 config：每個必要欄位都在、選用欄位不給（模擬舊快取）
 const base = () => ({
@@ -165,5 +165,22 @@ describe("readVaultConfig", () => {
   it("合法的照讀", () => {
     expect(readVaultConfig({ ...base(), vault: { enabled: true, repo: "/r", python: "/p", localai_home: "/h" } }))
       .toEqual({ enabled: true, repo: "/r", python: "/p", localai_home: "/h" });
+  });
+});
+
+describe("調度專案設定", () => {
+  // 這個欄位壞掉只該讓調度功能當成沒設定，不能讓整個 app 卡在啟動畫面
+  it("dispatcher_project 不是字串時 isUsableConfig 仍通過，readDispatcherProject 回空字串", () => {
+    for (const bad of [1, null, true, ["/p/demo"], { path: "/p/demo" }]) {
+      const config = { ...base(), dispatcher_project: bad };
+      expect(isUsableConfig(config)).toBe(true);
+      expect(readDispatcherProject(config as never)).toBe("");
+    }
+  });
+
+  it("沒有設定或 config 還沒載入時回空字串，是字串就照讀", () => {
+    expect(readDispatcherProject(null)).toBe("");
+    expect(readDispatcherProject(base())).toBe("");
+    expect(readDispatcherProject({ ...base(), dispatcher_project: "/p/demo" })).toBe("/p/demo");
   });
 });
