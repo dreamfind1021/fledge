@@ -340,7 +340,9 @@ def put_dispatcher_project(body: DispatcherProjectBody):
         if path is None:
             return JSONResponse(status_code=400, content={"error": "unknown_project"})
         config.dispatcher_project = path
-        config.save()
+        # 還沒有設定檔時的清除沒有東西要存：存了會建出設定檔，首次設定就被當成做過了
+        if path or config.path.exists():
+            config.save()
         return config.to_dict()
 
 

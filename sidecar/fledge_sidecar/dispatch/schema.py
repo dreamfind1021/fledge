@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import re
 import unicodedata
 from dataclasses import dataclass
 
@@ -20,8 +21,12 @@ _INVISIBLE_RANGES = (
     (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0x1BCA0, 0x1BCA3),
     (0x1D173, 0x1D17A), (0xE0000, 0xE0FFF),
 )
-# 組成表情符號要用的兩個（連接符、彩色樣式選擇符），唯一的例外
-_EMOJI_JOINERS = frozenset("\u200d\ufe0f")
+# 組成表情符號要用的兩個，單獨看也是看不見的字，只在表情裡放行
+_JOINER, _COLOR_STYLE = "\u200d", "\ufe0f"
+# 類別不是符號、但有彩色樣式的那幾個
+_EMOJI_BY_NAME = frozenset("\u2139\u203c\u2049\u3030")
+_BRAILLE_BLANK = "\u2800"          # 類別是符號，畫面上卻是空白
+_SHOWN = re.compile(rf"[^\s{_JOINER}{_COLOR_STYLE}{_BRAILLE_BLANK}]")
 _LINE_BREAKS = frozenset("\n\r\u2028\u2029")
 
 
@@ -36,24 +41,58 @@ class Request:
     problem: str | None
 
 
+def _is_blank(text: str) -> bool:
+    """畫面上看起來是空的，不只是空字串。"""
+    return _SHOWN.search(text) is None
+
+
 def _is_banned(char: str) -> bool:
-    if char in _EMOJI_JOINERS:
-        return False
     if unicodedata.category(char) in _BANNED_CATEGORIES:
         return True
     return any(first <= ord(char) <= last for first, last in _INVISIBLE_RANGES)
 
 
+def _is_emoji_base(char: str) -> bool:
+    if char in _EMOJI_BY_NAME:
+        return True
+    # Cn（尚未指定）也算：舊版 Python 不認得的新表情。它包含一些看不見的碼位，要排除
+    return (not char.isascii() and char != _BRAILLE_BLANK
+            and unicodedata.category(char) in {"So", "Sk", "Sm", "Cn"} and not _is_banned(char))
+
+
+def _is_emoji_joiner(text: str, index: int) -> bool:
+    """這個位置是不是表情符號裡的連接符或彩色樣式選擇符。
+
+    別的位置不放行：一長串可以把看不見的內容編進去，畫面上只有一句正常的話。"""
+    before, after = text[max(index - 2, 0):index], text[index + 1:index + 2]
+    if text[index] == _COLOR_STYLE:
+        if before and before[-1] in "0123456789#*":
+            return after == "\u20e3"                        # 鍵帽，例如 1️⃣
+        return before != "" and _is_emoji_base(before[-1])
+    if text[index] == _JOINER:
+        joined = before[:-1] if before.endswith(_COLOR_STYLE) else before[-1:]
+        return joined != "" and after != "" and _is_emoji_base(joined) and _is_emoji_base(after)
+    return False
+
+
+def _is_banned_at(text: str, index: int) -> bool:
+    return _is_banned(text[index]) and not _is_emoji_joiner(text, index)
+
+
+def _without_banned(text: str) -> str:
+    return "".join(char for index, char in enumerate(text) if not _is_banned_at(text, index))
+
+
 def line_problem(value: object, max_len: int) -> str | None:
     """單行標題的檢查；None＝合格。"""
-    if not isinstance(value, str) or not value.strip():
+    if not isinstance(value, str) or _is_blank(value):
         return "empty"
     if len(value) > max_len:
         return "too_long"
     # 換行本身也是控制字元，要先判，回報才分得出來
     if any(char in _LINE_BREAKS for char in value):
         return "multiline"
-    if any(_is_banned(char) for char in value):
+    if any(_is_banned_at(value, index) for index in range(len(value))):
         return "control"
     # 標題會進工作分頁的名稱：開頭像指令、或含檔案引用與指令語法的一律不收
     if "@" in value or "`" in value or value.lstrip().startswith(("/", "!", "#")):
@@ -62,21 +101,25 @@ def line_problem(value: object, max_len: int) -> str | None:
 
 
 def display_text(value: object, max_len: int) -> str:
-    """不合格的標題只供顯示用：拿掉禁用字元，超長截斷（含「…」不超過 max_len）。"""
+    """不合格的標題只供顯示用：拿掉禁用字元，超長截斷（含「…」不超過 max_len）。
+
+    先切再過濾：請求檔可以很大，而且每次輪詢都會重讀。切過的一律以「…」結尾。"""
     if not isinstance(value, str):
         return ""
-    cleaned = "".join(char for char in value if not _is_banned(char))
-    if len(cleaned) <= max_len:
+    head = value[:max_len * 4]
+    cleaned = _without_banned(head)
+    if len(head) == len(value) and len(cleaned) <= max_len:
         return cleaned
-    return cleaned[:max_len - 1] + "…"
+    # 可能剛好切在組合表情中間，留下後面沒有東西的連接符，所以再過濾一次
+    return _without_banned(cleaned[:max_len - 1]) + "…"
 
 
 def _brief_problem(brief: str) -> str | None:
-    if not brief.strip():
+    if _is_blank(brief):
         return "brief_empty"
     if len(brief) > limits.BRIEF_MAX:
         return "brief_too_long"
-    if any(char not in "\n\t" and _is_banned(char) for char in brief):
+    if any(char not in "\n\t" and _is_banned_at(brief, index) for index, char in enumerate(brief)):
         return "brief_has_control"
     return None
 

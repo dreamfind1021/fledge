@@ -578,6 +578,38 @@ def test_put_unknown_dispatcher_project_is_400(dispatcher_setting, tmp_path, mon
     assert _saved_dispatcher(cfg_path) == str(root / "hub")
 
 
+def test_broken_dispatcher_project_does_not_break_other_settings(dispatcher_setting):
+    """設定檔裡這一欄壞掉（孤立的半個字元）：App 照樣開得起來，其他設定照樣存得進去。"""
+    client, cfg_path, _ = dispatcher_setting
+    data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    data["dispatcher_project"] = "/p\ud800"
+    cfg_path.write_text(json.dumps(data), encoding="utf-8")
+    config = client.get("/api/config")
+    assert config.status_code == 200
+    assert config.json()["dispatcher_project"] == ""
+    state = client.get("/api/dispatch/state?lang=zh-TW")
+    assert (state.status_code, state.json()["enabled"]) == (200, False)
+    saved = client.put("/api/config/subscriptions", json={"subscriptions": [{"name": "Max", "monthly_cost": 100}]})
+    assert saved.status_code == 200
+    written = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert (written["subscriptions"][0]["name"], written["dispatcher_project"]) == ("Max", "")
+
+
+@pytest.mark.parametrize("path,status", [("", 200), ("/nowhere", 400)], ids=["clear", "set"])
+def test_dispatcher_project_before_first_setup_leaves_no_config(tmp_path, monkeypatch, path, status):
+    """設定檔還不存在：不能因為清除一個沒設過的東西就建出來，首次設定會被當成做過了。"""
+    cfg_path = tmp_path / "fresh" / "config.json"
+    monkeypatch.setenv("FLEDGE_CONFIG_PATH", str(cfg_path))
+    client = TestClient(create_app(), raise_server_exceptions=False)
+    assert client.get("/api/config").json()["is_first_run"] is True
+    got, body = _put_dispatcher(client, path)
+    assert got == status
+    if status == 200:
+        assert body["dispatcher_project"] == ""
+    assert not cfg_path.exists()
+    assert client.get("/api/config").json()["is_first_run"] is True
+
+
 def test_put_dispatcher_project_rejects_unknown_fields(dispatcher_setting):
     client, _, root = dispatcher_setting
     body = {"path": str(root / "hub"), "account": "work"}

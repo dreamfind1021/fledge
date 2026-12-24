@@ -29,7 +29,7 @@ def test_line_problem(text, want):
     ("a\u061cb", "control"), ("a\u200bb", "control"), ("a\u200eb", "control"), ("a\u200fb", "control"),
     ("a\u202ab", "control"), ("a\u2066b", "control"), ("a\u2069b", "control"), ("a\ufeffb", "control"),
     ("\u3000/help", "special"), ("a@b", "special"),
-    ("👨\u200d👩", None),                      # U+200D 是組合 emoji 用的，不在清單上
+    ("👨\u200d👩", None),                      # U+200D 在組合表情裡放行
 ], ids=["blank", "cr", "u2028", "u2029", "tab", "nul", "nel", "surrogate", "alm", "zwsp", "lrm", "rlm",
         "lre", "lri", "pdi", "bom", "ideographic-space-slash", "at-inside", "zwj"])
 def test_line_problem_character_rules(text, want):
@@ -134,7 +134,7 @@ def test_problem_priority():
     assert _parse(_data(**everything)).problem == "brief_empty"
 
 
-# 每一段的頭尾；中間的 U+200D 與 U+FE0F 是組成表情符號要用的，另外測它們放行
+# 每一段的頭尾；U+200D 與 U+FE0F 要看前後的字，另外測
 _INVISIBLE_EDGES = [
     0x00AD, 0x0600, 0x061C, 0x200B, 0x200C, 0x200E, 0x202A, 0x202E, 0x2066, 0x2069, 0xFEFF,      # Cf
     0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x180B, 0x180F, 0x2060, 0x2065, 0x206F, 0x3164,
@@ -151,11 +151,85 @@ def test_invisible_characters_are_banned(code):
     assert schema.display_text(text, 80) == "ab"
 
 
+_EMOJI = {
+    "family": "\U0001F468\u200d\U0001F469\u200d\U0001F467", "heart": "\u2764\ufe0f",
+    "rainbow-flag": "\U0001F3F3\ufe0f\u200d\U0001F308",
+    "astronaut-tone": "\U0001F9D1\U0001F3FD\u200d\U0001F680",
+    "eye-bubble": "\U0001F441\ufe0f\u200d\U0001F5E8\ufe0f",
+    "heart-fire": "\u2764\ufe0f\u200d\U0001F525", "head-shake": "\U0001F642\u200d\u2194\ufe0f",
+    "keycap-1": "1\ufe0f\u20e3", "keycap-hash": "#\ufe0f\u20e3",
+    "info": "\u2139\ufe0f", "bangbang": "\u203c\ufe0f", "interrobang": "\u2049\ufe0f",
+    "wavy-dash": "\u3030\ufe0f", "copyright": "\u00a9\ufe0f", "circled-m": "\u24c2\ufe0f",
+    "congratulations": "\u3297\ufe0f", "flag-tw": "\U0001F1F9\U0001F1FC", "thumb-tone": "\U0001F44D\U0001F3FD",
+    # 直譯器的 Unicode 資料還不認得的新表情：不能因為版本舊就把它擋掉
+    "unassigned": "\U0001F9D1\u200d\U0001FAEA\ufe0f",
+}
+
+
 @pytest.mark.parametrize("text", [
-    "\U0001F468\u200d\U0001F469\u200d\U0001F467", "\u2764\ufe0f", "\U0001F44D\U0001F3FD",
-    "1\ufe0f\u20e3", "\U0001F1F9\U0001F1FC", "，。！？：；（）「」、", "甲\u3000乙",
-], ids=["family-zwj", "heart-vs16", "skin-tone", "keycap", "flag", "fullwidth-punct", "ideographic-space"])
-def test_emoji_and_cjk_text_is_allowed(text):
+    "{}", "請看{}這裡", "done {} thanks", "{0}{0}",
+], ids=["alone", "in-chinese", "in-english", "twice"])
+@pytest.mark.parametrize("name", _EMOJI)
+def test_emoji_is_allowed(name, text):
+    text = text.format(_EMOJI[name])
+    # 「#」開頭的標題另有規則（像指令），這裡只看表情符號本身
+    assert schema.line_problem(text, 80) == ("special" if text.startswith("#") else None)
+    assert _parse(_data(brief=text)).problem is None
+    assert _parse(_data(brief=text)).brief == text
+    assert schema.display_text(text, 80) == text
+
+
+@pytest.mark.parametrize("text", ["，。！？：；（）「」、", "甲\u3000乙"], ids=["fullwidth-punct", "ideographic-space"])
+def test_cjk_text_is_allowed(text):
     assert schema.line_problem(text, 80) is None
     assert _parse(_data(brief=text)).problem is None
     assert schema.display_text(text, 80) == text
+
+
+_HIDDEN_BITS = "".join("\u200d" if bit == "0" else "\ufe0f" for bit in "0110010100" * 20)
+
+
+@pytest.mark.parametrize("text,shown", [
+    ("請更新說明。" + _HIDDEN_BITS, "請更新說明。"),
+    ("\u200d".join("請更新說明"), "請更新說明"), ("\ufe0f".join("請更新說明"), "請更新說明"),
+    ("好\U0001F44D" + _HIDDEN_BITS, "好\U0001F44D"),
+    ("\u2764\ufe0f\ufe0f", "\u2764\ufe0f"), ("\U0001F468\u200d\u200d\U0001F469", "\U0001F468\U0001F469"),
+    ("\U0001F468\u200d", "\U0001F468"), ("\u200d\U0001F468", "\U0001F468"), ("a\u200d\U0001F468", "a\U0001F468"),
+    ("\U0001F468\u200da", "\U0001F468a"), ("1\ufe0f", "1"), ("1\ufe0fa", "1a"), ("a\ufe0f\u20e3", "a\u20e3"),
+    ("a\u2800\ufe0f", "a\u2800"),                     # 點字空白的類別跟表情一樣，但畫面上什麼都沒有
+    ("a\ufff0\ufe0f", "a"),                          # 尚未指定、但本來就看不見的字，不能當成新表情
+], ids=["bits-after-sentence", "zwj-between", "vs16-between", "bits-after-emoji", "vs16-twice", "zwj-twice",
+        "zwj-last", "zwj-first", "letter-before-zwj", "letter-after-zwj", "digit-vs16", "digit-vs16-letter",
+        "letter-keycap", "braille-vs16", "invisible-unassigned"])
+def test_emoji_joiners_outside_emoji_are_banned(text, shown):
+    assert schema.line_problem(text, 300) == "control"
+    assert _parse(_data(brief=text)).problem == "brief_has_control"
+    assert schema.display_text(text, 300) == shown
+
+
+@pytest.mark.parametrize("text", [
+    "\u200d", "\ufe0f", "\u2800", "\u3000\u200d", " \u2800\ufe0f\u200d ", "\u200d" * 81,
+], ids=["zwj", "vs16", "braille-blank", "ideographic-space-zwj", "mixed", "over-limit"])
+def test_blank_looking_text_is_empty(text):
+    assert schema.line_problem(text, 80) == "empty"
+    assert _parse(_data(title=text)).problem == "title_invalid"
+    assert _parse(_data(brief=text)).problem == "brief_empty"
+
+
+def test_display_text_work_does_not_grow_with_input(monkeypatch):
+    """請求檔可以很大，而且每次輪詢都重讀：看的字數要有固定上限。"""
+    calls = []
+    real = schema._is_banned
+    monkeypatch.setattr(schema, "_is_banned", lambda char: calls.append(char) or real(char))
+    assert schema.display_text("字" * 130_000, 80) == "字" * 79 + "…"
+    assert 80 <= len(calls) <= 80 * 8
+    calls.clear()
+    assert _parse(_data(title="字" * 40_000)).problem == "title_invalid"
+    assert 80 <= len(calls) <= 80 * 8
+
+
+def test_display_text_marks_every_cut():
+    # 切掉的部分沒有看過，剩下的再短也要說「後面還有」
+    assert schema.display_text("\x00" * 5000 + "字", 80) == "…"
+    # 剛好切在組合表情中間：連接符後面接的不再是表情
+    assert schema.display_text("字" * 77 + "\U0001F468\u200d\U0001F469字", 80) == "字" * 77 + "\U0001F468…"

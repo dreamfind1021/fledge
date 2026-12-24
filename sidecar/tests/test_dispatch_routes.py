@@ -268,6 +268,16 @@ def test_state_says_when_config_is_unreadable(rig):
     assert seen() == (True, False)
 
 
+def test_live_run_stays_visible_when_config_file_vanishes(rig):
+    """整份設定檔不見、但還有活著的一輪：面板要留著，提案說明是設定讀不到。"""
+    run = rig.open_run()
+    rig.write("p1", run.run_id)
+    rig.config_path.unlink()
+    state = rig.state()
+    assert (state["enabled"], view.is_enabled()) == (True, True)
+    assert rig.proposals(run.run_id)["p1"]["blocked"] == "config_unreadable"
+
+
 def test_live_sessions_stay_visible_when_setting_vanishes(rig):
     run = rig.open_run()
     rig.write("p1", run.run_id)

@@ -568,6 +568,13 @@ def test_dispatcher_project_non_string_reads_as_empty(tmp_path: Path, raw):
     assert AppConfig.load(path).dispatcher_project == ""
 
 
+def test_dispatcher_project_that_cannot_be_encoded_reads_as_empty(tmp_path: Path):
+    # 留著的話，讀設定的回應與之後每一次存檔都編不成 UTF-8
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({"accounts": {}, "dispatcher_project": "/p\ud800"}), encoding="utf-8")
+    assert AppConfig.load(path).dispatcher_project == ""
+
+
 def test_dispatcher_project_absent_from_old_config(tmp_path: Path):
     path = tmp_path / "config.json"
     path.write_text(json.dumps({"accounts": {"work": {"config_dir": "~/.claude"}}}),

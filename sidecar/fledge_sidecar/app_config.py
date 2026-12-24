@@ -160,6 +160,18 @@ def _load_for_conflict(target: Path) -> AppConfig | None:
         return None
 
 
+def _switch_path(value: Any) -> str:
+    """功能開關用的路徑欄位：不是字串、或編不成 UTF-8（孤立的 surrogate）都讀成空字串。
+    後者留著的話，讀設定的回應與之後每一次存檔都會失敗。"""
+    if not isinstance(value, str):
+        return ""
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return ""
+    return value
+
+
 def usable_entry(item: Any, *fields: str) -> bool:
     """config 內的 root／manual 元素是否可安全消費：本身是 dict，且指定欄位皆為非空字串。
 
@@ -299,8 +311,7 @@ class AppConfig:
             # 非 dict（手編壞形狀）退空：畸形的 extra 進到 install 端點會變 500
             extra=data["extra"] if isinstance(data.get("extra"), dict) else {},
             vault=data.get("vault", {}),
-            dispatcher_project=(data["dispatcher_project"]
-                                if isinstance(data.get("dispatcher_project"), str) else ""),
+            dispatcher_project=_switch_path(data.get("dispatcher_project")),
         )
 
     def to_dict(self) -> dict[str, Any]:

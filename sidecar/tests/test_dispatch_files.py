@@ -362,8 +362,12 @@ def test_create_run_dir_checks_identity_after_reopening(root, tmp_path, monkeypa
 
 def test_module_never_removes_or_renames():
     tree = ast.parse(Path(files.__file__).read_text(encoding="utf-8"))
-    used = set()
+    used, imported = set(), set()
     for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            imported.add((node.module or "").split(".")[0])
         if isinstance(node, ast.Attribute):
             used.add(node.attr)
         elif isinstance(node, ast.Name):
@@ -371,7 +375,10 @@ def test_module_never_removes_or_renames():
         elif isinstance(node, ast.alias):
             used.add(node.name.rsplit(".", 1)[-1])
     assert "mkdir" in used, "哨兵：掃描沒掃到東西"
-    assert used & {"unlink", "remove", "rename", "replace", "link", "rmdir"} == set()
+    assert used & {"unlink", "remove", "rename", "replace", "link", "rmdir", "rmtree", "move", "removedirs",
+                   "renames", "truncate"} == set()
+    assert "os" in imported, "哨兵：沒掃到匯入"
+    assert "shutil" not in imported
 
 
 def test_dispatch_root_defaults_next_to_config(tmp_path, monkeypatch):
