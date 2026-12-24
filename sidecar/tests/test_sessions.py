@@ -18,6 +18,7 @@ from starlette.websockets import WebSocketDisconnect
 
 from conftest import StatusSeq, make_vault_env
 from conftest import pi_client as _pi_client
+from fledge_sidecar import pty_bridge
 from fledge_sidecar.api import workstation_status
 from fledge_sidecar.api.workstation_status import WorkstationStatusError
 from fledge_sidecar.app import create_app
@@ -1405,7 +1406,9 @@ class _Deaf(SimpleNamespace):
 
 def _pending(session_id: str) -> int:
     """還沒寫進終端機的位元組數。"""
-    return sr._tracked_input.size(session_id)
+    inputs = sr._tracked_input
+    with inputs._lock:
+        return sum(map(len, inputs._queues.get(session_id, ())))
 
 
 @pytest.fixture
@@ -1634,6 +1637,13 @@ def test_slow_failed_close_is_not_retried(tracked, monkeypatch):
     del session._control.end_process
 
 
+def test_close_retry_matches_bridge_close_steps():
+    steps = sum(limit for _sig, limit in pty_bridge._TRACKED_CLOSE_STEPS)
+    assert sr._CLOSE_RETRY_SECONDS == steps, (
+        "關閉的重試時間要等於 bridge 各步的總和：較短的話，別人正在關時會誤報關不掉；較長的話，"
+        "真的關不掉的會整輪重來。改了 _TRACKED_CLOSE_STEPS 就要一起改 _CLOSE_RETRY_SECONDS")
+
+
 def test_pressing_close_twice_never_reports_failure(tracked):
     """第二次按下時第一次還在關：那不是「關不掉」，等它有結果再回答。"""
     stubborn = tracked.script("stubborn", "trap '' HUP\necho READY\nwhile :; do sleep 0.1; done\n")
@@ -1704,6 +1714,28 @@ def test_ws_exit_ends_run_then_closes_4001(tracked, monkeypatch):
     assert tracked.events(session.session_id) == ["open", "close"]
 
 
+def test_app_shutdown_while_ending_waits_for_gate(tracked, monkeypatch):
+    """總調度結束、收尾正在執行緒裡等閘門時 app 關閉：開始與結束各記一次、不留東西、放開後走得完。"""
+    run_id, session = tracked.dispatcher(tracked.script("talker", _TALKER))
+    sid = session.session_id
+    is_waiting = threading.Event()
+    real = registry.end_run_by_session
+    monkeypatch.setattr(registry, "end_run_by_session", lambda s: (is_waiting.set(), real(s)))
+    client = TestClient(create_app())
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(client)
+        ws = stack.enter_context(client.websocket_connect(f"/ws/{sid}"))
+        with registry._gate:                         # 有別的工作正在開
+            ws.send_bytes(b"quit\n")
+            assert is_waiting.wait(5)
+            leaving = _Background(stack.pop_all().close)      # 連線斷掉、app 關閉
+            _until(lambda: tracked.events(sid) == ["open", "close"], what="程序由 app 關閉收尾")
+            assert tracked.bridge.live_ids() == set()
+        leaving.result(5)
+    assert tracked.events(sid) == ["open", "close"]
+    assert _ended_reason(run_id) == "exited"
+
+
 def test_ws_disconnect_keeps_tracked_session(tracked):
     run_id, session = tracked.dispatcher()
     with tracked.serve() as client:
@@ -1726,9 +1758,10 @@ def test_paused_tracked_session_counts_as_attached(tracked):
         assert session._control._attached == 1
 
 
-# --- 輸入：排隊，不占住事件迴圈（裁定 P18）---
+# --- 輸入：排隊寫，事件迴圈與接收迴圈都不等它 ---
 
 _WEDGE = b"x" * 100_000        # 遠超過終端機的輸入緩衝，程式不讀就一定寫不完
+_BACKLOG = [bytes([65 + i]) * 1_000_000 for i in range(5)]      # 很多：停止接收的話早就停了
 
 
 def test_only_tracked_input_leaves_the_event_loop(tracked, monkeypatch):
@@ -1791,21 +1824,38 @@ def test_resume_works_while_write_is_blocked(tracked):
         assert _pending(deaf.id) == len(_WEDGE)
 
 
-def test_input_survives_disconnect_and_keeps_order(tracked):
-    """斷線時還沒寫完的繼續寫；重新連上之後打的排在後面。"""
-    deaf = tracked.deaf()
-    first = [bytes([65 + i]) * 20_000 for i in range(5)]
-    second = [bytes([97 + i]) * 3_000 for i in range(5)]
+def test_large_backlog_does_not_stop_receiving(tracked):
+    """積壓很多時照常接收：停下來的話，恢復讀取與斷線都看不到，連線的保活也收不到回應而被切斷。"""
+    deaf = tracked.deaf(ticks=True)
     with tracked.serve() as client:
-        for batch in (first, second):
-            with tracked.connect(client, deaf.id) as ws:
+        with tracked.connect(client, deaf.id) as ws:            # 離開時會確認斷線有被處理
+            for chunk in _BACKLOG:
+                ws.send_bytes(chunk)
+            ws.send_text(json.dumps({"type": "pause"}))
+            _until(lambda: not _still_flows(ws, b"tick"), what="輸出暫停")
+            ws.send_text(json.dumps({"type": "resume"}))
+            _collect(ws, b"tick")
+            ws.send_bytes(b"last")
+            _until(lambda: _pending(deaf.id) == 5_000_004, what="全部收下")
+        assert deaf.heard() == b""
+
+
+def test_input_survives_disconnect_and_keeps_order(tracked):
+    """斷線前送的全部排在重新連上之後送的前面，一個位元組都不少；積壓再多也一樣。"""
+    deaf = tracked.deaf()
+    rounds = [[*_BACKLOG, *(b"%d" % i * 1_000 for i in range(5))],
+              [bytes([97 + i]) * 700 for i in range(5)],
+              [bytes([107 + i]) * 700 for i in range(5)]]
+    sent = b"".join(chunk for batch in rounds for chunk in batch)
+    with tracked.serve() as client:
+        for batch in rounds:
+            with tracked.connect(client, deaf.id) as ws:       # 送完立刻斷線，不等它收下
                 for chunk in batch:
                     ws.send_bytes(chunk)
-                _until(lambda: _pending(deaf.id) >= sum(map(len, batch)), what="輸入都收下")
-        assert _pending(deaf.id) == 115_000          # 沒有人連著，一個位元組都沒少
+        assert _pending(deaf.id) == len(sent)                   # 沒有人連著，都還在
         deaf.listen()
-        _until(lambda: len(deaf.heard()) >= 115_000, what="程式收到全部輸入")
-    assert deaf.heard() == b"".join(first + second)
+        _until(lambda: len(deaf.heard()) >= len(sent), seconds=20, what="程式收到全部輸入")
+    assert deaf.heard() == sent
 
 
 def test_input_never_crosses_sessions_or_connections(tracked):
@@ -1877,56 +1927,17 @@ def test_one_failed_write_does_not_block_the_rest(tracked, monkeypatch):
         _collect(ws, b"good")
 
 
-# --- 輸入：上限（裁定 P20）---
-
-@pytest.fixture
-def small_limit(monkeypatch) -> int:
-    limit = 50_000
-    monkeypatch.setattr(sr, "_MAX_PENDING_INPUT_BYTES", limit)
-    return limit
-
-
-def test_input_at_limit_waits_without_deadlock_or_loss(tracked, small_limit):
-    """到上限：不收新的、不丟；輸出即使在暫停中也照送，否則兩邊互等。有空位後回到暫停。"""
-    deaf = tracked.deaf(ticks=True)
-    chunks = [bytes([65 + i]) * 20_000 for i in range(6)]
-    with tracked.serve() as client, tracked.connect(client, deaf.id) as ws:
-        ws.send_text(json.dumps({"type": "pause"}))
-        for chunk in chunks:
-            ws.send_bytes(chunk)
-        # 收第三筆之前是 40000，還沒到上限，整筆收下；之後就停
-        _until(lambda: _pending(deaf.id) == 60_000, what="收到上限為止")
-        _until(lambda: _still_flows(ws, b"tick"), what="暫停中的輸出仍然送出")
-        assert _within(2, client.get, "/api/health").status_code == 200
-        assert _pending(deaf.id) == 60_000
-
-        deaf.listen()
-        _until(lambda: len(deaf.heard()) >= 120_000, seconds=10, what="程式收到全部輸入")
-        assert deaf.heard() == b"".join(chunks)
-        _until(lambda: not _still_flows(ws, b"tick"), what="回到暫停")
-        ws.send_text(json.dumps({"type": "resume"}))
-        _collect(ws, b"tick")
-
-
-def test_gate_stays_open_after_limit_when_it_was_open(tracked, small_limit):
-    deaf = tracked.deaf(ticks=True)
-    with tracked.serve() as client, tracked.connect(client, deaf.id) as ws:
-        ws.send_bytes(b"x" * 60_000)
-        _until(lambda: _pending(deaf.id) == 60_000, what="到上限")
-        deaf.listen()
-        _until(lambda: len(deaf.heard()) >= 60_000, seconds=10, what="寫完")
-        assert _still_flows(ws, b"tick")
-
+# --- 輸入：積壓與關閉 ---
 
 @pytest.mark.parametrize("how", ["delete", "exit"])
-def test_limit_wait_is_released_when_session_ends(tracked, small_limit, how):
-    """等在上限時程序沒了：處理要結束，不能留下永遠等著的東西（執行緒由 fixture 檢查）。"""
+def test_backlog_is_released_when_session_ends(tracked, how):
+    """還有很多沒寫就結束：處理與寫入執行緒都要離開，佇列要拿掉，不能一直占著記憶體。"""
     deaf = tracked.deaf()
     with tracked.serve() as client:
         with tracked.connect(client, deaf.id, wait_detached=False) as ws:
-            for _ in range(5):
-                ws.send_bytes(b"x" * 20_000)
-            _until(lambda: _pending(deaf.id) == 60_000, what="到上限")
+            for chunk in _BACKLOG:
+                ws.send_bytes(chunk)
+            _until(lambda: _pending(deaf.id) == 5_000_000, what="全部收下")
             if how == "delete":
                 assert _within(4, client.delete, f"/api/sessions/{deaf.id}").status_code == 200
             else:
@@ -1934,47 +1945,42 @@ def test_limit_wait_is_released_when_session_ends(tracked, small_limit, how):
             _, closed, _ = _within(6, _collect_until_close, ws, 5.0)
             assert closed is not None and closed["code"] == 4001
             _until(lambda: deaf.session._control._attached == 0, what="處理結束")
-        _until(lambda: _pending(deaf.id) == 0, what="佇列清空")
+        _until(lambda: deaf.id not in sr._tracked_input._queues, what="佇列拿掉")
 
 
-def test_limit_applies_per_session(tracked, small_limit):
-    full, other = tracked.deaf("full"), tracked.start()
+def test_many_small_inputs_are_released_quickly(tracked):
+    """剩下的一筆一筆清掉；筆數再多也不能拖著不走。"""
+    deaf = tracked.deaf()
+    sr._tracked_input.put(deaf.id, _WEDGE)
+    for _ in range(100_000):
+        sr._tracked_input.put(deaf.id, b"x")
+    assert _pending(deaf.id) == len(_WEDGE) + 100_000
+    assert sr.close_session_by_id(deaf.id) is True
+    _until(lambda: deaf.id not in sr._tracked_input._queues, seconds=5, what="佇列拿掉")
+
+
+def test_backlog_is_kept_when_close_fails(tracked, monkeypatch):
+    """關不掉、程式也沒在讀：正在寫的那一筆擋住後面的，積壓一筆都沒少，之後照順序寫完。
+
+    程式若剛好在關閉途中開始讀，排著的會被略過；那是已知限制，這裡不守。"""
+    monkeypatch.setattr(sr, "_CLOSE_RETRY_SECONDS", 0.5)
+    deaf = tracked.deaf()
+    chunks = [bytes([65 + i]) * 20_000 for i in range(5)]
+    control = deaf.session._control
+    signal_for_real, end_process = control.signal, control.end_process
     with tracked.serve() as client:
-        with tracked.connect(client, full.id, wait_detached=False) as blocked, \
-                tracked.connect(client, other.session_id) as ws:
-            blocked.send_bytes(b"x" * 60_000)
-            _until(lambda: _pending(full.id) == 60_000, what="到上限")
-            ws.send_bytes(b"hello\n")
-            _collect(ws, b"hello")
-
-
-def test_received_input_is_kept_when_client_vanishes_at_limit(tracked, small_limit):
-    """等在上限時連線沒了（送輸出失敗才發現）：已經收進來、還排在連線層的輸入也不能丟。"""
-    deaf = tracked.deaf(ticks=True)
-
-    class Vanished:
-        """連線層：輸入都已經收進來了，之後送什麼都失敗。"""
-
-        def __init__(self) -> None:
-            self.inbox = [{"type": "websocket.receive", "bytes": bytes([65 + i]) * 60_000} for i in range(3)]
-            self.inbox.append({"type": "websocket.disconnect", "code": 1006})
-
-        async def receive(self) -> dict:
-            return self.inbox.pop(0)
-
-        async def send_bytes(self, _data) -> None:
-            while _pending(deaf.id) == 0:           # 等接收那邊先到上限
-                await asyncio.sleep(0.01)
-            raise WebSocketDisconnect(1006)
-
-        async def close(self, code: int = 1000) -> None:
-            raise AssertionError("session 還活著，不能說它結束了")
-
-    _within(8, asyncio.run, sr._stream_session(Vanished(), deaf.id))
-    assert _pending(deaf.id) == 180_000
-    deaf.listen()
-    _until(lambda: len(deaf.heard()) >= 180_000, seconds=10, what="程式收到全部輸入")
-    assert deaf.heard() == b"A" * 60_000 + b"B" * 60_000 + b"C" * 60_000
+        with tracked.connect(client, deaf.id) as ws:
+            for chunk in chunks:
+                ws.send_bytes(chunk)
+        assert _pending(deaf.id) == 100_000
+        control.signal = lambda _sig: None                                  # 訊號送不出去
+        control.end_process = lambda _steps: end_process(((signal.SIGHUP, 0.3),))     # 走真的流程，只是等短一點
+        assert client.delete(f"/api/sessions/{deaf.id}").status_code == 409
+        assert _pending(deaf.id) == 100_000
+        control.signal, control.end_process = signal_for_real, end_process
+        deaf.listen()
+        _until(lambda: len(deaf.heard()) >= 100_000, what="程式收到全部輸入")
+    assert deaf.heard() == b"".join(chunks)
 
 
 # --- 一般分頁與調度分頁互不影響 ---

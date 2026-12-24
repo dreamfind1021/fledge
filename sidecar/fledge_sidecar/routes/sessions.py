@@ -55,13 +55,10 @@ _vault_session_ids: set[str] = set()
 _DRAIN_MAX_SECONDS = 2.0
 
 # ---- 以下只用在調度建立的 session（tracked）----
-# 關閉回 False 時再試多久：可能只是別人正在關（連按兩次），一下子就會有結果；真的關不掉的，
-# 一次關閉本身就會花滿這段時間，不會再試第二輪。
+# 關閉回 False 時再試多久。等於 pty_bridge._TRACKED_CLOSE_STEPS 各步時間的總和：比它短，別人正在關
+# （連按兩次）時還沒等到結果就說關不掉；比它長，真的關不掉的會整輪重來，使用者多等一倍。
 _CLOSE_RETRY_SECONDS = 3.5
 _CLOSE_RETRY_INTERVAL_SECONDS = 0.1
-# 每個 session 待寫輸入的上限：程式一直不讀時，記憶體才不會一直長。
-_MAX_PENDING_INPUT_BYTES = 4 * 1024 * 1024
-_ROOM_POLL_SECONDS = 0.05
 # 連線斷了之後，收完已經進到連線層的輸入最多等多久；最後一筆一定是斷線訊息，平常不會等到。
 _LEFTOVER_INPUT_SECONDS = 1.0
 
@@ -102,6 +99,10 @@ class _TrackedInput:
     - 佇列存在＝有一條執行緒正在寫它；寫完最後一筆就連佇列一起拿掉、結束，沒有人在空等。
       session 沒了以後 bridge 的寫入會立刻返回，剩下的很快清空，所以不必另外通知。
     - 不用 asyncio 的共用執行緒池：卡住的寫入會占掉其他分頁讀輸出用的執行緒。
+    - 不設上限。到上限就得停止接收，而停止接收時連線的保活也收不到回應，連線會被切斷：還在路上的
+      輸入丟掉，重新連上後新舊順序也可能對調。代價是程式一直不讀時，記憶體會長到 session 結束。
+    - 已知限制：關閉進行中 bridge 不收輸入。關閉送不出訊號、程式又剛好在這時開始讀的話，排著的
+      會被略過，最後沒關成也補不回來。程式沒在讀時不受影響：正在寫的那一筆會擋住後面的。
     """
 
     def __init__(self) -> None:
@@ -119,11 +120,6 @@ class _TrackedInput:
             threading.Thread(target=self._write_out, args=(session_id, queue),
                              name=f"dispatch-input-{session_id}", daemon=True).start()
             self._queues[session_id] = queue
-
-    def size(self, session_id: str) -> int:
-        """還沒寫完的位元組數，正在寫的那一筆整筆算在內。"""
-        with self._lock:
-            return sum(map(len, self._queues.get(session_id, ())))
 
     def _write_out(self, session_id: str, queue: deque[bytes]) -> None:
         while True:
@@ -574,25 +570,10 @@ async def _stream_session(websocket: WebSocket, session_id: str) -> None:
                     break
                 await websocket.send_bytes(data)
 
-    async def wait_for_input_room():
-        # 待寫的輸入到上限：先不收新的，讓壓力往前傳到前端。這段期間收不到「恢復讀取」，所以先把閘
-        # 打開、輸出照送：程式可能正卡在輸出而不讀輸入，不送就兩邊互等。連線已經斷了（pump 結束）
-        # 就不等：剩下的已經在記憶體裡，不收會丟掉。
-        if _tracked_input.size(session_id) < _MAX_PENDING_INPUT_BYTES:
-            return
-        was_open = flow_gate.is_set()
-        flow_gate.set()
-        while _tracked_input.size(session_id) >= _MAX_PENDING_INPUT_BYTES and not pump_task.done():
-            await asyncio.sleep(_ROOM_POLL_SECONDS)
-        if not was_open:
-            flow_gate.clear()
-
     async def pump_ws_to_pty():
         # WS → PTY：receive() 通用分支。receive() 不像 receive_bytes() 會自動拋
         # WebSocketDisconnect → 手動拋，保留「recv task 結束 → FIRST_COMPLETED → 收尾」競賽語義。
         while True:
-            if is_tracked:
-                await wait_for_input_room()
             message = await websocket.receive()
             if message["type"] == "websocket.disconnect":
                 raise WebSocketDisconnect(message.get("code", 1000))
