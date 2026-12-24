@@ -108,26 +108,26 @@ describe("store", () => {
   beforeEach(() => useAppStore.setState({ backendStatus: "up" }));
 
   it("舊 epoch 的回應被丟掉；epoch 相同但 boot_id 不同也被丟掉，並清掉進行中的動作", () => {
-    s().applyState(0, live());
+    s().applyState(0, live(), s().pendingEnds);
     expect(s().isCurrent(0, "b1")).toBe(true);
     s().resetForSidecar();
-    s().applyState(0, live());                          // 舊 epoch
+    s().applyState(0, live(), s().pendingEnds);                          // 舊 epoch
     expect(s().data).toBeNull();
 
-    s().applyState(1, live());
+    s().applyState(1, live(), s().pendingEnds);
     expect(s().isCurrent(1, "b1")).toBe(true);
     expect(s().isCurrent(1, "b2")).toBe(false);
-    s().applyState(1, live({ boot_id: "b2" }));         // 同一個 epoch 內 boot_id 變了
+    s().applyState(1, live({ boot_id: "b2" }), s().pendingEnds);         // 同一個 epoch 內 boot_id 變了
     expect(s().epoch).toBe(2);
     expect(s().data).toBeNull();
     expect(s().isCurrent(1, "b1")).toBe(false);         // 先前送出的動作一律不再套用
     expect(s().canAct()).toBe(false);
-    s().applyState(2, live({ boot_id: "b2" }));
+    s().applyState(2, live({ boot_id: "b2" }), s().pendingEnds);
     expect(s().data?.boot_id).toBe("b2");
   });
 
   it("backendStatus 變成 down，即使輪詢還沒失敗，canAct 也是 false", () => {
-    s().applyState(0, live());
+    s().applyState(0, live(), s().pendingEnds);
     expect(s().canAct()).toBe(true);
     for (const status of ["suspect", "down", "restarting"] as const) {
       useAppStore.setState({ backendStatus: status });
@@ -139,21 +139,21 @@ describe("store", () => {
 
   it("輪詢失敗一次：內容保留、不可操作；連續兩次才標示讀取失敗；恢復後可操作", async () => {
     const { READ_FAILED_AFTER } = await import("./useDispatchStore");
-    s().applyState(0, live());
+    s().applyState(0, live(), s().pendingEnds);
     s().recordFailure(0);
     expect(s().data?.runs).toHaveLength(1);
     expect(s().canAct()).toBe(false);
     expect(s().failures >= READ_FAILED_AFTER).toBe(false);
     s().recordFailure(0);
     expect(s().failures >= READ_FAILED_AFTER).toBe(true);
-    s().applyState(0, live());
+    s().applyState(0, live(), s().pendingEnds);
     expect(s().failures).toBe(0);
     expect(s().canAct()).toBe(true);
   });
 
   it("輪詢失敗保留 receivedAt，不變成空清單", () => {
     vi.setSystemTime(1000);
-    s().applyState(0, live());
+    s().applyState(0, live(), s().pendingEnds);
     vi.setSystemTime(9000);
     s().recordFailure(0);
     s().recordFailure(0);
@@ -164,7 +164,7 @@ describe("store", () => {
   });
 
   it("isRunOperable 只認還在進行、沒被本地結束的那一輪", () => {
-    s().applyState(0, live({ runs: [run("r1"), run("r2", false)] }));
+    s().applyState(0, live({ runs: [run("r1"), run("r2", false)] }), s().pendingEnds);
     expect(s().isRunOperable("r1")).toBe(true);
     expect(s().isRunOperable("r2")).toBe(false);
     expect(s().isRunOperable("nope")).toBe(false);
@@ -176,18 +176,18 @@ describe("store", () => {
   });
 
   it("重設之後本地結束與待送的關閉都還在；boot_id 換掉才清", () => {
-    s().applyState(0, live());
+    s().applyState(0, live(), s().pendingEnds);
     s().endRunLocally("r1");
     s().resetForSidecar();
     expect(s().pendingEnds).toEqual([{ run_id: "r1", boot_id: "b1" }]);   // 還沒確認的要繼續送
-    s().applyState(1, live());
+    s().applyState(1, live(), s().pendingEnds);
     expect(s().isRunOperable("r1")).toBe(false);
     s().confirmEnd({ run_id: "r1", boot_id: "b1" });    // 待送清單沒了，只剩本地結束擋著
     s().resetForSidecar();
-    s().applyState(2, live());                          // 重啟失敗、其實是同一個 sidecar
+    s().applyState(2, live(), s().pendingEnds);                          // 重啟失敗、其實是同一個 sidecar
     expect(s().isRunOperable("r1")).toBe(false);
     s().resetForSidecar();
-    s().applyState(3, live({ boot_id: "b2" }));
+    s().applyState(3, live({ boot_id: "b2" }), s().pendingEnds);
     expect(s().localEnded).toEqual([]);
     expect(stored()).toEqual([]);
   });
@@ -201,7 +201,7 @@ describe("store", () => {
     expect(s().localEnded).toEqual([]);
     const seen: boolean[] = [];
     const off = useDispatchStore.subscribe(() => seen.push(s().isRunOperable("r1")));
-    s().applyState(0, live({ runs: [run("r1"), run("r2")] }));
+    s().applyState(0, live({ runs: [run("r1"), run("r2")] }), s().pendingEnds);
     off();
     expect(seen).toEqual([false]);
     expect(s().isRunOperable("r2")).toBe(true);
@@ -213,9 +213,44 @@ describe("store", () => {
     localStorage.setItem(KEY, JSON.stringify([{ run_id: "r1", boot_id: "b1" }, { run_id: "gone", boot_id: null }]));
     await loadModules();                                // 第一筆是舊格式，照樣讀得懂
     expect(s().pendingEnds).toHaveLength(2);
-    s().applyState(0, live());
+    s().applyState(0, live(), s().pendingEnds);
     expect(stored()).toEqual([{ run_id: "r1", boot_id: "b1" }]);
     expect(s().pendingEnds).toEqual(stored());
+  });
+
+  it("狀態裡沒有那一輪：送出請求時就在清單裡的才清掉，之後才排進來的留著", () => {
+    s().endRunLocally("before");
+    const asked = s().pendingEnds;                      // 這時送出請求
+    s().endRunLocally("after");
+    s().applyState(0, state({ enabled: true }), asked);
+    expect(stored()).toEqual([{ run_id: "after", boot_id: null }]);
+    expect(s().pendingEnds).toEqual(stored());
+    s().applyState(0, state({ enabled: true }), s().pendingEnds);
+    expect(stored()).toEqual([]);                       // 下一次的回應還是沒有，才算不在了
+  });
+
+  it("較舊的回應裡有那一輪：剛排進來的也照樣補上啟動編號", () => {
+    const asked = s().pendingEnds;
+    s().endRunLocally("r1");
+    s().applyState(0, live(), asked);
+    expect(stored()).toEqual([{ run_id: "r1", boot_id: "b1" }]);
+    expect(s().isRunOperable("r1")).toBe(false);
+  });
+
+  it("送出請求時還在、中間已經確認的：不可操作，也不放回清單；別次啟動的不算", async () => {
+    localStorage.setItem(KEY, JSON.stringify([{ run_id: "r1", boot_id: "b1" }, { run_id: "r2", boot_id: "old" }]));
+    await loadModules();
+    useAppStore.setState({ backendStatus: "up" });
+    const asked = s().pendingEnds;
+    s().confirmEnd({ run_id: "r1", boot_id: "b1" });
+    s().confirmEnd({ run_id: "r2", boot_id: "old" });
+    const seen: boolean[] = [];
+    const off = useDispatchStore.subscribe(() => seen.push(s().isRunOperable("r1")));
+    s().applyState(0, live({ runs: [run("r1"), run("r2")] }), asked);
+    off();
+    expect(seen).toEqual([false]);
+    expect(s().localEnded).toEqual(["r1"]);
+    expect(stored()).toEqual([]);
   });
 
   it("localStorage 裡的內容壞掉時當成沒有待送的關閉", async () => {
@@ -362,6 +397,100 @@ describe("輪詢", () => {
     await tick(poll.POLL_INTERVAL_MS * 3);
     expect(s().canAct()).toBe(true);
     expect(stored()).toEqual([]);
+    expect(endCalls()).toHaveLength(0);
+  });
+
+  // 從掛上分頁、使用者關掉分頁到輪詢，整條接起來
+  const openAndClose = async () => {
+    const app = useAppStore.getState();
+    const id = app.attachSession({ sessionId: "s", projectPath: "/p/demo", account: "work", title: "總調度",
+      role: "dispatcher", runId: "r1", ws: null, reattach: false, activate: true });
+    await act(async () => { await app.closeTab(id); });
+  };
+  const watch = () => {
+    const seen: boolean[] = [];
+    useDispatchStore.subscribe(() => seen.push(s().isRunOperable("r1")));
+    return seen;
+  };
+
+  it.each([["畫面沒有重新載入", false], ["舊回應之後重新載入畫面", true]])(
+    "開工之前送出的讀取，關掉之後才回來：待送的還在，下一次讀到就送一次 /end（%s）", async (_name, isReloaded) => {
+      const first = deferred();
+      onState = () => first.promise;
+      onEnd = () => {
+        onState = () => reply(200, live({ runs: [run("r1", false)] }));
+        return reply(200, { boot_id: "b1", run_id: "r1", ended: true });
+      };
+      let hook = await startPoller();
+      let seen = watch();
+      await openAndClose();
+      onState = () => reply(200, live());
+      first.resolve(reply(200, state({ enabled: true })));     // 那時還沒有這一輪
+      await tick();
+      expect(s().data?.runs).toEqual([]);
+      expect(stored()).toEqual([{ run_id: "r1", boot_id: null }]);
+      expect(endCalls()).toHaveLength(0);
+      if (isReloaded) {
+        expect(seen).not.toContain(true);
+        hook.unmount();
+        await loadModules();
+        seen = watch();
+        hook = await startPoller();
+      }
+      await tick(poll.POLL_INTERVAL_MS * 4);
+      expect(endCalls().map((c) => [c.url, c.init!.body])).toEqual([
+        ["http://127.0.0.1:1234/api/dispatch/runs/r1/end", JSON.stringify({ boot_id: "b1" })]]);
+      expect(stored()).toEqual([]);
+      expect(seen.length).toBeGreaterThan(0);
+      expect(seen).not.toContain(true);
+
+      hook.unmount();                                          // 結束之後再重新載入
+      await loadModules();
+      hook = await startPoller();
+      expect(s().canAct()).toBe(true);
+      expect(s().isRunOperable("r1")).toBe(false);
+      hook.unmount();
+    });
+
+  it("重新載入後 /end 先確認、送出較早的讀取才回來說還在進行：不可操作，/end 不重送", async () => {
+    onState = () => { throw new TypeError("Load failed"); };
+    const before = await startPoller();
+    await openAndClose();
+    onState = () => reply(200, live());
+    await tick(poll.POLL_INTERVAL_MS);
+    expect(stored()).toEqual([{ run_id: "r1", boot_id: "b1" }]);   // 補好編號，還沒送
+    expect(endCalls()).toHaveLength(0);
+    before.unmount();
+
+    await loadModules();
+    const slow = deferred();
+    onState = () => slow.promise;
+    await startPoller();
+    expect(endCalls()).toHaveLength(1);
+    expect(stored()).toEqual([]);                                  // 已經確認
+    expect(s().data).toBeNull();
+    const seen = watch();
+    slow.resolve(reply(200, live()));
+    await tick();
+    expect(s().data?.runs[0].active).toBe(true);
+    expect(s().canAct()).toBe(true);
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen).not.toContain(true);
+    await tick(poll.POLL_INTERVAL_MS * 3);
+    expect(endCalls()).toHaveLength(1);
+    expect(s().isRunOperable("r1")).toBe(false);
+  });
+
+  it("送出請求時就在、sidecar 沒有那一輪：清掉之後就不再問", async () => {
+    onState = () => { throw new TypeError("Load failed"); };
+    await startPoller();
+    await openAndClose();
+    onState = () => reply(200, state());
+    await tick(poll.POLL_INTERVAL_MS);
+    expect(stored()).toEqual([]);
+    const asked = stateCalls().length;
+    await tick(10_000);
+    expect(stateCalls()).toHaveLength(asked);
     expect(endCalls()).toHaveLength(0);
   });
 
@@ -612,7 +741,7 @@ describe("App 接線", () => {
     await act(async () => { fireEvent.click(view.container.querySelector(".app-banner-btn--error")!); });
     expect(atRestart).toEqual({ data: null, epoch: epoch + 1, canAct: false });
 
-    act(() => s().applyState(s().epoch, live()));       // 重啟期間混進來的舊回應
+    act(() => s().applyState(s().epoch, live(), s().pendingEnds));       // 重啟期間混進來的舊回應
     onState = () => { throw new TypeError("Load failed"); };   // 舊的已經被殺掉、新的沒起來
     await act(async () => { fail(new Error("spawn failed")); });
     await tick(10_000);
@@ -654,11 +783,11 @@ describe("App 接線", () => {
     });
     onState = () => reply(503, {});
     const view = await mountApp({ port: null, bootstrap });
-    act(() => s().applyState(s().epoch, live()));
+    act(() => s().applyState(s().epoch, live(), s().pendingEnds));
     const epoch = s().epoch;
     await act(async () => { fireEvent.click(view.getByText(i18n.t("splash:actions.retry"))); });
     expect(during).toEqual({ data: null, epoch: epoch + 1 });
-    act(() => s().applyState(s().epoch, live()));       // 重啟期間混進來的舊回應
+    act(() => s().applyState(s().epoch, live(), s().pendingEnds));       // 重啟期間混進來的舊回應
     await act(async () => { finish(); });
     expect(s().epoch).toBe(epoch + 2);
     expect(s().data).toBeNull();

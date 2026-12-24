@@ -35,12 +35,14 @@ function savePendingEnds(entries: PendingEnd[]): PendingEnd[] {
   return entries;
 }
 
-/** 讀到狀態之後還要送的：啟動編號不同的不用送；還不知道編號的，狀態裡有那一輪才補上，
- *  沒有就是屬於已經不在的 sidecar。`run_id` 是隨機的，不會認錯。 */
-function settlePending(entries: PendingEnd[], state: DispatchState): PendingEnd[] {
+/** 讀到狀態之後還要送的：啟動編號不同的不用送；還不知道編號的，狀態裡有那一輪就補上。`run_id` 是隨機的，不會認錯。
+ *  狀態裡沒有的要看 `asked`（送出這次讀取時的清單）：那時就在的，是屬於已經不在的 sidecar；
+ *  之後才排進來的，可能是這份內容比那一輪還舊，留著等下一次。 */
+function settlePending(entries: PendingEnd[], state: DispatchState, asked: PendingEnd[]): PendingEnd[] {
   const settled = entries.flatMap((e) => {
     if (e.boot_id !== null) return e.boot_id === state.boot_id ? [e] : [];
-    return state.runs.some((r) => r.run_id === e.run_id) ? [{ ...e, boot_id: state.boot_id }] : [];
+    if (state.runs.some((r) => r.run_id === e.run_id)) return [{ ...e, boot_id: state.boot_id }];
+    return asked.includes(e) ? [] : [e];
   });
   const isSame = settled.length === entries.length && settled.every((e, i) => e === entries[i]);
   return isSame ? entries : savePendingEnds(settled);
@@ -57,7 +59,8 @@ interface DispatchStore {
   lastBootId: string | null;        // 重設後仍記得，用來判斷本地結束的紀錄還算不算數
   epoch: number;
   resetForSidecar: () => void;
-  applyState: (epoch: number, s: DispatchState) => void;
+  /** `asked`＝送出這次讀取的當下的 `pendingEnds`（同一個陣列）：回來的內容可能比之後發生的事還舊。 */
+  applyState: (epoch: number, s: DispatchState, asked: PendingEnd[]) => void;
   recordFailure: (epoch: number) => void;
   endRunLocally: (runId: string) => void;
   confirmEnd: (entry: PendingEnd) => void;
@@ -78,14 +81,16 @@ export const useDispatchStore = create<DispatchStore>((set, get) => ({
   // 本地結束與待送的關閉不在這裡清：重啟不一定真的換了 sidecar，要等下一次回應的 boot_id 才知道
   resetForSidecar: () => set((s) => ({ epoch: s.epoch + 1, data: null, receivedAt: null, failures: 0 })),
 
-  applyState: (epoch, next) => {
+  applyState: (epoch, next, asked) => {
     const s = get();
     if (epoch !== s.epoch) return;
     if (s.data && s.data.boot_id !== next.boot_id) {
       s.resetForSidecar();          // sidecar 在不知情的時候重啟過
       return;
     }
-    const pendingEnds = settlePending(s.pendingEnds, next);
+    const pendingEnds = settlePending(s.pendingEnds, next, asked);
+    // 送出讀取時還在等的，中間可能已經確認、移出清單了，這份內容卻還說它在進行
+    const ended = [...pendingEnds, ...asked.filter((e) => e.boot_id === next.boot_id)];
     const isNewBoot = s.lastBootId !== null && s.lastBootId !== next.boot_id;
     // 本地結束與內容在同一次 set：畫面不會有一刻看到「還能操作」
     set({
@@ -94,7 +99,7 @@ export const useDispatchStore = create<DispatchStore>((set, get) => ({
       failures: 0,
       lastBootId: next.boot_id,
       pendingEnds,
-      localEnded: union(isNewBoot ? [] : s.localEnded, pendingEnds.map((e) => e.run_id)),
+      localEnded: union(isNewBoot ? [] : s.localEnded, ended.map((e) => e.run_id)),
     });
   },
 

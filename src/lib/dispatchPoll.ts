@@ -61,9 +61,10 @@ export function useDispatchPoller(): void {
       if (stateInFlight.current === generation) return;
       stateInFlight.current = generation;
       askedPort.current = port;
+      const asked = useDispatchStore.getState().pendingEnds;
       fetchDispatchState(port, i18n.language === "zh-TW" ? "zh-TW" : "en")
         .then((state) => {
-          if (!isStale()) useDispatchStore.getState().applyState(epoch, state);
+          if (!isStale()) useDispatchStore.getState().applyState(epoch, state, asked);
         })
         .catch(() => {
           // 只記在 store：初次使用時還沒有東西可讀，不該跳提示打斷初始設定

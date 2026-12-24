@@ -377,6 +377,7 @@ function useFakeSidecar() {
     vi.useRealTimers();
     vi.restoreAllMocks();
     useAppStore.setState({ port: null, backendStatus: "up", tabs: [], activeTabId: null });
+    useDispatchStore.setState(useDispatchStore.getInitialState(), true);
   });
 }
 
@@ -440,6 +441,11 @@ describe.each([
   });
 
   it("斷線會重連，連上後不多送東西；次數用完 → ended", async () => {
+    // 沒用調度的人，App 也讀到過一次狀態、拿得到 boot_id：不能因此多送重畫
+    const read: DispatchState = {
+      enabled: false, boot_id: "b1", config_readable: true, limits: { per_run: 3, total: 6 }, total_active: 0,
+      inbox: { status: "absent", truncated: false, skipped: 0, items: [] }, runs: [] };
+    useDispatchStore.setState({ data: read });
     await mount();
     await open();
     await drop();
