@@ -1,0 +1,87 @@
+import { describe, expect, it } from "vitest";
+import { THEMES } from "../lib/themeIds";
+import {
+  baseLevel, containerBlock, contrast, cssRules, decl, readCss, rootBlock, stripComments, themeBlock, tokenNames,
+} from "../testing/cssRules";
+
+// 調度面板與側欄入口的樣式防線。
+const css = stripComments(readCss("/src/components/Dispatch.css"));
+const base = baseLevel(css);
+const rules = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((m) => ({
+  selector: m[1].trim(),
+  decls: m[2].split(";").map((d) => d.trim()).filter(Boolean),
+}));
+const all = rules.flatMap((r) => r.decls.map((d) => `${r.selector} → ${d}`));
+
+// [文字的規則, 它坐落的底色規則]
+const PAIRS: [string, string][] = [
+  [".dispatch-head h1", ".dispatch-root"],
+  [".dispatch-tag", ".dispatch-tag"],
+  [".dispatch-note", ".dispatch-root"],
+  [".dispatch-note", ".dispatch-sec"],
+  [".dispatch-warn", ".dispatch-warn"],
+  [".dispatch-sec h2", ".dispatch-sec"],
+  [".dispatch-n", ".dispatch-n"],
+  [".dispatch-run", ".dispatch-run"],
+  [".dispatch-run:hover", ".dispatch-run:hover"],
+  [".dispatch-run[aria-pressed=\"true\"]", ".dispatch-run[aria-pressed=\"true\"]"],
+  [".dispatch-run-meta", ".dispatch-run"],
+  [".dispatch-run-meta", ".dispatch-run:hover"],
+  [".dispatch-run[aria-pressed=\"true\"] .dispatch-run-meta", ".dispatch-run[aria-pressed=\"true\"]"],
+  [".dispatch-badge", ".dispatch-badge"],
+  [".dispatch-entry", ".dispatch-entry"],
+  [".dispatch-entry:hover", ".dispatch-entry:hover"],
+];
+
+describe.each(THEMES)("調度面板的文字對比：%s", (theme) => {
+  const { paintColor } = cssRules(base, theme);
+  it.each(PAIRS)("%s 在 %s 上 ≥ 4.5", (fg, bg) => {
+    expect(contrast(paintColor(fg, "color"), paintColor(bg, "background"))).toBeGreaterThanOrEqual(4.5);
+  });
+});
+
+describe("Dispatch.css 的規矩", () => {
+  it("掃得到宣告（掃描失效時下面幾條會空轉）", () => {
+    expect(all.length).toBeGreaterThan(40);
+  });
+
+  it("每條有文字色的規則都列在對比清單裡", () => {
+    const painted = rules.filter((r) => r.decls.some((d) => /^color\s*:/.test(d))).map((r) => r.selector);
+    expect(painted.length).toBeGreaterThan(0);
+    expect(painted.filter((s) => !PAIRS.some(([fg]) => fg === s))).toEqual([]);
+  });
+
+  it("不用 opacity 淡化、不畫分隔線、不寫死顏色、不給 fallback", () => {
+    const banned = /(^|→ )(opacity|filter|border-(top|bottom|left|right)[\w-]*)\s*:|--(divider|border|term-divider)(?![\w-])|#[0-9a-fA-F]{3,8}\b|\b(rgb|rgba|hsl|hsla)\(|var\(\s*--[\w-]+\s*,/;
+    expect(all.filter((d) => banned.test(d))).toEqual([]);
+  });
+
+  it("用到的變數每個主題都有定義", () => {
+    const used = [...css.matchAll(/var\(\s*--([a-z0-9-]+)/g)].map((m) => m[1]);
+    expect(used.length).toBeGreaterThan(0);
+    for (const theme of THEMES) {
+      const defined = new Set([...tokenNames(rootBlock()), ...tokenNames(themeBlock(theme))]);
+      expect(used.filter((name) => !defined.has(name))).toEqual([]);
+    }
+  });
+
+  it("選擇器一律有自己的前綴，不影響別的畫面", () => {
+    const selectors = rules.flatMap((r) => r.selector.split(",").map((s) => s.trim()));
+    expect(selectors.filter((s) => !s.startsWith(".dispatch-"))).toEqual([]);
+  });
+
+  it("面板寬度不足 900px 時單欄：看容器寬度，不看視窗", () => {
+    expect(decl(base, ".dispatch-root", "container-type")).toBe("inline-size");
+    expect(decl(base, ".dispatch-root", "container-name")).toBe("dispatch");
+    expect(decl(base, ".dispatch-cols", "grid-template-columns")).toBe("minmax(0, 1fr)");
+    expect(decl(containerBlock(css, "dispatch", 900), ".dispatch-cols", "grid-template-columns"))
+      .toBe("minmax(0, 1.25fr) minmax(0, 1fr)");
+    expect(css).not.toContain("@media");
+  });
+
+  it("鍵盤走到時看得到外框", () => {
+    for (const selector of [".dispatch-root :focus-visible", ".dispatch-entry:focus-visible"]) {
+      expect(decl(base, selector, "outline")).toBe("2px solid var(--focus)");
+    }
+  });
+});

@@ -1,0 +1,454 @@
+// @vitest-environment jsdom
+import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { DndContext } from "@dnd-kit/core";
+import type { ReactElement } from "react";
+import i18n from "../i18n";
+import en from "../locales/en/dispatch.json";
+import zh from "../locales/zh-TW/dispatch.json";
+import type { DispatchState, LaunchItem, RunView } from "../lib/dispatchApi";
+import { useAppStore } from "../store/useAppStore";
+import { useDispatchStore } from "../store/useDispatchStore";
+import { Dispatch, dispatchPendingTotal } from "./Dispatch";
+import { Sidebar } from "./Sidebar";
+import { TabBar } from "./TabBar";
+import { Workspace } from "./Workspace";
+
+vi.mock("./Terminal", () => ({ Terminal: () => <div data-testid="terminal" /> }));
+vi.mock("./RelatedFloat", () => ({ RelatedFloat: () => null }));
+
+// ── 假的狀態：一律是完整形狀 ──
+const item = (id: string, over: Partial<LaunchItem> = {}): LaunchItem => ({
+  kind: "proposal", run_id: "r", id, title: id, mtime: null, state: "pending", blocked: null,
+  maybe_processed: false, fingerprint: "f", snapshot: null, result: null, ...over,
+});
+const folder = (items: LaunchItem[] = [], over: Partial<RunView["proposals"]> = {}): RunView["proposals"] => ({
+  status: items.length ? "ok" : "absent", truncated: false, skipped: 0, items, ...over,
+});
+const worker = (ws: string) => ({ ws, session_id: `s-${ws}`, title: ws, project_path: "/p/demo", account: "work" });
+const run = (runId: string, over: Partial<RunView> = {}): RunView => ({
+  run_id: runId, active: true, ended_reason: null,
+  dispatcher: { session_id: `d-${runId}`, alive: true, project_path: "/p/demo", account: "work" },
+  proposals: folder(), workers: [], ...over,
+});
+const state = (over: Partial<DispatchState> = {}): DispatchState => ({
+  enabled: true, boot_id: "b1", config_readable: true, limits: { per_run: 3, total: 6 }, total_active: 0,
+  inbox: folder(), runs: [], ...over,
+});
+
+const NOW = new Date("2026-01-01T00:00:00Z").getTime();
+const show = (data: DispatchState | null, over: Partial<ReturnType<typeof useDispatchStore.getState>> = {}) =>
+  act(() => { useDispatchStore.setState({ data, receivedAt: data ? Date.now() : null, failures: 0, ...over }); });
+const text = () => screen.getByTestId("dispatch-panel").textContent ?? "";
+const section = (name: string) => screen.queryByRole("region", { name });
+const sectionText = (name: string) => section(name)?.textContent ?? null;
+const runButtons = () => [...document.querySelectorAll<HTMLButtonElement>(".dispatch-run")];
+const selectedRun = () => runButtons().filter((b) => b.getAttribute("aria-pressed") === "true").map((b) => b.textContent);
+const fill = (s: string, vars: Record<string, string | number>) =>
+  s.replace(/\{\{(\w+)\}\}/g, (_, k: string) => String(vars[k]));
+
+beforeEach(async () => {
+  await i18n.changeLanguage("en");
+  vi.useFakeTimers({ now: NOW });
+  useAppStore.setState({ backendStatus: "up", tabs: [], activeTabId: null, config: null, projects: [], port: 1234 });
+  useDispatchStore.setState({ data: null, receivedAt: null, failures: 0, localEnded: [] });
+});
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+const panel = (isActive = true): ReactElement => <Dispatch isActive={isActive} />;
+
+describe("調度面板外殼", () => {
+  it("第一次讀到前顯示讀取中，不說成沒有東西", () => {
+    render(panel());
+    expect(screen.queryByRole("heading", { level: 1, name: en.title })).not.toBeNull();
+    expect(text()).toContain(en.experimental);
+    expect(text()).toContain(en.loading);
+    expect(text()).not.toContain(en.run.none);        // 還沒讀到不能說成沒有
+    expect(text()).not.toContain(en.inbox.empty);
+  });
+
+  it("第一次就讀不到：說讀取失敗，不說讀取中、也不說沒有東西", () => {
+    render(panel());
+    show(null, { failures: 2 });
+    expect(text()).toContain(en.read_failed);
+    expect(text()).not.toContain(en.loading);
+    expect(text()).not.toContain(en.run.none);
+  });
+
+  it("面板開著時功能被關閉：顯示功能已關閉，沒有留下可按的舊卡片", () => {
+    render(panel());
+    show(state({ inbox: folder([item("i1", { kind: "inbox" })]), runs: [run("aaaa1111")] }));
+    expect(section(en.inbox.title)).not.toBeNull();
+    show(state({ enabled: false }));
+    expect(text()).toContain(en.disabled);
+    expect(section(en.inbox.title)).toBeNull();
+    expect(section(en.waiting.title)).toBeNull();
+    expect(section(en.working.title)).toBeNull();
+    expect(screen.queryAllByRole("button")).toEqual([]);
+    expect(text()).not.toContain(en.run.none);
+  });
+
+  it("功能關閉但還有 run：列出 run 與進行中，不畫收件匣與提案", () => {
+    render(panel());
+    show(state({ enabled: false, inbox: folder([item("i1")]), runs: [run("aaaa1111", { workers: [worker("w1")] })] }));
+    expect(runButtons()).toHaveLength(1);
+    expect(section(en.working.title)).not.toBeNull();
+    expect(section(en.inbox.title)).toBeNull();
+    expect(section(en.waiting.title)).toBeNull();
+  });
+
+  it("skipped 大於 0 時顯示略過幾個檔案；truncated 時顯示還有更多", () => {
+    render(panel());
+    show(state({ runs: [run("aaaa1111")] }));
+    expect(text()).not.toContain(en.truncated);
+    expect(text()).not.toContain(fill(en.skipped, { n: 0 }));
+    show(state({ inbox: folder([], { status: "ok", skipped: 2 }), runs: [run("aaaa1111", { proposals: folder([], { status: "ok", truncated: true }) })] }));
+    expect(sectionText(en.inbox.title)).toContain(fill(en.skipped, { n: 2 }));
+    expect(sectionText(en.inbox.title)).not.toContain(en.truncated);
+    expect(sectionText(en.waiting.title)).toContain(en.truncated);
+    expect(sectionText(en.waiting.title)).not.toContain(fill(en.skipped, { n: 0 }));
+  });
+
+  it("被擋下或已處理的提案不計入待同意", () => {
+    const items = [
+      item("ok1"), item("ok2"),
+      item("blocked", { blocked: "title_invalid" }),
+      item("done", { state: "created" }),
+      item("old", { maybe_processed: true }),
+    ];
+    const data = state({ runs: [run("aaaa1111", { proposals: folder(items) })] });
+    expect(dispatchPendingTotal(data, [])).toBe(2);
+    render(panel());
+    show(data);
+    expect(runButtons()[0].textContent).toContain(fill(en.run.pending, { n: 2 }));
+    expect(section(en.waiting.title)?.querySelector(".dispatch-n")?.textContent).toBe("2");
+  });
+
+  it("合計含 inbox 與可操作的 run；已結束、本地結束、功能關閉、還沒讀到都不計", () => {
+    const one = (id: string, over: Partial<RunView> = {}) => run(id, { proposals: folder([item(`${id}-p`)]), ...over });
+    const data = state({
+      inbox: folder([item("i1", { kind: "inbox" }), item("i2", { kind: "inbox", maybe_processed: true })]),
+      runs: [one("live"), one("ended", { active: false }), one("local")],
+    });
+    expect(dispatchPendingTotal(data, ["local"])).toBe(2);   // i1 ＋ live
+    expect(dispatchPendingTotal(data, [])).toBe(3);
+    expect(dispatchPendingTotal({ ...data, enabled: false }, [])).toBe(0);
+    expect(dispatchPendingTotal(null, [])).toBe(0);
+  });
+
+  it("進行中的分母用 limits.per_run；total_active 超過上限不當成錯誤", () => {
+    render(panel());
+    show(state({ limits: { per_run: 5, total: 6 }, total_active: 9,
+      runs: [run("aaaa1111", { workers: [worker("w1"), worker("w2")] })] }));
+    expect(runButtons()[0].textContent).toContain(fill(en.run.working, { n: 2, max: 5 }));
+    expect(section(en.working.title)?.querySelector(".dispatch-n")?.textContent).toBe("2/5");
+    expect(sectionText(en.working.title)).not.toContain(en.working.empty);
+  });
+
+  it("absent、unreadable、輪詢失敗三種畫面不同；輪詢失敗時顯示內容是多久以前的", () => {
+    render(panel());
+    show(state({ runs: [run("aaaa1111")] }));
+    expect(sectionText(en.inbox.title)).toContain(en.inbox.empty);
+    expect(sectionText(en.waiting.title)).toContain(en.waiting.empty);
+    const absent = text();
+    show(state({ inbox: folder([], { status: "unreadable" }), runs: [run("aaaa1111", { proposals: folder([], { status: "unreadable" }) })] }));
+    expect(sectionText(en.inbox.title)).toContain(en.inbox.unreadable);
+    expect(sectionText(en.inbox.title)).not.toContain(en.inbox.empty);
+    expect(sectionText(en.waiting.title)).toContain(en.waiting.unreadable);
+    expect(section(en.inbox.title)?.querySelector(".dispatch-n")).toBeNull();     // 讀不出來時不報件數
+    expect(section(en.waiting.title)?.querySelector(".dispatch-n")).toBeNull();
+    const unreadable = text();
+    show(state({ runs: [run("aaaa1111")] }), { failures: 1 });
+    expect(text()).toBe(absent);                                       // 失敗一次還不說
+    show(state({ runs: [run("aaaa1111")] }), { failures: 2, receivedAt: Date.now() - 42_000 });
+    expect(text()).toContain(fill(en.stale, { age: fill(en.age.seconds, { n: 42 }) }));
+    expect(sectionText(en.inbox.title)).toContain(en.inbox.empty);      // 舊內容留著
+    expect(new Set([absent, unreadable, text()]).size).toBe(3);
+  });
+
+  it("輪詢失敗時時間自己往前走", () => {
+    render(panel());
+    show(state(), { failures: 2 });
+    expect(text()).toContain(fill(en.age.seconds, { n: 0 }));
+    act(() => { vi.advanceTimersByTime(30_000); });
+    expect(text()).toContain(fill(en.age.seconds, { n: 30 }));
+    act(() => { vi.advanceTimersByTime(90_000); });
+    expect(text()).toContain(fill(en.age.minutes, { n: 2 }));
+    act(() => { vi.advanceTimersByTime(2 * 3600_000); });
+    expect(text()).toContain(fill(en.age.hours, { n: 2 }));
+  });
+
+  it("面板沒在看時不計時；切回來看到的是現在的時間；卸載後沒有計時器", () => {
+    const { rerender, unmount } = render(panel(false));
+    show(state(), { failures: 2 });
+    expect(vi.getTimerCount()).toBe(0);
+    act(() => { vi.advanceTimersByTime(20_000); });
+    rerender(panel(true));
+    expect(text()).toContain(fill(en.age.seconds, { n: 20 }));
+    expect(vi.getTimerCount()).toBe(1);
+    rerender(panel(false));
+    expect(vi.getTimerCount()).toBe(0);
+    rerender(panel(true));
+    unmount();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("讀得到時不計時", () => {
+    render(panel());
+    show(state({ runs: [run("aaaa1111")] }));
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("sidecar 沒回應（輪詢暫停、failures 不增加）也標明內容是多久以前的", () => {
+    render(panel());
+    show(state(), { receivedAt: Date.now() - 10_000 });
+    expect(text()).not.toContain(fill(en.stale, { age: fill(en.age.seconds, { n: 10 }) }));
+    act(() => { useAppStore.setState({ backendStatus: "suspect" }); });
+    expect(text()).toContain(fill(en.stale, { age: fill(en.age.seconds, { n: 10 }) }));
+    act(() => { useAppStore.setState({ backendStatus: "up" }); });
+    expect(text()).not.toContain(fill(en.stale, { age: fill(en.age.seconds, { n: 10 }) }));
+  });
+
+  it("設定檔讀不出來要寫明；讀得出來時不多話", () => {
+    render(panel());
+    show(state());
+    expect(text()).not.toContain(en.config_unreadable);
+    show(state({ config_readable: false }));
+    expect(text()).toContain(en.config_unreadable);
+  });
+
+  it("兩個 run 的內容不混在一起", () => {
+    render(panel());
+    show(state({ runs: [
+      run("abcd1111", { proposals: folder([item("p1"), item("p2")]) }),
+      run("abcd2222", { proposals: folder([], { status: "unreadable" }), workers: [worker("w1")] }),
+    ] }));
+    // 前 4 碼相同，仍然是兩顆、各選各的
+    expect(runButtons()).toHaveLength(2);
+    expect(runButtons()[0].textContent).toContain(fill(en.run.name, { id: "abcd" }));
+    expect(selectedRun()).toHaveLength(1);
+    expect(section(en.waiting.title)?.querySelector(".dispatch-n")?.textContent).toBe("2");
+    expect(section(en.working.title)?.querySelector(".dispatch-n")?.textContent).toBe("0/3");
+    expect(sectionText(en.waiting.title)).not.toContain(en.waiting.unreadable);
+    fireEvent.click(runButtons()[1]);
+    expect(runButtons().map((b) => b.getAttribute("aria-pressed"))).toEqual(["false", "true"]);
+    expect(sectionText(en.waiting.title)).toContain(en.waiting.unreadable);
+    expect(section(en.working.title)?.querySelector(".dispatch-n")?.textContent).toBe("1/3");
+  });
+
+  it("內層分頁是真的按鈕，鍵盤走得到", () => {
+    render(panel());
+    show(state({ runs: [run("aaaa1111"), run("bbbb2222")] }));
+    expect(runButtons().map((b) => [b.tagName, b.type, b.tabIndex])).toEqual([["BUTTON", "button", 0], ["BUTTON", "button", 0]]);
+  });
+
+  it("進行中的排前面，已結束的排後面並標示，待同意不計", () => {
+    render(panel());
+    const withPending = { proposals: folder([item("p")]) };
+    show(state({ runs: [run("aaaa", { active: false, ended_reason: "closed", ...withPending }), run("bbbb", withPending), run("cccc", withPending)] }),
+      { localEnded: ["cccc"] });
+    const labels = runButtons().map((b) => b.textContent ?? "");
+    expect(labels.map((l) => ["aaaa", "bbbb", "cccc"].find((id) => l.includes(id)))).toEqual(["bbbb", "aaaa", "cccc"]);
+    expect(labels.map((l) => l.includes(en.run.ended))).toEqual([false, true, true]);
+    expect(labels.map((l) => l.includes(fill(en.run.pending, { n: 1 })))).toEqual([true, false, false]);
+  });
+
+  it("輪詢更新不改變選取；選中的那一輪結束了也留在原地", () => {
+    render(panel());
+    show(state({ runs: [run("aaaa"), run("bbbb")] }));
+    // 沒點過的預設選取，之後排序變了也不跳走
+    show(state({ runs: [run("aaaa", { active: false }), run("bbbb")] }));
+    expect(selectedRun()[0]).toContain("aaaa");
+    fireEvent.click(runButtons().find((b) => b.textContent?.includes("bbbb"))!);
+    show(state({ runs: [run("cccc"), run("aaaa"), run("bbbb")] }));
+    expect(selectedRun()).toHaveLength(1);
+    expect(selectedRun()[0]).toContain("bbbb");
+  });
+
+  it("選中的 run 消失就選第一個；沒有 run 顯示空的說明", () => {
+    render(panel());
+    show(state({ runs: [run("aaaa"), run("bbbb")] }));
+    fireEvent.click(runButtons()[1]);
+    show(state({ boot_id: "b2", runs: [run("cccc"), run("dddd")] }));
+    expect(selectedRun()).toHaveLength(1);
+    expect(selectedRun()[0]).toContain("cccc");
+    show(state({ boot_id: "b3" }));
+    expect(runButtons()).toHaveLength(0);
+    expect(text()).toContain(en.run.none);
+    expect(section(en.waiting.title)).toBeNull();
+  });
+
+  it("中文介面用中文的文字", async () => {
+    await i18n.changeLanguage("zh-TW");
+    render(panel());
+    show(state({ runs: [run("aaaa")] }));
+    expect(text()).toContain(zh.title);
+    expect(text()).toContain(zh.waiting.title);
+    expect(text()).toContain(zh.inbox.empty);
+  });
+});
+
+// ── 接線 ──
+describe("調度分頁的接線", () => {
+  it("分頁列有專屬圖示與標題，工作區畫出面板", () => {
+    useAppStore.getState().openDispatch();
+    const { container } = render(<DndContext><Workspace /></DndContext>);
+    expect(screen.queryByTestId("dispatch-panel")).not.toBeNull();
+    expect(screen.queryByTestId("terminal")).toBeNull();
+    const tab = container.querySelector(".tabbar-tab");
+    expect(tab).not.toBeNull();
+    expect(within(tab as HTMLElement).queryByLabelText(en.tabTitle)).not.toBeNull();
+    expect(within(tab as HTMLElement).queryByText(en.tabTitle)).not.toBeNull();
+    expect(tab?.querySelector(".lucide-workflow")).not.toBeNull();
+    expect(container.querySelector(".tab-dot")).toBeNull();
+  });
+});
+
+// ── 功能沒啟用時，畫面與加入調度前相同 ──
+// 下面的基準是在加入調度入口之前，用同一組情境抓下來的。
+function outline(el: Element, depth = 0): string[] {
+  const isIcon = el.tagName === "svg";
+  const attrs = [...el.attributes]
+    .filter((a) => !isIcon || a.name === "class")
+    .map((a) => `${a.name}=${a.value.replace(/Dnd(\w+)-\d+/g, "Dnd$1-N")}`).join(" ");
+  const own = [...el.childNodes].filter((n) => n.nodeType === 3).map((n) => n.textContent).join("");
+  const line = `${"  ".repeat(depth)}${el.tagName.toLowerCase()}${attrs ? ` [${attrs}]` : ""}${own ? ` "${own}"` : ""}`;
+  return [line, ...(isIcon ? [] : [...el.children].flatMap((c) => outline(c, depth + 1)))];
+}
+
+const SIDEBAR_EXPANDED = `
+div [class=sidebar]
+  div [class=sidebar-brand]
+    img [alt= aria-hidden=true width=23 height=24 style=display: block; src=/src/assets/fledge-feather.png]
+    span [class=sidebar-brand-name] "Fledge"
+    button [class=sidebar-gear aria-label=Settings title=Settings]
+      svg [class=lucide lucide-settings]
+    button [class=sidebar-collapse-btn aria-label=Collapse sidebar title=Collapse sidebar]
+      svg [class=lucide lucide-chevrons-left]
+  div [class=sidebar-topbar]
+    button [class=sidebar-search aria-label=Search projects]
+      svg [class=lucide lucide-search]
+      span [class=sidebar-search-text] "Search projects…"
+      kbd [class=kbd] "⌘T"
+    button [class=sidebar-dash-btn aria-label=Tasks title=Tasks]
+      svg [class=lucide lucide-list-todo]
+    button [class=sidebar-dash-btn aria-label=Data Usage title=Data Usage]
+      svg [class=lucide lucide-chart-column]
+    button [class=sidebar-dash-btn aria-label=Memory Layer title=Memory Layer]
+      svg [class=lucide lucide-brain]
+  div [class=sidebar-scroll]
+    div [class=sidebar-group]
+      div [class=sidebar-acct]
+        span [class=sidebar-acct-dot style=background: rgb(96, 165, 250);]
+        span [class=sidebar-acct-label] "Work"
+        span [class=sidebar-acct-dir] "~/.claude"
+        span [class=sidebar-acct-count] "1"
+      div [class=sidebar-row-wrap]
+        button [role=button tabindex=0 aria-disabled=false aria-roledescription=draggable aria-describedby=DndDescribedBy-N class=sidebar-item]
+          span [class=sidebar-tree-caret aria-label=Expand]
+            svg [class=lucide lucide-chevron-right]
+          span [class=sidebar-item-ico]
+            svg [class=lucide lucide-folder]
+          span [class=sidebar-item-name] "demo"
+          span [class=sidebar-item-trail]
+            svg [class=lucide lucide-pin]
+  div [class=sidebar-foot]
+    button [class=sidebar-openbtn] "Open another folder"
+      svg [class=lucide lucide-folder-plus]`;
+
+const SIDEBAR_COLLAPSED = `
+div [class=sidebar is-collapsed]
+  div [class=sidebar-rail-top]
+    img [alt= aria-hidden=true width=23 height=24 style=display: block; src=/src/assets/fledge-feather.png]
+    button [class=sidebar-rail-btn aria-label=Expand sidebar title=Expand sidebar]
+      svg [class=lucide lucide-chevrons-right]
+    button [class=sidebar-rail-btn aria-label=Settings title=Settings]
+      svg [class=lucide lucide-settings]
+    button [class=sidebar-rail-btn aria-label=Tasks title=Tasks]
+      svg [class=lucide lucide-list-todo]
+    button [class=sidebar-rail-btn title=Data Usage]
+      svg [class=lucide lucide-chart-column]
+    button [class=sidebar-rail-btn aria-label=Memory Layer title=Memory Layer]
+      svg [class=lucide lucide-brain]
+  div [class=sidebar-rail-spacer]
+  div [class=sidebar-rail-foot]
+    button [class=sidebar-rail-btn sidebar-rail-btn--accent aria-label=Open another folder title=Open another folder]
+      svg [class=lucide lucide-folder-plus]`;
+
+const TABBAR = `
+div [class=tabbar]
+  div [style=opacity: 1; role=button tabindex=0 aria-disabled=false aria-roledescription=sortable aria-describedby=DndDescribedBy-N class=tabbar-tab is-active]
+    span [class=tab-dot is-waiting]
+    span [class=tabbar-tab-title] "demo"
+    span [class=tabbar-chip style=background: rgb(96, 165, 250);] "work"
+    button [class=tabbar-close aria-label=Close tab]
+      svg [class=lucide lucide-x]
+  div [style=opacity: 1; role=button tabindex=0 aria-disabled=false aria-roledescription=sortable aria-describedby=DndDescribedBy-N class=tabbar-tab]
+    span [class=tabbar-term-ico aria-label=Terminal]
+      svg [class=lucide lucide-square-terminal]
+    span [class=tabbar-tab-title] "demo"
+    span [class=tabbar-chip style=background: rgb(96, 165, 250);] "work"
+    button [class=tabbar-close aria-label=Close tab]
+      svg [class=lucide lucide-x]`;
+
+const WORKSPACE = `
+div [class=ws-main]
+  div [class=workspace]
+${TABBAR.slice(1).replace(/^/gm, "    ")}
+    div [class=ws-term-area]
+      div [style=position: absolute; inset: 0px; display: block; padding: 4px 4px 4px 0px;]
+        div [style=position: absolute; top: 0px; right: 0px; bottom: 0px; left: 12px; display: flex; flex-direction: column;]
+          div [class=ws-term-slot]
+            div [data-testid=terminal]
+      div [style=position: absolute; inset: 0px; display: none; padding: 4px 4px 4px 0px;]
+        div [class=ws-status]
+          span [class=ws-creating-text] "正在開啟 session…"`;
+
+describe("功能沒啟用時，畫面與加入調度前相同", () => {
+  beforeEach(() => {
+    useAppStore.setState({
+      port: 1234, tabs: [], activeTabId: null,
+      projects: [{ name: "demo", path: "/w/demo", account: "work", source: "manual", root: null, recent: null }],
+      config: { version: 1, roots: [], accounts: { work: { config_dir: "~/.claude", label: "Work" } },
+                manual_projects: [], project_overrides: {}, ui: { theme: "dark" } },
+    });
+  });
+  afterEach(() => localStorage.clear());
+
+  // 只比元件本身；DndContext 另外附的兩個輔助節點算進個數裡，多出任何東西都會被發現
+  const snapshot = (ui: ReactElement) => {
+    const { container } = render(<DndContext>{ui}</DndContext>);
+    expect(container.children).toHaveLength(3);
+    return "\n" + outline(container.children[0]).join("\n");
+  };
+  const sidebar = <Sidebar onOpenPicker={() => {}} onOpenSettings={() => {}} />;
+  const cases: [string, DispatchState | null][] = [
+    ["還沒讀到", null],
+    ["讀到功能關閉", state({ enabled: false })],
+  ];
+
+  it.each(cases)("%s：側欄兩種版面，不多請求、不多計時器", (_name, data) => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    useDispatchStore.setState({ data });
+    for (const [collapsed, expected] of [["0", SIDEBAR_EXPANDED], ["1", SIDEBAR_COLLAPSED]]) {
+      localStorage.setItem("fledge.sidebarCollapsed", collapsed);
+      const timers = vi.getTimerCount();
+      expect(snapshot(sidebar)).toBe(expected);
+      expect(vi.getTimerCount()).toBe(timers);
+      cleanup();
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each(cases)("%s：分頁列與工作區", (_name, data) => {
+    useDispatchStore.setState({ data });
+    useAppStore.setState({ activeTabId: "a", tabs: [
+      { id: "a", projectPath: "/w/demo", account: "work", title: "demo", sessionId: "s1", status: "ready", kind: "claude" },
+      { id: "b", projectPath: "/w/demo", account: "work", title: "demo", sessionId: null, status: "creating", kind: "terminal" },
+    ] });
+    expect(snapshot(<TabBar />)).toBe(TABBAR);
+    cleanup();
+    expect(snapshot(<Workspace />)).toBe(WORKSPACE);
+  });
+});

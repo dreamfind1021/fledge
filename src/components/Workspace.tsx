@@ -5,6 +5,7 @@ import { Terminal } from "./Terminal";
 import Dashboard from "./Dashboard";
 import { Memory } from "./Memory";
 import { Tasks } from "./Tasks";
+import { Dispatch } from "./Dispatch";
 import { RelatedFloat } from "./RelatedFloat";
 import { useAppStore } from "../store/useAppStore";
 import "./Workspace.css";
@@ -61,6 +62,8 @@ export function Workspace() {
                   <Memory port={port} isActive={t.id === activeTabId} />
                 ) : t.kind === "tasks" ? (
                   <Tasks port={port} isActive={t.id === activeTabId} />
+                ) : t.kind === "dispatch" ? (
+                  <Dispatch isActive={t.id === activeTabId} />
                 ) : t.kind === "dashboard" ? (
                   <Dashboard port={port} isActive={t.id === activeTabId} />
                 ) : ((t.status === "ready" || t.status === "offline") && t.sessionId)

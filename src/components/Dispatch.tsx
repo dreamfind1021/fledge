@@ -1,0 +1,170 @@
+// 調度面板的外殼：標題、收件匣、每一輪一個內層分頁、「等你」與「進行中」兩欄。
+// 這裡只讀輪詢放進 store 的內容，自己不打任何請求。
+import { useEffect, useState, type ReactNode } from "react";
+import { useTranslation } from "react-i18next";
+import type { DispatchState, LaunchItem, ReadStatus, RunView } from "../lib/dispatchApi";
+import { useAppStore } from "../store/useAppStore";
+import { READ_FAILED_AFTER, useDispatchStore } from "../store/useDispatchStore";
+import "./Dispatch.css";
+
+/** 本地結束的那幾輪，回來的內容可能還說它在進行，一樣當已結束。 */
+const isEnded = (run: RunView, localEnded: string[]) => !run.active || localEnded.includes(run.run_id);
+
+const countPending = (items: LaunchItem[]) =>
+  items.filter((i) => i.state === "pending" && i.blocked === null && !i.maybe_processed).length;
+
+const runPending = (run: RunView, localEnded: string[]) =>
+  isEnded(run, localEnded) ? 0 : countPending(run.proposals.items);
+
+/** 側欄上的數字：收件匣加上還沒結束的每一輪。刻意不看連線狀態，一次輪詢失敗數字不該消失。 */
+export function dispatchPendingTotal(data: DispatchState | null, localEnded: string[]): number {
+  if (!data?.enabled) return 0;
+  return data.runs.reduce((sum, run) => sum + runPending(run, localEnded), countPending(data.inbox.items));
+}
+
+/** 正在顯示舊內容的期間，每秒重畫一次。讀不到時 store 不會再變，沒有它「幾秒前」會凍住。 */
+function useTicking(isOn: boolean): void {
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    if (!isOn) return;
+    const id = window.setInterval(() => setTick((n) => n + 1), 1000);
+    return () => window.clearInterval(id);
+  }, [isOn]);
+}
+
+type T = (key: string, vars?: Record<string, string | number>) => string;
+
+function ageText(t: T, receivedAt: number): string {
+  const seconds = Math.max(0, Math.floor((Date.now() - receivedAt) / 1000));
+  if (seconds < 60) return t("age.seconds", { n: seconds });
+  if (seconds < 3600) return t("age.minutes", { n: Math.floor(seconds / 60) });
+  return t("age.hours", { n: Math.floor(seconds / 3600) });
+}
+
+function Section({ title, count, children }: { title: string; count?: ReactNode; children: ReactNode }) {
+  return (
+    <section className="dispatch-sec" aria-label={title}>
+      <h2>
+        {title}
+        {count !== undefined && <span className="dispatch-n">{count}</span>}
+      </h2>
+      {children}
+    </section>
+  );
+}
+
+/** 一個請求資料夾的讀取狀態。「讀不出來」與「還沒有」是兩句話。 */
+function FolderNotes({ folder, kind }: {
+  folder: { status: ReadStatus; truncated: boolean; skipped: number; items: LaunchItem[] };
+  kind: "inbox" | "waiting";
+}) {
+  const { t } = useTranslation("dispatch");
+  return (
+    <>
+      {folder.status === "unreadable" ? <p className="dispatch-warn">{t(`${kind}.unreadable`)}</p>
+        : folder.items.length === 0 && <p className="dispatch-note">{t(`${kind}.empty`)}</p>}
+      {folder.skipped > 0 && <p className="dispatch-note">{t("skipped", { n: folder.skipped })}</p>}
+      {folder.truncated && <p className="dispatch-note">{t("truncated")}</p>}
+    </>
+  );
+}
+
+/** 讀不出來時不報件數：寫 0 會讓人以為沒有東西。 */
+const folderCount = (status: ReadStatus, n: number) => (status === "unreadable" ? undefined : n);
+
+function Runs({ data }: { data: DispatchState }) {
+  const { t } = useTranslation("dispatch");
+  const localEnded = useDispatchStore((s) => s.localEnded);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  // 進行中在前、已結束在後；同一組內照原本的順序
+  const runs = [...data.runs].sort((a, b) => Number(isEnded(a, localEnded)) - Number(isEnded(b, localEnded)));
+  const selected = runs.find((r) => r.run_id === selectedId) ?? runs[0];
+  const shownId = selected?.run_id;
+
+  // 沒點過時顯示的那一個也記下來，之後排序變了才不會自己跳走
+  useEffect(() => {
+    if (shownId !== undefined) setSelectedId(shownId);
+  }, [shownId]);
+
+  if (selected === undefined) {
+    return data.enabled ? <p className="dispatch-note">{t("run.none")}</p> : null;
+  }
+  const max = data.limits.per_run;
+  return (
+    <>
+      <div className="dispatch-runs">
+        {runs.map((run) => {
+          const pending = data.enabled ? runPending(run, localEnded) : 0;
+          return (
+            <button
+              key={run.run_id}
+              type="button"
+              className="dispatch-run"
+              aria-pressed={run.run_id === shownId}
+              onClick={() => setSelectedId(run.run_id)}
+            >
+              <span>{t("run.name", { id: run.run_id.slice(0, 4) })}</span>
+              <span className="dispatch-run-meta">{t("run.working", { n: run.workers.length, max })}</span>
+              {isEnded(run, localEnded) && <span className="dispatch-run-meta">{t("run.ended")}</span>}
+              {pending > 0 && <span className="dispatch-badge">{t("run.pending", { n: pending })}</span>}
+            </button>
+          );
+        })}
+      </div>
+      <div className="dispatch-cols">
+        {data.enabled && (
+          <Section
+            title={t("waiting.title")}
+            count={folderCount(selected.proposals.status, runPending(selected, localEnded))}
+          >
+            <FolderNotes folder={selected.proposals} kind="waiting" />
+          </Section>
+        )}
+        <Section title={t("working.title")} count={`${selected.workers.length}/${max}`}>
+          {selected.workers.length === 0 && <p className="dispatch-note">{t("working.empty")}</p>}
+        </Section>
+      </div>
+    </>
+  );
+}
+
+export function Dispatch({ isActive }: { isActive: boolean }) {
+  const { t } = useTranslation("dispatch");
+  const data = useDispatchStore((s) => s.data);
+  const receivedAt = useDispatchStore((s) => s.receivedAt);
+  const failures = useDispatchStore((s) => s.failures);
+  const backendStatus = useAppStore((s) => s.backendStatus);
+  // sidecar 沒回應時輪詢整個暫停、failures 不會增加，所以兩個都要看
+  const isStale = failures >= READ_FAILED_AFTER || backendStatus !== "up";
+  useTicking(isActive && isStale && receivedAt !== null);
+
+  return (
+    <div className="dispatch-root" data-testid="dispatch-panel">
+      <div className="dispatch-page">
+        <header className="dispatch-head">
+          <h1>{t("title")}</h1>
+          <span className="dispatch-tag">{t("experimental")}</span>
+        </header>
+        {isStale && (
+          <p className="dispatch-warn">
+            {receivedAt === null ? t("read_failed") : t("stale", { age: ageText(t, receivedAt) })}
+          </p>
+        )}
+        {data === null ? (
+          !isStale && <p className="dispatch-note">{t("loading")}</p>
+        ) : (
+          <>
+            {!data.config_readable && <p className="dispatch-warn">{t("config_unreadable")}</p>}
+            {!data.enabled && <p className="dispatch-note">{t("disabled")}</p>}
+            {data.enabled && (
+              <Section title={t("inbox.title")} count={folderCount(data.inbox.status, countPending(data.inbox.items))}>
+                <FolderNotes folder={data.inbox} kind="inbox" />
+              </Section>
+            )}
+            <Runs data={data} />
+          </>
+        )}
+      </div>
+    </div>
+  );
+}

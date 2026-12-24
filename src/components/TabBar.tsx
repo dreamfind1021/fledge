@@ -1,4 +1,4 @@
-import { X, SquareTerminal, ChartColumn, Brain, ListTodo, Lock } from "lucide-react";
+import { X, SquareTerminal, ChartColumn, Brain, ListTodo, Lock, Workflow } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { SortableContext, horizontalListSortingStrategy, useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
@@ -17,6 +17,7 @@ function SortableTab({
   tDash,
   tMem,
   tTasks,
+  tDispatch,
   tSide,
   tVault,
 }: {
@@ -28,6 +29,7 @@ function SortableTab({
   tDash: (k: string) => string;
   tMem: (k: string) => string;
   tTasks: (k: string) => string;
+  tDispatch: (k: string) => string;
   tSide: (k: string) => string;
   tVault: (k: string) => string;
 }) {
@@ -57,11 +59,13 @@ function SortableTab({
         <span className="tabbar-term-ico" aria-label={tMem("tabTitle")}><Brain size={13} strokeWidth={1.75} /></span>
       ) : t.kind === "tasks" ? (
         <span className="tabbar-term-ico" aria-label={tTasks("tabTitle")}><ListTodo size={13} strokeWidth={1.75} /></span>
+      ) : t.kind === "dispatch" ? (
+        <span className="tabbar-term-ico" aria-label={tDispatch("tabTitle")}><Workflow size={13} strokeWidth={1.75} /></span>
       ) : (
         <span className={`tab-dot is-${tabDotState(t)}`} />
       )}
       <span className="tabbar-tab-title">
-        {t.kind === "dashboard" ? tDash("tabTitle") : t.kind === "memory" ? tMem("tabTitle") : t.kind === "tasks" ? tTasks("tabTitle") : title}
+        {t.kind === "dashboard" ? tDash("tabTitle") : t.kind === "memory" ? tMem("tabTitle") : t.kind === "tasks" ? tTasks("tabTitle") : t.kind === "dispatch" ? tDispatch("tabTitle") : title}
       </span>
       {t.vault && (
         <span className="tabbar-vault-mark" aria-label={tVault("tab.mark")}><Lock size={12} strokeWidth={1.75} /></span>
@@ -91,6 +95,7 @@ export function TabBar() {
   const { t: tDash } = useTranslation("dashboard");
   const { t: tMem } = useTranslation("memory");
   const { t: tTasks } = useTranslation("tasks");
+  const { t: tDispatch } = useTranslation("dispatch");
   const { t: tSide } = useTranslation("sidebar");
   const { t: tVault } = useTranslation("vault");
   const tabs = useAppStore((s) => s.tabs);
@@ -112,6 +117,7 @@ export function TabBar() {
             tDash={tDash}
             tMem={tMem}
             tTasks={tTasks}
+            tDispatch={tDispatch}
             tSide={tSide}
             tVault={tVault}
           />

@@ -361,6 +361,46 @@ describe("useAppStore", () => {
     expect(tasks.length).toBe(1);
   });
 
+  describe("調度面板分頁", () => {
+    const panels = () => useAppStore.getState().tabs.filter((t) => t.kind === "dispatch");
+    // 純前端分頁本來就沒有 sessionId；硬塞一個，才分得出「照種類跳過」與「剛好沒有 session」
+    const openWithSession = () => {
+      useAppStore.getState().openDispatch();
+      useAppStore.setState((s) => ({ tabs: s.tabs.map((t) => ({ ...t, sessionId: "s-x" })) }));
+    };
+
+    it("openDispatch 重複呼叫只有一個分頁；sidecar 重啟不會把它標成 ended；closeTab 不呼叫 closeSession", async () => {
+      useAppStore.getState().openDispatch();
+      useAppStore.getState().openTasks();
+      useAppStore.getState().openDispatch();
+      expect(panels()).toHaveLength(1);
+      expect(useAppStore.getState().activeTabId).toBe(panels()[0]?.id);
+
+      useAppStore.setState({ tabs: [] });
+      openWithSession();
+      useAppStore.getState().markAllTabsEnded();
+      expect(panels().map((t) => [t.status, t.sessionId])).toEqual([["ready", "s-x"]]);
+
+      await useAppStore.getState().closeTab(panels()[0].id);
+      expect(sidecar.closeSession).not.toHaveBeenCalled();
+      expect(useAppStore.getState().tabs).toEqual([]);
+    });
+
+    it("關閉不用確認；restartTab 不動它", async () => {
+      openWithSession();
+      useAppStore.setState({ projects: [proj("/p/a")] });
+      useAppStore.setState((s) => ({ tabs: s.tabs.map((t) => ({ ...t, projectPath: "/p/a" })) }));
+      const before = useAppStore.getState().tabs;
+      expect(before).toHaveLength(1);
+      await useAppStore.getState().restartTab(before[0].id);
+      expect(useAppStore.getState().tabs).toEqual(before);
+      expect(sidecar.closeSession).not.toHaveBeenCalled();
+      useAppStore.getState().requestCloseTab(before[0].id);
+      expect(useAppStore.getState().pendingCloseTabId).toBeNull();
+      expect(useAppStore.getState().tabs).toEqual([]);
+    });
+  });
+
   it("removeAccount 帶 reassignTo 呼叫後重掃", async () => {
     const cfg = {
       version: 1, roots: [], accounts: { work: { config_dir: "~/.claude", label: "工作" } },

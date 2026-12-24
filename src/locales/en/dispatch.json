@@ -7,5 +7,42 @@
     "desc": "Closing \"<name/>\" stops whatever the dispatcher is doing and ends this run, and it can't start any new work. Worker tabs that are already open aren't affected. Close it anyway?",
     "cancel": "Cancel",
     "confirm": "Close dispatcher"
+  },
+  "entry": "Dispatch",
+  "tabTitle": "Dispatch",
+  "title": "Dispatch panel",
+  "experimental": "Experimental",
+  "loading": "Loading…",
+  "read_failed": "Can't read the dispatch status.",
+  "stale": "Can't get the latest status. What you see was read {{age}}.",
+  "age": {
+    "seconds": "{{n}}s ago",
+    "minutes": "{{n}} min ago",
+    "hours": "{{n}} h ago"
+  },
+  "disabled": "Dispatch is turned off.",
+  "config_unreadable": "The settings file can't be read.",
+  "skipped": "Files skipped because of invalid names: {{n}}.",
+  "truncated": "Too many files. There are more that aren't listed.",
+  "inbox": {
+    "title": "Inbox",
+    "empty": "No requests yet.",
+    "unreadable": "The inbox can't be read."
+  },
+  "waiting": {
+    "title": "Waiting for you",
+    "empty": "No requests yet.",
+    "unreadable": "The proposals can't be read."
+  },
+  "working": {
+    "title": "In progress",
+    "empty": "No work in progress."
+  },
+  "run": {
+    "name": "Dispatcher {{id}}",
+    "working": "In progress {{n}}/{{max}}",
+    "pending": "To approve: {{n}}",
+    "ended": "Ended",
+    "none": "No dispatcher yet."
   }
 }

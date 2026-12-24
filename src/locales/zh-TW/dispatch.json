@@ -7,5 +7,42 @@
     "desc": "關閉「<name/>」會停止總調度正在做的事，並結束這一輪，不能再開新工作。已經開出去的工作分頁不受影響。確定要關閉嗎？",
     "cancel": "取消",
     "confirm": "關閉總調度"
+  },
+  "entry": "調度",
+  "tabTitle": "調度",
+  "title": "調度面板",
+  "experimental": "實驗功能",
+  "loading": "讀取中…",
+  "read_failed": "讀不到調度狀態。",
+  "stale": "讀不到最新狀態，以下是 {{age}}的內容。",
+  "age": {
+    "seconds": "{{n}} 秒前",
+    "minutes": "{{n}} 分鐘前",
+    "hours": "{{n}} 小時前"
+  },
+  "disabled": "調度功能已關閉。",
+  "config_unreadable": "設定檔讀不出來。",
+  "skipped": "略過檔名不合格的檔案：{{n}} 個。",
+  "truncated": "檔案太多，還有更多沒有列出。",
+  "inbox": {
+    "title": "收件匣",
+    "empty": "還沒有請求。",
+    "unreadable": "收件匣讀不出來。"
+  },
+  "waiting": {
+    "title": "等你",
+    "empty": "還沒有請求。",
+    "unreadable": "提案讀不出來。"
+  },
+  "working": {
+    "title": "進行中",
+    "empty": "沒有進行中的工作。"
+  },
+  "run": {
+    "name": "總調度 {{id}}",
+    "working": "進行中 {{n}}/{{max}}",
+    "pending": "待同意 {{n}}",
+    "ended": "已結束",
+    "none": "還沒有總調度。"
   }
 }

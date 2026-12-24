@@ -70,7 +70,7 @@ export interface Tab {
   title: string;
   sessionId: string | null; // null = 建立中
   status: "creating" | "ready" | "error" | "offline" | "ended";
-  kind: "claude" | "terminal" | "dashboard" | "memory" | "tasks"; // 分頁種類：claude session、純終端機 shell、觀測儀表板、記憶面板或待辦面板
+  kind: "claude" | "terminal" | "dashboard" | "memory" | "tasks" | "dispatch"; // 分頁種類：claude session、純終端機 shell、觀測儀表板、記憶面板、待辦面板或調度面板
   /** kind=claude 跑哪個 agent（spec 2026-10-29 §5.1）。不填＝claude：舊分頁與既有測試不必改 */
   agent?: AgentKind;
   error?: string;
@@ -82,6 +82,11 @@ export interface Tab {
    *  `reattached`＝掛到已經跑了一陣子的程序上：新的終端機沒看過它先前的輸出，要重畫一次 */
   dispatch?: { role: "dispatcher" | "worker"; runId: string; ws: string | null; reattached: boolean };
   activity?: "working" | "idle"; // 就緒後忙碌態（best-effort，只在 status==="ready" 有意義）
+}
+
+/** 純前端分頁：沒有 session，關閉、重啟與 sidecar 重啟都不處理它。 */
+function isPanelKind(kind: Tab["kind"]): kind is "dashboard" | "memory" | "tasks" | "dispatch" {
+  return kind === "dashboard" || kind === "memory" || kind === "tasks" || kind === "dispatch";
 }
 
 /** `ended` 不算掛著：可能只是連線斷了，程序還在，要能重新掛上。 */
@@ -132,6 +137,7 @@ interface AppState {
   openDashboard: () => void;
   openMemory: () => void;
   openTasks: () => void;
+  openDispatch: () => void;
   closeTab: (tabId: string) => Promise<void>;
   requestCloseTab: (tabId: string) => void;
   setPendingCloseTab: (tabId: string | null) => void;
@@ -426,6 +432,18 @@ export const useAppStore = create<AppState>((set, get) => ({
     }));
   },
 
+  openDispatch: () => {
+    // 單例、純前端分頁。跟調度的終端機分頁（tab.dispatch）是兩回事
+    const existing = get().tabs.find((t) => t.kind === "dispatch");
+    if (existing) { set({ activeTabId: existing.id }); return; }
+    const id = `dispatch-${Date.now()}`;
+    set((s) => ({
+      tabs: [...s.tabs, { id, projectPath: "", account: "", title: "", sessionId: null,
+                          status: "ready", kind: "dispatch" } as Tab],
+      activeTabId: id,
+    }));
+  },
+
   loadConfig: async () => {
     const port = get().port;
     if (port == null) return;
@@ -535,7 +553,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         : activeTabId;
     // 先移 tab（UI 即時）；兩類 tab 均需此 set，故提前執行後再依種類決定後續
     set({ tabs: remaining, activeTabId: newActive });
-    if (tab.kind === "dashboard" || tab.kind === "memory" || tab.kind === "tasks") {
+    if (isPanelKind(tab.kind)) {
       // 純前端 tab：不打 closeSession，移除後直接結束
       return;
     }
@@ -593,7 +611,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   restartTab: async (tabId) => {
     const tab = get().tabs.find((t) => t.id === tabId);
     if (!tab) return;
-    if (tab.kind === "dashboard" || tab.kind === "memory" || tab.kind === "tasks") return; // 純前端 tab，無 session 無法重啟
+    if (isPanelKind(tab.kind)) return; // 純前端 tab，無 session 無法重啟
     if (tab.dispatch) return; // 重啟會開出一個沒有交接內容、也不在登記表裡的分頁；程序可能還活著
     const project = get().projects.find((p) => p.path === tab.projectPath);
     if (!project) return; // 專案已不在清單（root/manual 被移除）→ 不動，避免無聲銷毀 ended tab
@@ -607,11 +625,11 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   // sidecar 重啟：舊 session 全沒了，所有 tab 標 ended、清 sessionId（前端原子轉移用）。
-  // dashboard／memory／tasks tab 純前端、無 session，不標 ended（否則會出現重啟按鈕、但純前端 tab 無法重啟）。
+  // dashboard／memory／tasks／dispatch tab 純前端、無 session，不標 ended（否則會出現重啟按鈕、但純前端 tab 無法重啟）。
   markAllTabsEnded: () =>
     set((s) => ({
       tabs: s.tabs.map((t) =>
-        t.kind === "dashboard" || t.kind === "memory" || t.kind === "tasks" ? t : { ...t, status: "ended" as const, sessionId: null },
+        isPanelKind(t.kind) ? t : { ...t, status: "ended" as const, sessionId: null },
       ),
     })),
 }));

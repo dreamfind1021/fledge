@@ -1,15 +1,17 @@
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useDraggable } from "@dnd-kit/core";
-import { Pin, Folder, FolderOpen, FolderPlus, Search, Settings, ChevronsLeft, ChevronsRight, ChartColumn, Brain, ListTodo, ChevronRight, ChevronDown, LoaderCircle } from "lucide-react";
+import { Pin, Folder, FolderOpen, FolderPlus, Search, Settings, ChevronsLeft, ChevronsRight, ChartColumn, Brain, ListTodo, ChevronRight, ChevronDown, LoaderCircle, Workflow } from "lucide-react";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { useAppStore } from "../store/useAppStore";
+import { useDispatchStore } from "../store/useDispatchStore";
+import { dispatchPendingTotal } from "./Dispatch";
 import type { Project } from "../lib/sidecar";
 import { ContextMenu, MenuItem } from "./ContextMenu";
 import { accountColor } from "../lib/accountColor";
 import { groupProjectsByAccount, tabKey } from "../lib/sidebarGroups";
 import { pickDirectory } from "../lib/dialog";
-import { readVaultConfig } from "../lib/appConfigGuard";
+import { readDispatcherProject, readVaultConfig } from "../lib/appConfigGuard";
 import { scanPreview } from "../lib/sidecar";
 import { FeatherMark } from "./Logo";
 import { FileTree } from "./FileTree";
@@ -73,6 +75,7 @@ export function Sidebar({ onOpenPicker, onOpenSettings, onSetVaultWorkspace }: {
   const { t: tDash } = useTranslation("dashboard");
   const { t: tMem } = useTranslation("memory");
   const { t: tTasks } = useTranslation("tasks");
+  const { t: tDispatch } = useTranslation("dispatch");
   const { t: tSide } = useTranslation("sidebar");
   const { t: tVault } = useTranslation("vault");
   const projects = useAppStore((s) => s.projects);
@@ -87,6 +90,11 @@ export function Sidebar({ onOpenPicker, onOpenSettings, onSetVaultWorkspace }: {
   // （Zustand v5：selector 回新 array 會無限 re-render，見 zustand-v5-selector-stable-ref memory）。
   const config = useAppStore((s) => s.config);
   const port = useAppStore((s) => s.port);
+  // 調度入口：設定過總調度專案，或 sidecar 說功能開著才出現。只選布林與數字，輪詢內容變了不必重畫整個側欄
+  const isDispatchOn = useDispatchStore((s) => s.data?.enabled === true);
+  const dispatchPending = useDispatchStore((s) => dispatchPendingTotal(s.data, s.localEnded));
+  const showDispatch = readDispatcherProject(config) !== "" || isDispatchOn;
+  const dispatchBadge = dispatchPending > 0 && <span className="dispatch-badge">{dispatchPending}</span>;
 
   const [menu, setMenu] = useState<{ x: number; y: number; items: MenuItem[]; path: string } | null>(null);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
@@ -275,6 +283,17 @@ export function Sidebar({ onOpenPicker, onOpenSettings, onSetVaultWorkspace }: {
           >
             <Brain size={18} strokeWidth={1.75} />
           </button>
+          {showDispatch && (
+            <button
+              className="sidebar-rail-btn dispatch-rail-entry"
+              aria-label={tDispatch("entry")}
+              title={tDispatch("entry")}
+              onClick={() => useAppStore.getState().openDispatch()}
+            >
+              <Workflow size={18} strokeWidth={1.75} />
+              {dispatchBadge}
+            </button>
+          )}
         </div>
         {/* 彈性 spacer：把開資料夾鈕推到底 */}
         <div className="sidebar-rail-spacer" />
@@ -355,6 +374,14 @@ export function Sidebar({ onOpenPicker, onOpenSettings, onSetVaultWorkspace }: {
           <Brain size={16} strokeWidth={1.75} />
         </button>
       </div>
+
+      {showDispatch && (
+        <button className="dispatch-entry" onClick={() => useAppStore.getState().openDispatch()}>
+          <Workflow size={16} strokeWidth={1.75} />
+          <span>{tDispatch("entry")}</span>
+          {dispatchBadge}
+        </button>
+      )}
 
       {/* === 捲動群組清單 === */}
       <div className="sidebar-scroll">

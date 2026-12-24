@@ -6,6 +6,9 @@ import i18n from "../i18n";
 import enTasks from "../locales/en/tasks.json";
 import enSidebar from "../locales/en/sidebar.json";
 import enVault from "../locales/en/vault.json";
+import enDispatch from "../locales/en/dispatch.json";
+import type { DispatchState, LaunchItem } from "../lib/dispatchApi";
+import { useDispatchStore } from "../store/useDispatchStore";
 import * as sidecar from "../lib/sidecar";
 import type { Project } from "../lib/sidecar";
 import { useAppStore } from "../store/useAppStore";
@@ -192,5 +195,73 @@ describe("調度分頁不算專案開著", () => {
     expect(marks()).toEqual([true, true]);                     // 一般分頁照舊亮
     act(() => useAppStore.getState().setActive(useAppStore.getState().tabs[0].id));
     expect(marks()).toEqual([true, false]);                    // 切到調度分頁：專案那一列不算選取
+  });
+});
+
+describe("Sidebar 的調度入口", () => {
+  const item = (id: string, over: Partial<LaunchItem> = {}): LaunchItem => ({
+    kind: "proposal", run_id: "r", id, title: id, mtime: null, state: "pending", blocked: null,
+    maybe_processed: false, fingerprint: "f", snapshot: null, result: null, ...over,
+  });
+  const folder = (items: LaunchItem[]) => ({ status: "ok" as const, truncated: false, skipped: 0, items });
+  const data = (enabled: boolean, inbox: LaunchItem[] = [], proposals: LaunchItem[] = []): DispatchState => ({
+    enabled, boot_id: "b1", config_readable: true, limits: { per_run: 3, total: 6 }, total_active: 0,
+    inbox: folder(inbox),
+    runs: proposals.length === 0 ? [] : [{
+      run_id: "r1", active: true, ended_reason: null,
+      dispatcher: { session_id: "s", alive: true, project_path: "/p/demo", account: "work" },
+      proposals: folder(proposals), workers: [],
+    }],
+  });
+  const config = (dispatcher?: string) => ({
+    version: 1, roots: [], accounts: { work: { config_dir: "~/.claude", label: "Work" } },
+    manual_projects: [], project_overrides: {}, ui: { theme: "dark" },
+    ...(dispatcher === undefined ? {} : { dispatcher_project: dispatcher }),
+  });
+  const entry = () => screen.queryByRole("button", { name: new RegExp(`^${enDispatch.entry}`) });
+  const badge = () => document.querySelector(".dispatch-badge")?.textContent ?? null;
+
+  beforeEach(async () => {
+    await i18n.changeLanguage("en");
+    useAppStore.setState({ port: 1234, projects: [], tabs: [], activeTabId: null, config: config() });
+    useDispatchStore.setState({ data: null, receivedAt: null, failures: 0, localEnded: [] });
+  });
+  afterEach(() => { cleanup(); useDispatchStore.setState({ data: null }); });
+
+  describe.each([["展開", false], ["收合", true]])("%s", (_name, collapsed) => {
+    it("沒設定時兩種側欄版面都沒有調度按鈕；已設定、或 data.enabled 為 true 時都有，並顯示待同意的合計（含 inbox，不含較早的請求）", () => {
+      renderSidebar(collapsed);
+      expect(entry()).toBeNull();
+      act(() => { useDispatchStore.setState({ data: data(false) }); });
+      expect(entry()).toBeNull();
+      act(() => { useAppStore.setState({ config: config("") }); });
+      expect(entry()).toBeNull();
+
+      act(() => { useAppStore.setState({ config: config("/p/dispatch") }); });
+      expect(entry()).not.toBeNull();
+      expect(badge()).toBeNull();                      // 0 件不畫數字
+
+      act(() => {
+        useAppStore.setState({ config: config() });
+        useDispatchStore.setState({ data: data(true,
+          [item("i1", { kind: "inbox" }), item("i2", { kind: "inbox", maybe_processed: true })],
+          [item("p1"), item("p2")]) });
+      });
+      expect(entry()).not.toBeNull();
+      expect(badge()).toBe("3");
+      act(() => { useDispatchStore.setState({ localEnded: ["r1"] }); });
+      expect(badge()).toBe("1");
+    });
+
+    it("點下去開出調度面板", () => {
+      useAppStore.setState({ config: config("/p/dispatch") });
+      renderSidebar(collapsed);
+      const button = entry();
+      expect(button).not.toBeNull();
+      expect(button!.querySelector(".lucide-workflow")).not.toBeNull();
+      fireEvent.click(button!);
+      expect(useAppStore.getState().tabs.filter((t) => t.kind === "dispatch")).toHaveLength(1);
+      expect(screen.queryByTestId("dispatch-panel")).not.toBeNull();
+    });
   });
 });
