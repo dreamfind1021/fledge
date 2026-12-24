@@ -134,6 +134,11 @@ describe("調度面板外殼", () => {
     expect(sectionText(en.inbox.title)).toContain(fill(en.skipped, { n: 2 }));
     expect(sectionText(en.inbox.title)).not.toContain(en.truncated);
     expect(sectionText(en.waiting.title)).toContain(en.truncated);
+    expect(sectionText(en.waiting.title)).not.toContain(en.waiting.empty);     // 還有更多，就不能說沒有
+    expect(sectionText(en.inbox.title)).toContain(en.inbox.empty);
+    show(state({ inbox: folder([], { status: "ok", truncated: true }), runs: [run("aaaa1111")] }));
+    expect(sectionText(en.inbox.title)).toContain(en.truncated);
+    expect(sectionText(en.inbox.title)).not.toContain(en.inbox.empty);
     expect(sectionText(en.waiting.title)).not.toContain(fill(en.skipped, { n: 0 }));
   });
 

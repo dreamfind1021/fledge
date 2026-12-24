@@ -1448,3 +1448,67 @@ def test_all_routes_require_token(rig, monkeypatch):
         assert rig.client.request(method, url).status_code == 401, (method, path)
         allowed = rig.client.request(method, url, headers={"X-Fledge-Token": "secret"})
         assert allowed.status_code == 422, (method, path)      # 過了認證，缺參數
+
+
+# --- 前端的形狀檢查用的樣本 ---
+
+_FRONTEND_STATES = Path(__file__).resolve().parents[2] / "src/lib/__fixtures__/dispatch-states.json"
+_RANDOM_KEYS = ("boot_id", "run_id", "session_id", "ws", "fingerprint", "attempt_id")
+
+
+def _stable(rig: Rig, state: dict) -> dict:
+    """把每次都不同的值換成固定的，形狀與其他內容不動。"""
+    names: dict[str, str] = {str(rig.tmp): "/fledge-test"}
+
+    def collect(value) -> None:
+        if isinstance(value, dict):
+            for key, inner in value.items():
+                if key in _RANDOM_KEYS and isinstance(inner, str) and inner and inner not in names:
+                    taken = sum(name.startswith(key.replace("_", "-")) for name in names.values())
+                    names[inner] = f"{key.replace('_', '-')}-{taken + 1}"
+                collect(inner)
+            if isinstance(value.get("preamble"), str):
+                value["preamble"] = "（開工說明）"        # 措辭另外測，改一個字不必重產樣本
+        elif isinstance(value, list):
+            for inner in value:
+                collect(inner)
+
+    collect(state)
+    text = json.dumps(state, ensure_ascii=False)
+    for actual in sorted(names, key=len, reverse=True):
+        text = text.replace(actual, names[actual])
+    return json.loads(text)
+
+
+def test_frontend_samples_are_what_the_sidecar_really_returns(rig):
+    """前端收到形狀不對的回應會當成讀取失敗。它檢查得太嚴時，沒啟用的人會一直重問，
+    所以那邊的測試用這裡產生的樣本，不用手寫的。"""
+    states = {"empty": _stable(rig, rig.state())}
+    rig.save_config(dispatcher_project="")
+    states["disabled"] = _stable(rig, rig.state())
+    rig.config_path.write_text("{", encoding="utf-8")
+    states["config_broken"] = _stable(rig, rig.state())
+    rig.save_config(dispatcher_project=rig.path("hub"))
+
+    ended = rig.open_run()
+    assert rig.end(ended.run_id).status_code == 200
+    states["ended_run"] = _stable(rig, rig.state())
+    run = rig.open_run("m2")
+    rig.write("p1", run.run_id, mtime=1_900_000_000, project="/nowhere")
+    states["blocked_proposal"] = _stable(rig, rig.state())
+    rig.write("p2", run.run_id, mtime=1_900_000_100)
+    rig.write("i1", mtime=1_900_000_200)
+    rig.agree("proposal", "p2", run.run_id)
+    states["created_proposal"] = _stable(rig, rig.state())
+
+    [_, live] = states["created_proposal"]["runs"]
+    assert {i["id"]: (i["state"], i["blocked"]) for i in live["proposals"]["items"]} == {
+        "p1": ("pending", "project_missing"), "p2": ("created", None)}
+    assert states["ended_run"]["runs"][0]["active"] is False
+    assert (states["disabled"]["enabled"], states["config_broken"]["config_readable"]) == (False, False)
+
+    actual = json.dumps(states, ensure_ascii=False, indent=1) + "\n"
+    fresh = rig.tmp / "dispatch-states.json"
+    fresh.write_text(actual, encoding="utf-8")
+    assert _FRONTEND_STATES.exists() and states == json.loads(_FRONTEND_STATES.read_text(encoding="utf-8")), (
+        f"回應的形狀變了：確認前端也跟著改，再把 {fresh} 蓋到 {_FRONTEND_STATES.name}")

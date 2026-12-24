@@ -1,0 +1,279 @@
+{
+ "empty": {
+  "enabled": true,
+  "config_readable": true,
+  "boot_id": "boot-id-1",
+  "limits": {
+   "per_run": 3,
+   "total": 6
+  },
+  "total_active": 0,
+  "inbox": {
+   "status": "absent",
+   "truncated": false,
+   "skipped": 0,
+   "items": []
+  },
+  "runs": []
+ },
+ "disabled": {
+  "enabled": false,
+  "config_readable": true,
+  "boot_id": "boot-id-1",
+  "limits": {
+   "per_run": 3,
+   "total": 6
+  },
+  "total_active": 0,
+  "inbox": {
+   "status": "absent",
+   "truncated": false,
+   "skipped": 0,
+   "items": []
+  },
+  "runs": []
+ },
+ "config_broken": {
+  "enabled": true,
+  "config_readable": false,
+  "boot_id": "boot-id-1",
+  "limits": {
+   "per_run": 3,
+   "total": 6
+  },
+  "total_active": 0,
+  "inbox": {
+   "status": "absent",
+   "truncated": false,
+   "skipped": 0,
+   "items": []
+  },
+  "runs": []
+ },
+ "ended_run": {
+  "enabled": true,
+  "config_readable": true,
+  "boot_id": "boot-id-1",
+  "limits": {
+   "per_run": 3,
+   "total": 6
+  },
+  "total_active": 0,
+  "inbox": {
+   "status": "absent",
+   "truncated": false,
+   "skipped": 0,
+   "items": []
+  },
+  "runs": [
+   {
+    "run_id": "run-id-1",
+    "active": false,
+    "ended_reason": "closed",
+    "dispatcher": {
+     "session_id": "session-id-1",
+     "alive": true,
+     "project_path": "/fledge-test/projects/hub",
+     "account": "work"
+    },
+    "proposals": {
+     "status": "ok",
+     "truncated": false,
+     "skipped": 0,
+     "items": []
+    },
+    "workers": []
+   }
+  ]
+ },
+ "blocked_proposal": {
+  "enabled": true,
+  "config_readable": true,
+  "boot_id": "boot-id-1",
+  "limits": {
+   "per_run": 3,
+   "total": 6
+  },
+  "total_active": 0,
+  "inbox": {
+   "status": "absent",
+   "truncated": false,
+   "skipped": 0,
+   "items": []
+  },
+  "runs": [
+   {
+    "run_id": "run-id-1",
+    "active": false,
+    "ended_reason": "closed",
+    "dispatcher": {
+     "session_id": "session-id-1",
+     "alive": true,
+     "project_path": "/fledge-test/projects/hub",
+     "account": "work"
+    },
+    "proposals": {
+     "status": "ok",
+     "truncated": false,
+     "skipped": 0,
+     "items": []
+    },
+    "workers": []
+   },
+   {
+    "run_id": "run-id-2",
+    "active": true,
+    "ended_reason": null,
+    "dispatcher": {
+     "session_id": "session-id-2",
+     "alive": true,
+     "project_path": "/fledge-test/projects/hub",
+     "account": "work"
+    },
+    "proposals": {
+     "status": "ok",
+     "truncated": false,
+     "skipped": 0,
+     "items": [
+      {
+       "kind": "proposal",
+       "run_id": "run-id-2",
+       "id": "p1",
+       "title": "標題 p1",
+       "mtime": 1900000000.0,
+       "state": "pending",
+       "blocked": "project_missing",
+       "maybe_processed": false,
+       "fingerprint": "fingerprint-1",
+       "snapshot": null,
+       "result": null
+      }
+     ]
+    },
+    "workers": []
+   }
+  ]
+ },
+ "created_proposal": {
+  "enabled": true,
+  "config_readable": true,
+  "boot_id": "boot-id-1",
+  "limits": {
+   "per_run": 3,
+   "total": 6
+  },
+  "total_active": 1,
+  "inbox": {
+   "status": "ok",
+   "truncated": false,
+   "skipped": 0,
+   "items": [
+    {
+     "kind": "inbox",
+     "run_id": "run-id-1",
+     "id": "i1",
+     "title": "標題 i1",
+     "mtime": 1900000200.0,
+     "state": "pending",
+     "blocked": null,
+     "maybe_processed": false,
+     "fingerprint": "fingerprint-1",
+     "snapshot": {
+      "project_path": "/fledge-test/projects/hub",
+      "account": "work",
+      "config_dir": "/fledge-test/claude-work",
+      "ws": null,
+      "session_name": "dispatcher-run-id-1",
+      "preamble": "（開工說明）",
+      "brief": "交接內容"
+     },
+     "result": null
+    }
+   ]
+  },
+  "runs": [
+   {
+    "run_id": "run-id-2",
+    "active": false,
+    "ended_reason": "closed",
+    "dispatcher": {
+     "session_id": "session-id-1",
+     "alive": true,
+     "project_path": "/fledge-test/projects/hub",
+     "account": "work"
+    },
+    "proposals": {
+     "status": "ok",
+     "truncated": false,
+     "skipped": 0,
+     "items": []
+    },
+    "workers": []
+   },
+   {
+    "run_id": "run-id-3",
+    "active": true,
+    "ended_reason": null,
+    "dispatcher": {
+     "session_id": "session-id-2",
+     "alive": true,
+     "project_path": "/fledge-test/projects/hub",
+     "account": "work"
+    },
+    "proposals": {
+     "status": "ok",
+     "truncated": false,
+     "skipped": 0,
+     "items": [
+      {
+       "kind": "proposal",
+       "run_id": "run-id-3",
+       "id": "p2",
+       "title": "標題 p2",
+       "mtime": 1900000100.0,
+       "state": "created",
+       "blocked": null,
+       "maybe_processed": false,
+       "fingerprint": "fingerprint-2",
+       "snapshot": null,
+       "result": {
+        "attempt_id": "attempt-id-1",
+        "outcome": "created",
+        "code": null,
+        "role": "worker",
+        "run_id": "run-id-3",
+        "ws": "ws-1",
+        "session_id": "session-id-3",
+        "title": "標題 p2",
+        "project_path": "/fledge-test/projects/app-a",
+        "account": "work"
+       }
+      },
+      {
+       "kind": "proposal",
+       "run_id": "run-id-3",
+       "id": "p1",
+       "title": "標題 p1",
+       "mtime": 1900000000.0,
+       "state": "pending",
+       "blocked": "project_missing",
+       "maybe_processed": false,
+       "fingerprint": "fingerprint-3",
+       "snapshot": null,
+       "result": null
+      }
+     ]
+    },
+    "workers": [
+     {
+      "ws": "ws-1",
+      "session_id": "session-id-3",
+      "title": "標題 p2",
+      "project_path": "/fledge-test/projects/app-a",
+      "account": "work"
+     }
+    ]
+   }
+  ]
+ }
+}

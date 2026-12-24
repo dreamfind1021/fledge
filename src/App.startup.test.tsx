@@ -716,14 +716,15 @@ describe("App：關閉確認框與總調度分頁", () => {
   const dispatcherTab = (over: Partial<Tab> = {}): Tab => ({
     ...liveTab("總調度"), dispatch: { role: "dispatcher", runId: "r1", ws: null, reattached: false }, ...over });
   const run = (alive: boolean) => ({
-    run_id: "r1", active: alive, dispatcher: { alive }, workers: [], proposals: { items: [] } });
+    run_id: "r1", active: alive, dispatcher: { alive }, workers: [], proposals: { status: "ok", items: [] } });
   let body: Record<string, unknown>;                         // 讀狀態的回應，除了 boot_id
   let sent: string[];
 
   beforeEach(async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     await i18n.changeLanguage("zh-TW");
-    body = { enabled: true, runs: [run(true)], inbox: { items: [] } };
+    body = { enabled: true, config_readable: true, limits: { per_run: 3, total: 6 }, runs: [run(true)],
+      inbox: { status: "ok", items: [] } };
     sent = [];
     vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
       const path = url.replace("http://127.0.0.1:1234", "");

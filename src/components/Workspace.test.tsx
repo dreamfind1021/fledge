@@ -249,11 +249,14 @@ describe("調度分頁", () => {
         sent.push(`${init?.method} ${url.replace("http://127.0.0.1:1234", "")}`);
         if (!url.includes("/api/dispatch/state")) return new Promise(() => {});       // 結束的請求一直沒回來
         return Promise.resolve({ ok: true, status: 200, json: async () => ({
-          enabled: true, boot_id: "b1", runs: [{ run_id: "r1", active: true, dispatcher: { alive: true }, workers: [], proposals: { items: [] } }], inbox: { items: [] } }) });
+          enabled: true, boot_id: "b1", config_readable: true, limits: { per_run: 3, total: 6 },
+          runs: [{ run_id: "r1", active: true, dispatcher: { alive: true }, workers: [], proposals: { status: "ok", items: [] } }],
+          inbox: { status: "ok", items: [] } }) });
       }));
       const isOperable = () => useDispatchStore.getState().isRunOperable("r1");
       const App = () => { useDispatchPoller(); return <DndContext><Workspace /></DndContext>; };
       const id = attach("dispatcher");
+      act(() => useAppStore.setState({ startup: "ready" }));                          // 啟動完成才開始輪詢
       render(<App />);
       await act(async () => { await vi.advanceTimersByTimeAsync(0); });
       expect(isOperable()).toBe(true);

@@ -5,6 +5,7 @@ import {
   postLaunch, redrawSession, resizeDispatchSession, settleAttempt,
 } from "./dispatchApi";
 import { closeSession, resizeSession, setAuthToken } from "./sidecar";
+import realStates from "./__fixtures__/dispatch-states.json";   // sidecar 的測試產生的，不是手寫的
 
 const reply = (status: number, body: unknown) =>
   ({ ok: status >= 200 && status < 300, status, json: async () => body }) as unknown as Response;
@@ -21,8 +22,17 @@ const sent = (mock: ReturnType<typeof stubFetch>) => {
     headers: init?.headers as Record<string, string> };
 };
 
-const run = { run_id: "r1", active: true, dispatcher: { alive: true }, workers: [], proposals: { items: [] } };
-const state = { boot_id: "b1", enabled: false, runs: [run], inbox: { items: [] } };
+const item = { state: "pending", blocked: null, maybe_processed: false };
+const folder = { status: "ok", items: [item] };
+const run = { run_id: "r1", active: true, dispatcher: { alive: true }, workers: [], proposals: folder };
+const state = { boot_id: "b1", enabled: false, config_readable: true, limits: { per_run: 3 }, runs: [run],
+  inbox: { status: "absent", items: [] } };
+/** 同一個壞掉的資料夾，放在收件匣與提案各一次。 */
+const inBoth = (name: string, broken: unknown): [string, unknown][] => [
+  [`inbox：${name}`, { ...state, inbox: broken }],
+  [`proposals：${name}`, { ...state, runs: [run, { ...run, proposals: broken }] }],
+];
+const withItem = (over: object) => ({ ...folder, items: [item, { ...item, ...over }] });
 const base = "http://127.0.0.1:1234";
 
 beforeEach(() => setAuthToken("tok"));
@@ -97,10 +107,23 @@ describe("失敗一律拋 DispatchError", () => {
     ["run 沒有 dispatcher", { ...state, runs: [run, { ...run, dispatcher: undefined }] }],
     ["dispatcher 沒有 alive", { ...state, runs: [{ ...run, dispatcher: {} }] }],
     ["run 沒有 workers", { ...state, runs: [{ ...run, workers: undefined }] }],
-    ["run 沒有 proposals", { ...state, runs: [{ ...run, proposals: undefined }] }],
-    ["proposals 沒有 items", { ...state, runs: [{ ...run, proposals: {} }] }],
-    ["沒有 inbox", { ...state, inbox: undefined }],
-    ["inbox 沒有 items", { ...state, inbox: {} }],
+    ["沒有 enabled", { ...state, enabled: undefined }],
+    ["enabled 不是布林", { ...state, enabled: "false" }],
+    ["沒有 config_readable", { ...state, config_readable: undefined }],
+    ["沒有 limits", { ...state, limits: undefined }],
+    ["limits 沒有 per_run", { ...state, limits: {} }],
+    ["per_run 不是數字", { ...state, limits: { per_run: "3" } }],
+    ["run 沒有 active", { ...state, runs: [{ ...run, active: undefined }] }],
+    ...inBoth("整個沒有", undefined),
+    ...inBoth("沒有 items", { status: "ok" }),
+    ...inBoth("沒有 status", { items: [] }),
+    ...inBoth("status 不認得", { status: "gone", items: [] }),
+    ...inBoth("有一筆是 null", { ...folder, items: [item, null] }),
+    ...inBoth("有一筆不是物件", { ...folder, items: [item, "x"] }),
+    ...inBoth("有一筆沒有 state", withItem({ state: undefined })),
+    ...inBoth("有一筆沒有 blocked", withItem({ blocked: undefined })),
+    ...inBoth("有一筆的 blocked 不是字串", withItem({ blocked: false })),
+    ...inBoth("有一筆沒有 maybe_processed", withItem({ maybe_processed: undefined })),
   ])("狀態內容不完整算失敗：%s", async (_name, body) => {
     stubFetch(200, body);
     const error = await fetchDispatchState(1234, "en").catch((e) => e);
@@ -113,6 +136,35 @@ describe("失敗一律拋 DispatchError", () => {
       stubFetch(200, whole);
       expect(await fetchDispatchState(1234, "en").catch((e) => e)).toEqual(whole);
     }
+  });
+
+  it("sidecar 真的會回的每一種狀態都收得下", async () => {
+    expect(Object.keys(realStates)).toEqual(
+      ["empty", "disabled", "config_broken", "ended_run", "blocked_proposal", "created_proposal"]);
+    for (const [name, real] of Object.entries(realStates)) {
+      stubFetch(200, real);
+      expect(await fetchDispatchState(1234, "en").catch((e) => `${name}：${e}`)).toEqual(real);
+    }
+  });
+
+  // 同步拋的話呼叫端的 catch 接不到，一筆壞資料會停掉整輪輪詢
+  const broken = "r\ud800";
+  it.each([
+    ["end", () => endDispatchRun(1234, broken, "b1")],
+    ["settle", () => settleAttempt(1234, broken, "b1")],
+    ["redraw", () => redrawSession(1234, broken, "b1", 24, 80)],
+    ["resize", () => resizeDispatchSession(1234, broken, 24, 80)],
+    ["close", () => closeDispatchWorker(1234, broken)],
+  ] as const)("編號放不進網址時是被拒絕的 Promise，不是同步拋錯：%s", async (_name, call) => {
+    const mock = stubFetch(200, {});
+    let result: unknown;
+    try {
+      result = await (call() as Promise<unknown>).catch((e: unknown) => ({ rejected: e }));
+    } catch (e) {
+      result = { threw: e };
+    }
+    expect(result).toEqual({ rejected: expect.any(DispatchError) });
+    expect(mock).not.toHaveBeenCalled();
   });
 
   it("超過時限就中止請求並拋錯，即使 fetch 不理會中止", async () => {

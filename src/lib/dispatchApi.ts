@@ -140,18 +140,41 @@ async function request<T>(port: number, method: string, path: string, body?: obj
   }
 }
 
-const seg = encodeURIComponent;
+// 用到它的函式都要是 async：編號含孤立的 surrogate 時會拋錯，要變成被拒絕的 Promise，呼叫端才接得到
+function seg(id: string): string {
+  try {
+    return encodeURIComponent(id);
+  } catch {
+    throw new DispatchError(null, 0);
+  }
+}
 
-/** 只檢查少了會讓畫面出錯的欄位。不合的當成讀取失敗，上一次的內容照樣留著。 */
+const READ_STATUSES: readonly unknown[] = ["ok", "absent", "unreadable"] satisfies ReadStatus[];
+
+function isUsableFolder(folder: RunView["proposals"] | undefined): boolean {
+  return READ_STATUSES.includes(folder?.status)
+    && Array.isArray(folder?.items)
+    && folder.items.every((i: LaunchItem | null) =>
+      typeof i?.state === "string"
+      && (i.blocked === null || typeof i.blocked === "string")
+      && typeof i.maybe_processed === "boolean");
+}
+
+/** 只檢查面板與側欄直接會讀、少了會出錯或算錯的欄位。不合的當成讀取失敗，上一次的內容照樣留著。
+ *  要跟 sidecar 真的會回的內容一致：太嚴的話，沒啟用的人會一直重問。 */
 function isUsableState(state: DispatchState | null): state is DispatchState {
   return typeof state?.boot_id === "string"      // 沒有它就分不出是哪一次啟動的內容
-    && Array.isArray(state.inbox?.items)
+    && typeof state.enabled === "boolean"
+    && typeof state.config_readable === "boolean"
+    && Number.isFinite(state.limits?.per_run)
+    && isUsableFolder(state.inbox)
     && Array.isArray(state.runs)
     && state.runs.every((r: RunView | null) =>
       typeof r?.run_id === "string"
+      && typeof r.active === "boolean"
       && typeof r.dispatcher?.alive === "boolean"
       && Array.isArray(r.workers)
-      && Array.isArray(r.proposals?.items));
+      && isUsableFolder(r.proposals));
 }
 
 export async function fetchDispatchState(port: number, lang: DispatchLang): Promise<DispatchState> {
@@ -160,29 +183,29 @@ export async function fetchDispatchState(port: number, lang: DispatchLang): Prom
   return state;
 }
 
-export function endDispatchRun(
+export async function endDispatchRun(
   port: number, runId: string, bootId: string,
 ): Promise<{ boot_id: string; run_id: string; ended: true }> {
   return request(port, "POST", `/api/dispatch/runs/${seg(runId)}/end`, { boot_id: bootId });
 }
 
-export function fetchManualDraft(port: number, lang: DispatchLang): Promise<{ boot_id: string; item: LaunchItem }> {
+export async function fetchManualDraft(port: number, lang: DispatchLang): Promise<{ boot_id: string; item: LaunchItem }> {
   return request(port, "GET", `/api/dispatch/manual-draft?lang=${lang}`);
 }
 
-export function postLaunch(
+export async function postLaunch(
   port: number, bootId: string, lang: DispatchLang, items: LaunchRequestItem[],
 ): Promise<{ boot_id: string; results: LaunchResult[] }> {
   return request(port, "POST", "/api/dispatch/launch", { boot_id: bootId, lang, items });
 }
 
-export function settleAttempt(
+export async function settleAttempt(
   port: number, attemptId: string, bootId: string,
 ): Promise<{ boot_id: string; result: LaunchResult }> {
   return request(port, "POST", `/api/dispatch/attempts/${seg(attemptId)}/settle`, { boot_id: bootId });
 }
 
-export function redrawSession(
+export async function redrawSession(
   port: number, sessionId: string, bootId: string, rows: number, cols: number,
 ): Promise<{ boot_id: string }> {
   return request(port, "POST", `/api/dispatch/sessions/${seg(sessionId)}/redraw`, { boot_id: bootId, rows, cols });

@@ -14,13 +14,15 @@ export interface PendingEnd {
   boot_id: string | null;
 }
 
+const RUN_ID = /^[a-z0-9-]{1,32}$/;   // sidecar 只會產生這種編號
+
 // 重新載入畫面後分頁都不見了，沒確認的關閉要留得住，否則那一輪的角色永遠不會撤銷
 function loadPendingEnds(): PendingEnd[] {
   try {
     const raw: unknown = JSON.parse(localStorage.getItem(PENDING_ENDS_KEY) ?? "[]");
     if (!Array.isArray(raw)) return [];
     return raw.filter((e): e is PendingEnd =>
-      typeof e?.run_id === "string" && (e.boot_id === null || typeof e.boot_id === "string"));
+      typeof e?.run_id === "string" && RUN_ID.test(e.run_id) && (e.boot_id === null || typeof e.boot_id === "string"));
   } catch {
     return [];
   }

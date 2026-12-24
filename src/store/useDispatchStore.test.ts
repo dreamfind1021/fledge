@@ -96,9 +96,9 @@ afterEach(() => {
   vi.mocked(invoke).mockReset();
 });
 
-/** 掛上輪詢；預設是已經連上 sidecar、沒設定調度專案。 */
+/** 掛上輪詢；預設是啟動完成、已經連上 sidecar、沒設定調度專案。 */
 async function startPoller(app: Partial<ReturnType<typeof useAppStore.getState>> = {}) {
-  useAppStore.setState({ port: 1234, backendStatus: "up", config: config(), ...app });
+  useAppStore.setState({ startup: "ready", port: 1234, backendStatus: "up", config: config(), ...app });
   const hook = renderHook(() => poll.useDispatchPoller());
   await tick();
   return hook;
@@ -253,6 +253,15 @@ describe("store", () => {
     expect(stored()).toEqual([]);
   });
 
+  it("run_id 不是 sidecar 會產生的格式就丟掉，其他筆留著", async () => {
+    const good = { run_id: "a-1", boot_id: "b1" };
+    const bad = ["", "A", "a_b", "a/b", "a\n", "r\ud800", "a".repeat(33)].map((id) => ({ run_id: id, boot_id: "b1" }));
+    const longest = { run_id: "a".repeat(32), boot_id: null };
+    localStorage.setItem(KEY, JSON.stringify([...bad, good, longest]));
+    await loadModules();
+    expect(s().pendingEnds).toEqual([good, longest]);
+  });
+
   it("localStorage 裡的內容壞掉時當成沒有待送的關閉", async () => {
     for (const bad of ["{", "{}", '[1,null,{"run_id":2,"boot_id":"b1"},{"run_id":"r1"},{"run_id":"r1","boot_id":3}]']) {
       localStorage.setItem(KEY, bad);
@@ -270,10 +279,56 @@ describe("輪詢", () => {
     await tick(10_000);
     expect(stateCalls()).toHaveLength(1);
     act(() => useAppStore.setState({ config: config("/p/demo") }));
-    await tick(poll.POLL_INTERVAL_MS);
-    expect(stateCalls()).toHaveLength(2);
+    await tick();
+    expect(stateCalls()).toHaveLength(2);               // 立刻，不等下一個 2 秒
     await tick(poll.POLL_INTERVAL_MS * 3);
     expect(stateCalls()).toHaveLength(5);
+  });
+
+  it("沒啟用、已經成功問過一次：連線狀態抖一下再恢復，不重問", async () => {
+    await startPoller();
+    act(() => useAppStore.setState({ backendStatus: "suspect" }));
+    await tick(5000);
+    act(() => useAppStore.setState({ backendStatus: "up" }));
+    await tick(10_000);
+    expect(stateCalls()).toHaveLength(1);
+  });
+
+  it.each([["連線抖了一下", false], ["輪詢已經卸載", true]])(
+    "%s，之前送出的讀取才回來：不會多出一個沒人收的計時器", async (_name, isUnmounted) => {
+      const first = deferred();
+      onState = () => first.promise;
+      const hook = await startPoller();
+      if (isUnmounted) {
+        hook.unmount();
+      } else {
+        act(() => useAppStore.setState({ backendStatus: "suspect" }));
+        await tick(500);                                  // 錯開，多出來的計時器才看得到
+        act(() => useAppStore.setState({ backendStatus: "up" }));
+      }
+      await tick();
+      onState = () => reply(200, live());
+      first.resolve(reply(200, live()));
+      await tick();
+      expect(s().data?.enabled).toBe(true);
+      await tick(700);
+      const asked = stateCalls().length;
+      await tick(poll.POLL_INTERVAL_MS * 3);
+      expect(stateCalls()).toHaveLength(asked + (isUnmounted ? 0 : 3));
+    });
+
+  it("條件成立到不成立、再成立，每次重新開始都只多問一次，不會疊出兩個計時器", async () => {
+    await startPoller();
+    for (const expected of [2, 4]) {
+      act(() => useAppStore.setState({ config: config("/p/demo") }));
+      await tick();
+      expect(stateCalls()).toHaveLength(expected);
+      await tick(poll.POLL_INTERVAL_MS);
+      expect(stateCalls()).toHaveLength(expected + 1);
+      act(() => useAppStore.setState({ config: config() }));
+      await tick(10_000);
+      expect(stateCalls()).toHaveLength(expected + 1);
+    }
   });
 
   it("沒設定、第一次請求失敗 → 繼續問到成功；成功後發現有活著的工作就持續輪詢", async () => {
@@ -602,6 +657,24 @@ describe("輪詢", () => {
     expect(s().isRunOperable("r1")).toBe(false);        // 確認後收到較舊的內容也不恢復
   });
 
+  it.each([
+    ["別的一輪", { boot_id: "b1", run_id: "r2", ended: true }],
+    ["別次啟動", { boot_id: "b2", run_id: "r1", ended: true }],
+    ["沒說是哪一輪", { ended: true }],
+    ["空的", null],
+  ])("關閉請求的成功回應說的是%s：不算確認，繼續送", async (_name, body) => {
+    onState = () => reply(200, live());
+    onEnd = () => reply(200, body);
+    await startPoller();
+    act(() => s().endRunLocally("r1"));
+    await tick(poll.POLL_INTERVAL_MS * 2);
+    expect(endCalls()).toHaveLength(2);
+    expect(stored()).toEqual([{ run_id: "r1", boot_id: "b1" }]);
+    onEnd = () => reply(200, { boot_id: "b1", run_id: "r1", ended: true });
+    await tick(poll.POLL_INTERVAL_MS);
+    expect(stored()).toEqual([]);
+  });
+
   it("關閉請求回 404 就不再重送；前一次沒回來時不重疊送出", async () => {
     onState = () => reply(200, live());
     const first = deferred();
@@ -661,7 +734,7 @@ describe("輪詢", () => {
   it("onPoll 每一輪呼叫一次，取消後不再呼叫；一個出錯不影響其他", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     const fn = vi.fn();
-    await startPoller();
+    await startPoller({ config: config("/p/demo") });
     const offBroken = poll.onPoll(() => { throw new Error("x"); });
     const off = poll.onPoll(fn);
     // act 回的不是真的 Promise，用 try 接，才能讓「錯誤冒出來」紅在斷言
@@ -701,6 +774,162 @@ describe("輪詢", () => {
     poll.setDispatcherClosedHandler(handler);
     poll.notifyDispatcherClosed("r1");
     expect(handler).toHaveBeenCalledWith("r1");
+  });
+});
+
+// 使用者按到的就是這棵樹：計時器與請求的數量一律掛整個 App 量，啟動流程也用真的
+describe("掛整個 App：沒啟用的人", () => {
+  let port: number;
+  let onConfig: () => Response;
+  let running: Map<unknown, number>;                    // 還活著的 setInterval → 間隔
+  let app: ReturnType<typeof render>;
+  const intervals = () => [...running.values()].sort((a, b) => a - b);
+  const HEALTH_MS = 5000;
+  const askedPorts = () => stateCalls().map((c) => Number(new URL(c.url).port));
+
+  beforeEach(() => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    port = 1234;
+    onConfig = () => reply(200, config());
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === "sidecar_port") return port;
+      if (command === "sidecar_token") return "tok";
+      if (command === "restart_sidecar") return (port = 4321);
+      return null;
+    });
+    const base = globalThis.fetch;
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) =>
+      (url.endsWith("/api/config") ? onConfig() : base(url, init)));
+    running = new Map();
+    const { setInterval: start, clearInterval: stop } = window;
+    window.setInterval = ((fn: () => void, ms: number) => {
+      const id = start(fn, ms);
+      running.set(id, ms);
+      return id;
+    }) as typeof window.setInterval;
+    window.clearInterval = ((id: number) => {
+      running.delete(id);
+      stop(id);
+    }) as typeof window.clearInterval;
+    // 在外層還原真的計時器之前先放回去，不然包過的這一層會留給下一條測試
+    restore = () => { window.setInterval = start; window.clearInterval = stop; };
+  });
+  let restore = () => {};
+  afterEach(() => {
+    cleanup();
+    restore();
+  });
+
+  /** 開 App，等到啟動畫面收掉。 */
+  const openApp = async () => {
+    const { default: App } = await import("../App");
+    app = render(createElement(App));
+    await tick(2500);
+  };
+
+  it("成功回過一次之後，只剩健康檢查那個計時器，也不再問", async () => {
+    await openApp();
+    expect(useAppStore.getState().startup).toBe("ready");
+    expect(s().data?.enabled).toBe(false);
+    expect(intervals()).toEqual([HEALTH_MS]);
+    await tick(60_000);
+    expect(askedPorts()).toEqual([1234]);
+    expect(intervals()).toEqual([HEALTH_MS]);
+  });
+
+  it("還沒成功之前一直問；成功之後計時器就收掉", async () => {
+    onState = () => reply(503, {});
+    await openApp();
+    expect(intervals()).toEqual([poll.POLL_INTERVAL_MS, HEALTH_MS]);
+    onState = () => reply(200, state());
+    await tick(poll.POLL_INTERVAL_MS);
+    expect(intervals()).toEqual([HEALTH_MS]);
+  });
+
+  it("存了總調度專案：立刻開始問；清掉之後計時器跟著收掉", async () => {
+    await openApp();
+    act(() => useAppStore.setState({ config: config("/p/demo") }));
+    await tick();
+    expect(askedPorts()).toHaveLength(2);
+    expect(intervals()).toEqual([poll.POLL_INTERVAL_MS, HEALTH_MS]);
+    act(() => useAppStore.setState({ config: config() }));
+    expect(intervals()).toEqual([HEALTH_MS]);
+  });
+
+  it("關掉總調度：立刻送出結束並開始問，確認之後計時器收掉", async () => {
+    await openApp();
+    act(() => poll.notifyDispatcherClosed("r1"));
+    await tick();
+    expect(endCalls()).toHaveLength(1);
+    expect(askedPorts()).toHaveLength(2);
+    await tick(poll.POLL_INTERVAL_MS);
+    expect(stored()).toEqual([]);
+    expect(intervals()).toEqual([HEALTH_MS]);
+  });
+
+  it("換了 port，第一次沒問到：舊的內容不算數，會再問到新的成功", async () => {
+    await openApp();
+    onState = () => reply(503, {});
+    act(() => useAppStore.setState({ port: 4321 }));
+    await tick();
+    expect(askedPorts()).toEqual([1234, 4321]);
+    expect(s().data?.boot_id).toBe("b1");
+    onState = () => reply(200, state({ boot_id: "b2" }));
+    await tick(poll.POLL_INTERVAL_MS * 2);
+    expect(s().data?.boot_id).toBe("b2");
+    expect(intervals()).toEqual([HEALTH_MS]);
+  });
+
+  it("啟動畫面上重試：舊的 port 不問，新的只問一次", async () => {
+    onConfig = () => reply(500, {});
+    await openApp();
+    expect(useAppStore.getState()).toMatchObject({ startup: "failed", port: 1234 });
+    await tick(10_000);
+    expect(askedPorts()).toEqual([]);
+    onConfig = () => reply(200, config());
+    onState = () => reply(200, state({ boot_id: "b2" }));
+    // 不包在 act 裡：act 會把「啟動完成」與緊接著的重設併成一次重畫，正式環境是分開的兩次
+    const env = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
+    env.IS_REACT_ACT_ENVIRONMENT = false;
+    try {
+      app.getByText(i18n.t("splash:actions.retry")).click();
+      await vi.advanceTimersByTimeAsync(10_000);
+    } finally {
+      env.IS_REACT_ACT_ENVIRONMENT = true;
+    }
+    expect(useAppStore.getState()).toMatchObject({ startup: "ready", port: 4321 });
+    expect(s().data?.boot_id).toBe("b2");
+    expect(askedPorts()).toEqual([4321]);
+    expect(intervals()).toEqual([HEALTH_MS]);
+  });
+
+  it("待送的紀錄裡有一筆壞掉：App 照常打開，正常的那筆照送", async () => {
+    localStorage.setItem(KEY, JSON.stringify([{ run_id: "r\ud800", boot_id: "b1" }, { run_id: "r1", boot_id: "b1" }]));
+    await loadModules();
+    let error: unknown = null;
+    try {
+      await openApp();
+    } catch (e) {
+      error = e;
+    }
+    expect(error).toBeNull();
+    expect(app.container.querySelector(".app-root")).not.toBeNull();
+    expect(endCalls().map((c) => c.url)).toEqual(["http://127.0.0.1:1234/api/dispatch/runs/r1/end"]);
+    expect(s().data?.boot_id).toBe("b1");
+  });
+
+  it("送出時才發現放不進網址的那筆，不擋住其他筆與讀取狀態", async () => {
+    // 讀取時已經丟掉了；這裡直接放進清單，看第二道防線
+    useDispatchStore.setState({ pendingEnds: [{ run_id: "r\ud800", boot_id: "b1" }, { run_id: "r1", boot_id: "b1" }] });
+    let error: unknown = null;
+    try {
+      await openApp();
+    } catch (e) {
+      error = e;
+    }
+    expect(error).toBeNull();
+    expect(endCalls().map((c) => c.url)).toEqual(["http://127.0.0.1:1234/api/dispatch/runs/r1/end"]);
+    expect(stateCalls().length).toBeGreaterThan(0);
   });
 });
 

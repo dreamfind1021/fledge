@@ -9,7 +9,8 @@ export const POLL_INTERVAL_MS = 2000;
 
 const pollListeners = new Set<() => void>();
 
-/** 每一輪呼叫一次（sidecar 連得上時）；回傳取消訂閱。 */
+/** 每一輪輪詢呼叫一次；回傳取消訂閱。只有在輪詢時才會通知：沒有東西要問、還沒啟動完、
+ *  sidecar 連不上的時候都不會叫，不能拿來當一般的計時器。 */
 export function onPoll(fn: () => void): () => void {
   pollListeners.add(fn);
   return () => {
@@ -28,11 +29,10 @@ export function notifyDispatcherClosed(runId: string): void {
   dispatcherClosedHandler?.(runId);
 }
 
-/** 要不要繼續問。沒用這個功能的人，拿到一次回應後就不再打擾 sidecar。 */
-function shouldPoll(): boolean {
+/** 就算這個 sidecar 已經回過，還要不要繼續問。 */
+function hasWork(): boolean {
   const { data, pendingEnds } = useDispatchStore.getState();
-  return data === null
-    || data.enabled
+  return data?.enabled === true
     || pendingEnds.length > 0
     || readDispatcherProject(useAppStore.getState().config) !== "";
 }
@@ -44,7 +44,8 @@ export function useDispatchPoller(): void {
   // 進行中的請求以「哪個 epoch、哪個 port」記：換了之後，舊的不擋新的
   const stateInFlight = useRef<string | null>(null);
   const endsInFlight = useRef(new Set<string>());
-  const askedPort = useRef<number | null>(null);
+  // 成功回過的那一次連線。剛連上一定要問到成功：設定不見了、但還有活著的工作時才找得回來
+  const answered = useRef<string | null>(null);
 
   // 在掛載時登記、不在模組頂層：分頁的 store 之後會匯入這個模組，頂層碰 store 會遇到循環匯入
   useEffect(() => {
@@ -60,11 +61,12 @@ export function useDispatchPoller(): void {
     const askState = () => {
       if (stateInFlight.current === generation) return;
       stateInFlight.current = generation;
-      askedPort.current = port;
       const asked = useDispatchStore.getState().pendingEnds;
       fetchDispatchState(port, i18n.language === "zh-TW" ? "zh-TW" : "en")
         .then((state) => {
-          if (!isStale()) useDispatchStore.getState().applyState(epoch, state, asked);
+          if (isStale()) return;
+          answered.current = generation;      // 先記：套用內容時的通知會重新判斷要不要繼續問
+          useDispatchStore.getState().applyState(epoch, state, asked);
         })
         .catch(() => {
           // 只記在 store：初次使用時還沒有東西可讀，不該跳提示打斷初始設定
@@ -85,7 +87,7 @@ export function useDispatchPoller(): void {
       };
       endDispatchRun(port, entry.run_id, entry.boot_id)
         .then((r) => {
-          if (r.ended === true) confirm();
+          if (r.ended === true && r.run_id === entry.run_id && r.boot_id === entry.boot_id) confirm();
         })
         .catch((e) => {
           // 404＝sidecar 沒有這一輪了。其他的下一輪再送
@@ -105,12 +107,31 @@ export function useDispatchPoller(): void {
         }
       });
       useDispatchStore.getState().pendingEnds.forEach(sendEnd);
-      // 剛拿到的 port 一定先問一次：設定不見了、但還有活著的工作時才找得回來
-      if (askedPort.current !== port || shouldPoll()) askState();
+      askState();
     };
 
-    tick();
-    const id = window.setInterval(tick, POLL_INTERVAL_MS);
-    return () => window.clearInterval(id);
+    // 沒用這個功能的人，問到一次之後就沒有計時器，直到有東西要問
+    let timers: { first: number; every: number } | null = null;
+    const stop = () => {
+      if (timers === null) return;
+      window.clearTimeout(timers.first);
+      window.clearInterval(timers.every);
+      timers = null;
+    };
+    const update = () => {
+      const isNeeded = useAppStore.getState().startup === "ready"      // 啟動畫面還在換 sidecar，先不問
+        && (answered.current !== generation || hasWork());
+      if (!isNeeded) stop();
+      // 第一次也用計時器，等手上的事做完才問：啟動完成後緊接著還有一次重設，馬上問會白問一次
+      else if (timers === null) {
+        timers = { first: window.setTimeout(tick, 0), every: window.setInterval(tick, POLL_INTERVAL_MS) };
+      }
+    };
+    const unsubscribes = [useAppStore.subscribe(update), useDispatchStore.subscribe(update)];
+    update();
+    return () => {
+      unsubscribes.forEach((off) => off());
+      stop();
+    };
   }, [port, backendStatus, epoch]);
 }

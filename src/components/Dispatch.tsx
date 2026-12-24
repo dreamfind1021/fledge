@@ -63,7 +63,7 @@ function FolderNotes({ folder, kind }: {
   return (
     <>
       {folder.status === "unreadable" ? <p className="dispatch-warn">{t(`${kind}.unreadable`)}</p>
-        : folder.items.length === 0 && <p className="dispatch-note">{t(`${kind}.empty`)}</p>}
+        : folder.items.length === 0 && !folder.truncated && <p className="dispatch-note">{t(`${kind}.empty`)}</p>}
       {folder.skipped > 0 && <p className="dispatch-note">{t("skipped", { n: folder.skipped })}</p>}
       {folder.truncated && <p className="dispatch-note">{t("truncated")}</p>}
     </>
