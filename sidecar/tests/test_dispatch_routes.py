@@ -1372,6 +1372,15 @@ def test_invalid_requests_say_which_boot(rig):
     assert rig.run(run.run_id)["active"] is True
 
 
+def test_internal_errors_are_not_reported_as_invalid_requests(rig, monkeypatch):
+    """自己的錯誤說成「參數不對」，就不會留下錯誤紀錄，也沒有人知道該修。"""
+    def broken(_lang):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(view, "build_state", broken)
+    assert rig.client.get("/api/dispatch/state", params={"lang": "en"}).status_code == 500
+
+
 def test_other_routes_keep_their_own_invalid_response(rig):
     for response in (rig.client.put("/api/config/dispatcher-project", json={}),
                      rig.client.post("/api/sessions/s1/resize", json={"rows": "x", "cols": 1}),
