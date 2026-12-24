@@ -138,7 +138,7 @@ def test_problem_priority():
 _INVISIBLE_EDGES = [
     0x00AD, 0x0600, 0x061C, 0x200B, 0x200C, 0x200E, 0x202A, 0x202E, 0x2066, 0x2069, 0xFEFF,      # Cf
     0x034F, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x180B, 0x180F, 0x2060, 0x2065, 0x206F, 0x3164,
-    0xFE00, 0xFE0E, 0xFFA0, 0xFFF0, 0xFFF8, 0x1BCA0, 0x1BCA3, 0x1D173, 0x1D17A,
+    0xFE00, 0xFE0E, 0xFFA0, 0xFFF0, 0xFFF8, 0xFFFC, 0xF850, 0xF860, 0xF861, 0xF87F, 0x1BCA0, 0x1BCA3, 0x1D173, 0x1D17A,
     0xE0000, 0xE0041, 0xE0FFF,
 ]
 
@@ -159,7 +159,7 @@ _EMOJI = {
     "heart-fire": "\u2764\ufe0f\u200d\U0001F525", "head-shake": "\U0001F642\u200d\u2194\ufe0f",
     "keycap-1": "1\ufe0f\u20e3", "keycap-hash": "#\ufe0f\u20e3",
     "info": "\u2139\ufe0f", "bangbang": "\u203c\ufe0f", "interrobang": "\u2049\ufe0f",
-    "wavy-dash": "\u3030\ufe0f", "copyright": "\u00a9\ufe0f", "circled-m": "\u24c2\ufe0f",
+    "wavy-dash": "\u3030\ufe0f", "part-alternation": "\u303d\ufe0f", "copyright": "\u00a9\ufe0f", "circled-m": "\u24c2\ufe0f",
     "congratulations": "\u3297\ufe0f", "flag-tw": "\U0001F1F9\U0001F1FC", "thumb-tone": "\U0001F44D\U0001F3FD",
     # 直譯器的 Unicode 資料還不認得的新表情：不能因為版本舊就把它擋掉
     "unassigned": "\U0001F9D1\u200d\U0001FAEA\ufe0f",
@@ -179,8 +179,10 @@ def test_emoji_is_allowed(name, text):
     assert schema.display_text(text, 80) == text
 
 
-@pytest.mark.parametrize("text", ["，。！？：；（）「」、", "甲\u3000乙"], ids=["fullwidth-punct", "ideographic-space"])
-def test_cjk_text_is_allowed(text):
+# 後兩個緊鄰看不見的那幾段，但畫面上看得見：Apple 標誌、替代字元
+@pytest.mark.parametrize("text", ["，。！？：；（）「」、", "甲\u3000乙", "甲\uf8ff乙", "甲\ufffd乙"],
+                         ids=["fullwidth-punct", "ideographic-space", "apple-logo", "replacement"])
+def test_visible_text_is_allowed(text):
     assert schema.line_problem(text, 80) is None
     assert _parse(_data(brief=text)).problem is None
     assert schema.display_text(text, 80) == text
@@ -205,6 +207,17 @@ def test_emoji_joiners_outside_emoji_are_banned(text, shown):
     assert schema.line_problem(text, 300) == "control"
     assert _parse(_data(brief=text)).problem == "brief_has_control"
     assert schema.display_text(text, 300) == shown
+
+
+@pytest.mark.parametrize("hidden", ["\uf860\uf861" * 1500, "\ufffc" * 3000, "\ufffc\ufe0f" * 1500],
+                         ids=["transcoding-hints", "object-replacement", "object-replacement-vs16"])
+def test_long_invisible_tail_is_banned(hidden):
+    assert _parse(_data(brief="請更新說明。" + hidden)).problem == "brief_has_control"
+
+
+def test_title_of_only_an_object_replacement_is_invalid():
+    request = _parse(_data(title="\ufffc"))
+    assert (request.problem, request.title) == ("title_invalid", "")
 
 
 @pytest.mark.parametrize("text", [

@@ -856,6 +856,17 @@ describe("掛整個 App：沒啟用的人", () => {
     expect(intervals()).toEqual([HEALTH_MS]);
   });
 
+  it("存了總調度專案、同一刻又清掉：排好的第一問跟著取消，一次都不問", async () => {
+    await openApp();
+    act(() => {
+      useAppStore.setState({ config: config("/p/demo") });
+      useAppStore.setState({ config: config() });
+    });
+    await tick(10_000);
+    expect(askedPorts()).toHaveLength(1);                // 只有啟動時那一次
+    expect(intervals()).toEqual([HEALTH_MS]);
+  });
+
   it("關掉總調度：立刻送出結束並開始問，確認之後計時器收掉", async () => {
     await openApp();
     act(() => poll.notifyDispatcherClosed("r1"));

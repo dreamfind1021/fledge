@@ -18,13 +18,16 @@ _BANNED_CATEGORIES = frozenset({"Cc", "Cs", "Zl", "Zp", "Cf"})
 # 不同 Python 版本的 Unicode 資料不同，尚未指定的碼位不屬於 Cf
 _INVISIBLE_RANGES = (
     (0x034F, 0x034F), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x180F), (0x2060, 0x206F),
-    (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0x1BCA0, 0x1BCA3),
+    (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFFA0, 0xFFA0), (0xFFF0, 0xFFFC), (0x1BCA0, 0x1BCA3),
     (0x1D173, 0x1D17A), (0xE0000, 0xE0FFF),
+    # 這一段不在那份清單裡：系統保留給字型轉換的提示字元。上面 0xFFF0 那段也多收了物件替代字元 U+FFFC。
+    # 兩者在畫面上都沒有寬度、也沒有墨水
+    (0xF850, 0xF87F),
 )
 # 組成表情符號要用的兩個，單獨看也是看不見的字，只在表情裡放行
 _JOINER, _COLOR_STYLE = "\u200d", "\ufe0f"
 # 類別不是符號、但有彩色樣式的那幾個
-_EMOJI_BY_NAME = frozenset("\u2139\u203c\u2049\u3030")
+_EMOJI_BY_NAME = frozenset("\u2139\u203c\u2049\u3030\u303d")
 _BRAILLE_BLANK = "\u2800"          # 類別是符號，畫面上卻是空白
 _SHOWN = re.compile(rf"[^\s{_JOINER}{_COLOR_STYLE}{_BRAILLE_BLANK}]")
 _LINE_BREAKS = frozenset("\n\r\u2028\u2029")

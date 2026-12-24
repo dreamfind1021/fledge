@@ -140,7 +140,8 @@ describe("失敗一律拋 DispatchError", () => {
 
   it("sidecar 真的會回的每一種狀態都收得下", async () => {
     expect(Object.keys(realStates)).toEqual(
-      ["empty", "disabled", "config_broken", "ended_run", "blocked_proposal", "created_proposal"]);
+      ["empty", "disabled", "config_broken", "ended_run", "blocked_proposal", "created_proposal",
+        "inbox_truncated", "inbox_unreadable"]);
     for (const [name, real] of Object.entries(realStates)) {
       stubFetch(200, real);
       expect(await fetchDispatchState(1234, "en").catch((e) => `${name}：${e}`)).toEqual(real);

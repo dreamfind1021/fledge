@@ -1480,7 +1480,7 @@ def _stable(rig: Rig, state: dict) -> dict:
     return json.loads(text)
 
 
-def test_frontend_samples_are_what_the_sidecar_really_returns(rig):
+def test_frontend_samples_are_what_the_sidecar_really_returns(rig, monkeypatch):
     """前端收到形狀不對的回應會當成讀取失敗。它檢查得太嚴時，沒啟用的人會一直重問，
     所以那邊的測試用這裡產生的樣本，不用手寫的。"""
     states = {"empty": _stable(rig, rig.state())}
@@ -1501,6 +1501,16 @@ def test_frontend_samples_are_what_the_sidecar_really_returns(rig):
     rig.agree("proposal", "p2", run.run_id)
     states["created_proposal"] = _stable(rig, rig.state())
 
+    rig.write("i2", mtime=1_900_000_300)
+    monkeypatch.setattr(limits, "INBOX_MAX", 1)           # 不必真的放二十幾個檔，樣本才不會太長
+    states["inbox_truncated"] = _stable(rig, rig.state())
+    rig.folder().rename(rig.tmp / "moved-inbox")
+    rig.folder().write_text("這裡應該是資料夾", encoding="utf-8")
+    states["inbox_unreadable"] = _stable(rig, rig.state())
+
+    cut = states["inbox_truncated"]["inbox"]
+    assert (cut["truncated"], [i["id"] for i in cut["items"]]) == (True, ["i2"])
+    assert states["inbox_unreadable"]["inbox"]["status"] == "unreadable"
     [_, live] = states["created_proposal"]["runs"]
     assert {i["id"]: (i["state"], i["blocked"]) for i in live["proposals"]["items"]} == {
         "p1": ("pending", "project_missing"), "p2": ("created", None)}
