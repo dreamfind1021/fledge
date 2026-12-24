@@ -6,6 +6,7 @@
 `TestClient` 會等背景工作做完才返回，所以「多快回應」量的是最後一段內容送出的時刻（`Rig.end_timed`）。
 """
 import ast
+import asyncio
 import contextlib
 import json
 import logging
@@ -177,6 +178,10 @@ class Rig:
 
         return Background(lambda: TestClient(app).post(
             f"/api/dispatch/runs/{run_id}/end", json={"boot_id": registry.boot_id})), sent
+
+    def redraw(self, session_id: str, rows: int = 40, cols: int = 120, **body):
+        return self.client.post(f"/api/dispatch/sessions/{session_id}/redraw",
+                                json={"boot_id": registry.boot_id, "rows": rows, "cols": cols} | body)
 
     def set_dispatcher(self, path: str):
         return self.client.put("/api/config/dispatcher-project", json={"path": path})
@@ -1210,6 +1215,85 @@ def test_one_failed_cleanup_does_not_skip_the_rest(rig, monkeypatch):
     assert locks_held == [False] * 3
 
 
+# --- 重新掛上時重畫 ---
+
+@pytest.fixture
+def sizes(monkeypatch) -> list[tuple[int, int, float]]:
+    """依序記下調度終端機被設成的（列, 欄, 時刻）；照樣真的設。"""
+    seen: list[tuple[int, int, float]] = []
+    real = pty_bridge._TrackedPty.setwinsize
+
+    def setwinsize(self, rows, cols):
+        with pytest.raises(RuntimeError):          # 在事件迴圈裡等的話，所有分頁都會停住
+            asyncio.get_running_loop()
+        seen.append((rows, cols, time.monotonic()))
+        real(self, rows, cols)
+
+    monkeypatch.setattr(pty_bridge._TrackedPty, "setwinsize", setwinsize)
+    return seen
+
+
+@pytest.mark.parametrize(("rows", "nudged"), [(40, 39), (2, 1), (1, 2)])
+def test_redraw_nudges_rows_and_puts_them_back(rig, sizes, rows, nudged):
+    """大小真的變了程式才會重畫；只剩一列時不能縮成 0，改成多一列。"""
+    run = rig.open_run(spawn=rig.start("cat\n"))
+    sizes.clear()                                  # 開程序時也會設一次
+    response = rig.redraw(run.session_id, rows)
+    assert (response.status_code, response.json()) == (200, {"boot_id": registry.boot_id})
+    assert [(r, c) for r, c, _ in sizes] == [(nudged, 120), (rows, 120)]
+    assert sizes[1][2] - sizes[0][2] >= 0.1        # 太快放回，程式看不到變化
+    [session] = rig.real
+    assert session.pty.getwinsize() == (rows, 120)
+
+
+def test_redraw_works_for_workers(rig, sizes):
+    run = rig.open_run()
+    rig.write("p1", run.run_id)
+    worker = rig.agree("proposal", "p1", run.run_id, spawn=rig.start("cat\n"))
+    sizes.clear()
+    assert rig.redraw(worker.session_id).status_code == 200
+    assert [r for r, _, _ in sizes] == [39, 40]
+
+
+def test_redraw_only_for_live_dispatch_sessions(rig, sizes):
+    ordinary = rig.bridge.create_session(command=["/bin/cat"], cwd=str(rig.tmp), env_overrides={})
+    before = ordinary.pty.getwinsize()
+    ended = rig.open_run(spawn=rig.start("exit 0\n"))
+    _until(lambda: not rig.real[0].alive(), what="總調度結束")
+    assert rig.bridge.has_session(ended.session_id)      # 還沒收尾，只是程序已經結束
+    sizes.clear()
+    for session_id in (ordinary.session_id, ended.session_id, "nope"):
+        response = rig.redraw(session_id)
+        assert response.status_code == 404, session_id
+        assert response.json() == {"boot_id": registry.boot_id, "error": "not_found"}
+    assert sizes == [] and ordinary.pty.getwinsize() == before
+
+
+def test_redraw_checks_boot_id_and_size(rig, sizes):
+    run = rig.open_run(spawn=rig.start("cat\n"))
+    sizes.clear()
+    stale = rig.redraw(run.session_id, boot_id="old")
+    assert (stale.status_code, stale.json()) == (
+        409, {"boot_id": registry.boot_id, "error": "boot_changed"})
+    for rows, cols in ((0, 80), (24, 0), (-1, 80), (2001, 80), (24, 2001)):
+        assert rig.redraw(run.session_id, rows, cols).status_code == 422, (rows, cols)
+    assert sizes == []
+    assert rig.redraw(run.session_id, 2000, 2000).status_code == 200
+
+
+def test_redraw_while_closing_is_skipped_without_error(rig, sizes):
+    """關閉進行中改大小會被略過；關不掉的話，前端會再叫一次。"""
+    run = rig.open_run(spawn=rig.start("cat\n"))
+    sizes.clear()
+    [session] = rig.real
+    assert session._control.claim_close()
+    assert rig.redraw(run.session_id).status_code == 200
+    assert sizes == []
+    assert session._control.release_if_alive()
+    assert rig.redraw(run.session_id).status_code == 200
+    assert [r for r, _, _ in sizes] == [39, 40]
+
+
 # --- 不送任何輸入、都要認證 ---
 
 def _dispatch_routes() -> set[tuple[str, str]]:
@@ -1230,12 +1314,14 @@ def test_dispatch_code_never_writes_pty(rig, monkeypatch):
     rig.write("p2", run.run_id)
     rig.write("i1")
     rig.state()
+    assert rig.redraw(run.session_id).status_code == 200
     assert rig.end(run.run_id).status_code == 200
     rig.state()
     assert written == []
     # 加了端點就要一起跑過
     assert _dispatch_routes() == {
-        ("GET", "/api/dispatch/state"), ("POST", "/api/dispatch/runs/{run_id}/end")}
+        ("GET", "/api/dispatch/state"), ("POST", "/api/dispatch/runs/{run_id}/end"),
+        ("POST", "/api/dispatch/sessions/{session_id}/redraw")}
 
     sources = [*Path(view.__file__).parent.glob("*.py"), Path(dispatch_routes.__file__)]
     assert len(sources) >= 7
@@ -1252,7 +1338,7 @@ def test_all_routes_require_token(rig, monkeypatch):
     routes = _dispatch_routes() | {("PUT", "/api/config/dispatcher-project")}
     assert len(routes) >= 3
     for method, path in routes:
-        url = path.replace("{run_id}", "r1")
+        url = path.replace("{run_id}", "r1").replace("{session_id}", "s1")
         assert rig.client.request(method, url).status_code == 401, (method, path)
         allowed = rig.client.request(method, url, headers={"X-Fledge-Token": "secret"})
         assert allowed.status_code == 422, (method, path)      # 過了認證，缺參數

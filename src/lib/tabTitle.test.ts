@@ -57,6 +57,21 @@ describe("displayTabTitle", () => {
     expect(displayTabTitle(tabs, p2)).toBe("fledge #2");
   });
 
+  it("調度分頁不影響同專案一般分頁的 #2 編號", () => {
+    const d = (id: string, title: string): Tab => ({
+      ...ctab(id, "/p", "work", title), dispatch: { role: "worker", runId: "r1", ws: "w1", reattached: false },
+    });
+    const d1 = d("1", "改登入頁");
+    const a = ctab("2", "/p", "work");
+    const d2 = d("3", "改登入頁");
+    const b = ctab("4", "/p", "work");
+    const tabs = [d1, a, d2, b];
+    expect(displayTabTitle(tabs, a)).toBe("fledge");
+    expect(displayTabTitle(tabs, b)).toBe("fledge #2");
+    expect(displayTabTitle(tabs, d1)).toBe("改登入頁");
+    expect(displayTabTitle(tabs, d2)).toBe("改登入頁");   // 自己也不編號
+  });
+
   it("關閉中間分頁後重新編號（原 #3 → #2）", () => {
     const a = ctab("1", "/p", "work");
     const c = ctab("3", "/p", "work");

@@ -1,18 +1,19 @@
-"""調度面板的端點：讀狀態、結束一輪。
+"""調度面板的端點：讀狀態、結束一輪、讓重新掛上的分頁重畫。
 
 每個回應都帶 `boot_id`，前端才分得出 sidecar 是不是重啟過。全部是同步函式：讀狀態會等進行中的開工，
-關閉會等程序結束，都不能占住事件迴圈。
+關閉會等程序結束，重畫中間要停一下，都不能占住事件迴圈。
 """
 from __future__ import annotations
 
 import json
 import logging
 import threading
+import time
 from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from fledge_sidecar.dispatch import view
 from fledge_sidecar.dispatch.compose import Lang
@@ -25,6 +26,9 @@ router = APIRouter(prefix="/api/dispatch")
 
 _state_turn = threading.Lock()       # 正在讀狀態的人握著
 
+_REDRAW_PAUSE_SECONDS = 0.1          # 改了大小之後停多久才放回：太快的話，程式看不到中間的變化
+_MAX_TERMINAL_SIDE = 2000            # 列數與欄數的上限：比任何螢幕都大，又不會讓程式畫出巨大的畫面
+
 
 class _AsciiJSON(JSONResponse):
     """非 ASCII 一律寫成跳脫：設定檔的內容可能帶著不成對的半個字元，直接編成 UTF-8 會變成 500。"""
@@ -36,6 +40,11 @@ class _AsciiJSON(JSONResponse):
 class BootBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     boot_id: str
+
+
+class RedrawBody(BootBody):
+    rows: int = Field(ge=1, le=_MAX_TERMINAL_SIDE)
+    cols: int = Field(ge=1, le=_MAX_TERMINAL_SIDE)
 
 
 def _error(status: int, code: str) -> JSONResponse:
@@ -93,3 +102,19 @@ def _close_dispatcher(run_id: str) -> None:
             logger.warning("調度 %s 的總調度關不掉，程序還在", run_id)
     except Exception:
         logger.exception("調度 %s 的總調度關閉失敗", run_id)
+
+
+@router.post("/sessions/{session_id}/redraw")
+def redraw_session(session_id: str, body: RedrawBody) -> JSONResponse:
+    """讓程式重畫整個畫面：改一下終端機大小再放回。不送任何輸入。
+
+    兩次改大小要在同一個請求裡：分成兩個的話，到達的順序不一定。關閉進行中改大小會被略過，不算錯。"""
+    if body.boot_id != registry.boot_id:
+        return _error(409, "boot_changed")
+    if not (sessions._is_tracked(session_id) and sessions._bridge.is_alive(session_id)):
+        return _error(404, "not_found")
+    nudged = body.rows - 1 if body.rows > 1 else body.rows + 1      # 不能縮成 0 列
+    sessions._bridge.setwinsize(session_id, nudged, body.cols)
+    time.sleep(_REDRAW_PAUSE_SECONDS)
+    sessions._bridge.setwinsize(session_id, body.rows, body.cols)
+    return JSONResponse({"boot_id": registry.boot_id})

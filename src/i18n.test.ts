@@ -44,3 +44,14 @@ describe("theme catalog 註冊", () => {
     expect(i18n.t("theme:nightfall", { lng: "en" })).toBe(en.nightfall);
   });
 });
+
+// 同上，dispatch 命名空間（調度分頁的結束說明）
+describe("dispatch catalog 註冊", () => {
+  it("dispatch namespace 取得到翻譯，不是回傳 key 原文", async () => {
+    const i18n = (await import("./i18n")).default;
+    const en = (await import("./locales/en/dispatch.json")).default;
+    const zh = (await import("./locales/zh-TW/dispatch.json")).default;
+    expect(i18n.t("dispatch:ended.hint", { lng: "en" })).toBe(en.ended.hint);
+    expect(i18n.t("dispatch:ended.hint", { lng: "zh-TW" })).toBe(zh.ended.hint);
+  });
+});

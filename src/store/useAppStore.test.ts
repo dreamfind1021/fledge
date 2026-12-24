@@ -1,6 +1,9 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import * as sidecar from "../lib/sidecar";
-import { useAppStore } from "./useAppStore";
+import { setDispatcherClosedHandler } from "../lib/dispatchPoll";
+import type { DispatchState } from "../lib/dispatchApi";
+import { isDispatchMounted, useAppStore, type Tab } from "./useAppStore";
+import { useDispatchStore } from "./useDispatchStore";
 
 vi.mock("../lib/sidecar");
 
@@ -638,5 +641,134 @@ describe("useAppStore", () => {
       await useAppStore.getState().setVaultWorkspace("/p/pa", "x");
       expect(useAppStore.getState().config?.project_overrides["/p/pa"]).toEqual({ vault_workspace: "x" });
     });
+  });
+});
+
+describe("調度分頁", () => {
+  const app = () => useAppStore.getState();
+  const attach = (over: Partial<Parameters<ReturnType<typeof app>["attachSession"]>[0]> = {}) =>
+    app().attachSession({
+      sessionId: "s-w", projectPath: "/p/a", account: "work", title: "改登入頁",
+      role: "worker", runId: "r1", ws: "w1", reattach: false, activate: false, ...over,
+    });
+  const dispatcher = { sessionId: "s-d", title: "總調度", role: "dispatcher", ws: null } as const;
+  const isOperable = () => useDispatchStore.getState().isRunOperable("r1");
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    localStorage.clear();
+    vi.mocked(sidecar.createSession).mockResolvedValue("s-new");
+    vi.mocked(sidecar.closeSession).mockResolvedValue();
+    useAppStore.setState({
+      port: 1234, projects: [proj("/p/a")], tabs: [], activeTabId: null, backendStatus: "up", pendingCloseTabId: null,
+    });
+    useDispatchStore.setState({
+      failures: 0, localEnded: [], pendingEnds: [],
+      data: { enabled: true, boot_id: "b1", runs: [{ run_id: "r1", active: true }] } as unknown as DispatchState,
+    });
+    setDispatcherClosedHandler((runId) => useDispatchStore.getState().endRunLocally(runId));   // 平常由輪詢掛載時登記
+  });
+
+  it("attachSession 不建立也不關閉 session，重複呼叫只有一個分頁", () => {
+    const id = attach();
+    expect(app().tabs).toEqual([{
+      id, projectPath: "/p/a", account: "work", title: "改登入頁", sessionId: "s-w", status: "ready", kind: "claude",
+      dispatch: { role: "worker", runId: "r1", ws: "w1", reattached: false },
+    }]);
+    expect(attach({ reattach: true })).toBe(id);
+    app().setTabStatus(id, "offline");                       // 正在重連也算掛著
+    expect(attach({ reattach: true })).toBe(id);
+    expect(app().tabs).toHaveLength(1);
+    expect(app().tabs[0].status).toBe("offline");            // 沒有動到還掛著的那個
+    expect(app().tabs[0].dispatch?.reattached).toBe(false);
+    expect(sidecar.createSession).not.toHaveBeenCalled();
+    expect(sidecar.closeSession).not.toHaveBeenCalled();
+  });
+
+  it("attachSession：reattach 記在分頁上；activate 決定要不要切過去", () => {
+    const first = attach({ ...dispatcher, activate: true });
+    expect(app().activeTabId).toBe(first);
+    const second = attach({ reattach: true });
+    expect(app().activeTabId).toBe(first);
+    expect(app().tabs.map((t) => t.dispatch?.reattached)).toEqual([false, true]);
+    attach({ activate: true });                              // 已經掛著的也切得過去
+    expect(app().activeTabId).toBe(second);
+  });
+
+  it("ended 的分頁：attachSession 改回 ready 並標成重新掛上，其他分頁不動", () => {
+    const other = attach({ ...dispatcher });
+    const id = attach();
+    app().setTabStatus(id, "ended");
+    app().setTabStatus(other, "ended");
+    expect(attach()).toBe(id);
+    expect(app().tabs.map((t) => [t.id, t.status, t.dispatch?.reattached])).toEqual([
+      [other, "ended", false], [id, "ready", true]]);
+    expect(sidecar.createSession).not.toHaveBeenCalled();
+    expect(sidecar.closeSession).not.toHaveBeenCalled();
+  });
+
+  it("isDispatchMounted：有分頁而且是 ready 或 offline 才算掛著", () => {
+    expect(isDispatchMounted(app().tabs, "s-w")).toBe(false);
+    const id = attach();
+    const seen = (["ready", "offline", "ended", "error"] as Tab["status"][]).map((status) => {
+      app().setTabStatus(id, status);
+      return isDispatchMounted(app().tabs, "s-w");
+    });
+    expect(seen).toEqual([true, true, false, false]);
+    expect(isDispatchMounted(app().tabs, "s-other")).toBe(false);
+  });
+
+  it("從專案開一般分頁：不會被帶到調度分頁，之後的去重照舊", async () => {
+    attach({ activate: true });
+    await app().openTab(proj("/p/a"));
+    expect(app().tabs).toHaveLength(2);
+    const ordinary = app().tabs[1];
+    expect([ordinary.sessionId, ordinary.dispatch]).toEqual(["s-new", undefined]);
+    await app().openTab(proj("/p/a"));
+    expect(app().tabs).toHaveLength(2);
+    expect(app().activeTabId).toBe(ordinary.id);
+  });
+
+  it("restartTab 對調度分頁：分頁還在、沒有呼叫 closeSession、沒有呼叫 createSession", async () => {
+    const id = attach();
+    app().setTabStatus(id, "ended");
+    await app().restartTab(id);
+    expect(app().tabs.map((t) => t.id)).toEqual([id]);
+    expect(sidecar.closeSession).not.toHaveBeenCalled();
+    expect(sidecar.createSession).not.toHaveBeenCalled();
+  });
+
+  it("關閉工作分頁：呼叫 closeSession 一次，run 不受影響", async () => {
+    attach({ ...dispatcher });
+    const id = attach();
+    expect(isOperable()).toBe(true);
+    await app().closeTab(id);
+    expect(vi.mocked(sidecar.closeSession).mock.calls).toEqual([[1234, "s-w"]]);
+    expect(isOperable()).toBe(true);
+    expect(app().tabs).toHaveLength(1);
+  });
+
+  it("關閉總調度分頁：分頁消失之前就先結束這一輪，不呼叫 closeSession；已經斷線的也一樣", async () => {
+    for (const status of ["ready", "ended"] as const) {
+      useDispatchStore.setState({ localEnded: [], pendingEnds: [] });
+      const id = attach({ ...dispatcher });
+      app().setTabStatus(id, status);
+      expect(isOperable()).toBe(true);
+      const seen: boolean[] = [];
+      const stop = useAppStore.subscribe(() => seen.push(isOperable()));
+      await app().closeTab(id);
+      stop();
+      expect(seen).toEqual([false]);
+      expect(app().tabs).toHaveLength(0);
+    }
+    expect(sidecar.closeSession).not.toHaveBeenCalled();
+  });
+
+  it("關閉調度分頁要先確認，跟一般 claude 分頁一樣", () => {
+    const id = attach({ ...dispatcher });
+    app().requestCloseTab(id);
+    expect(app().pendingCloseTabId).toBe(id);
+    expect(app().tabs).toHaveLength(1);
+    expect(isOperable()).toBe(true);
   });
 });

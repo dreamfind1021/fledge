@@ -163,3 +163,34 @@ describe("Sidebar 的「用 Pi 開啟」", () => {
     });
   });
 });
+
+describe("調度分頁不算專案開著", () => {
+  const project: Project = { name: "fledge", path: "/w/fledge", account: "work", source: "root", root: "/w", recent: 1_700_000_000 };
+  const row = () => screen.getAllByText("fledge").map((el) => el.closest(".sidebar-item")).find(Boolean)!;
+  const marks = () => [row().querySelector(".sidebar-live") !== null, row().classList.contains("is-active")];
+  beforeEach(async () => {
+    await i18n.changeLanguage("en");
+    vi.stubGlobal("fetch", vi.fn(async () => { throw new TypeError("這條測試不連網路"); }));
+    vi.mocked(sidecar.createSession).mockReset().mockResolvedValue("s-new");
+    useAppStore.setState({
+      port: 1234, tabs: [], activeTabId: null, projects: [project],
+      config: { version: 1, roots: [], accounts: { work: { config_dir: "~/.claude", label: "工作" } },
+                manual_projects: [], project_overrides: {}, ui: { theme: "dark" } },
+    });
+    useAppStore.getState().attachSession({
+      sessionId: "s-w", projectPath: "/w/fledge", account: "work", title: "改登入頁",
+      role: "worker", runId: "r1", ws: "w1", reattach: false, activate: true,
+    });
+  });
+  afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+
+  it("有調度分頁時，從側欄開同專案會另開一般分頁；側欄綠點不亮", async () => {
+    renderSidebar(false);
+    expect(marks()).toEqual([false, false]);
+    fireEvent.click(row());
+    await waitFor(() => expect(useAppStore.getState().tabs.map((t) => t.sessionId)).toEqual(["s-w", "s-new"]));
+    expect(marks()).toEqual([true, true]);                     // 一般分頁照舊亮
+    act(() => useAppStore.getState().setActive(useAppStore.getState().tabs[0].id));
+    expect(marks()).toEqual([true, false]);                    // 切到調度分頁：專案那一列不算選取
+  });
+});

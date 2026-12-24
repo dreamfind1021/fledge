@@ -4,16 +4,22 @@ import { act, cleanup, render, screen } from "@testing-library/react";
 import { DndContext } from "@dnd-kit/core";
 import i18n from "../i18n";
 import enApp from "../locales/en/app.json";
+import enDispatch from "../locales/en/dispatch.json";
+import zhDispatch from "../locales/zh-TW/dispatch.json";
 import enVault from "../locales/en/vault.json";
+import { useDispatchPoller } from "../lib/dispatchPoll";
 import { useAppStore, type Tab } from "../store/useAppStore";
+import { useDispatchStore } from "../store/useDispatchStore";
 import { Workspace } from "./Workspace";
 
 // xterm 進 jsdom 會炸（canvas/WebGL）；本檔只驗 kind 分派與傳給終端機的 props，終端機換成可辨識的替身
-const mounts = vi.hoisted(() => ({ n: 0 }));
+const mounts = vi.hoisted(() => ({ n: 0, props: null as { dispatch?: { reattached: boolean } } | null }));
 vi.mock("./Terminal", async () => {
   const { useEffect } = await vi.importActual<typeof import("react")>("react");
   return {
-    Terminal: ({ zoomable, isVault, isEnded }: { zoomable?: boolean; isVault?: boolean; isEnded?: boolean }) => {
+    Terminal: (props: { zoomable?: boolean; isVault?: boolean; isEnded?: boolean; dispatch?: { reattached: boolean } }) => {
+      const { zoomable, isVault, isEnded } = props;
+      mounts.props = props;
       useEffect(() => { mounts.n += 1; }, []);   // 掛載次數：Task 8 驗「狀態變了不重掛」
       return <div data-testid="terminal" data-zoomable={String(zoomable === true)}
         data-vault={String(!!isVault)} data-ended={String(!!isEnded)} />;
@@ -181,5 +187,84 @@ describe("保險室分頁的保留畫面與錯誤文案", () => {
       kind: "claude" as const, agent: "pi" as const, error: "SessionError: createSession failed: 400", errorCode: c })) });
     render(<DndContext><Workspace /></DndContext>);
     for (const c of codes) expect(screen.queryByText(enVault.errors[c])).not.toBeNull();
+  });
+});
+
+describe("調度分頁", () => {
+  const app = () => useAppStore.getState();
+  const attach = (role: "dispatcher" | "worker" = "worker") => app().attachSession({
+    sessionId: "s1", projectPath: "", account: "work", title: "改登入頁",
+    role, runId: "r1", ws: role === "worker" ? "w1" : null, reattach: false, activate: true,
+  });
+  beforeEach(async () => {
+    await i18n.changeLanguage("en");
+    mounts.n = 0;
+    mounts.props = null;
+    useAppStore.setState({ port: 1234, projects: [], config: null, activeTabId: null, tabs: [], backendStatus: "up" });
+  });
+  afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+
+  it("同一個 session 的分頁是 ended 時，attachSession 讓 Terminal 重新掛上，分頁數不變", () => {
+    const id = attach();
+    render(<DndContext><Workspace /></DndContext>);
+    expect([mounts.n, mounts.props?.dispatch?.reattached]).toEqual([1, false]);
+    act(() => app().setTabStatus(id, "ended"));
+    expect(screen.queryByTestId("terminal")).toBeNull();
+    act(() => { attach(); });
+    expect(screen.queryByTestId("terminal")).not.toBeNull();
+    expect([mounts.n, mounts.props?.dispatch?.reattached]).toEqual([2, true]);
+    expect(app().tabs.map((t) => t.id)).toEqual([id]);
+  });
+
+  it("調度分頁結束時沒有重啟按鈕，有說明；dispatch 命名空間取得到翻譯", async () => {
+    const id = attach();
+    app().setTabStatus(id, "ended");
+    render(<DndContext><Workspace /></DndContext>);
+    expect(screen.queryByText("重啟")).toBeNull();
+    expect(screen.queryByRole("button", { name: "重啟" })).toBeNull();
+    expect(screen.queryByText("Session 已結束")).toBeNull();
+    expect(screen.queryByText(enDispatch.ended.hint)).not.toBeNull();
+    await act(async () => { await i18n.changeLanguage("zh-TW"); });
+    expect(screen.queryByText(zhDispatch.ended.hint)).not.toBeNull();
+  });
+
+  it("一般分頁不帶 dispatch；結束畫面照舊有重啟", () => {
+    const plain: Tab = { id: "a", projectPath: "", account: "work", title: "fledge", sessionId: "s1", status: "ready", kind: "claude" };
+    useAppStore.setState({ tabs: [plain], activeTabId: "a" });
+    render(<DndContext><Workspace /></DndContext>);
+    expect(mounts.props).not.toBeNull();
+    expect(mounts.props?.dispatch).toBeUndefined();
+    act(() => app().setTabStatus("a", "ended"));
+    expect(screen.queryByText("Session 已結束")).not.toBeNull();
+    expect(screen.queryByRole("button", { name: "重啟" })).not.toBeNull();
+    expect(screen.queryByText(enDispatch.ended.hint)).toBeNull();
+  });
+
+  // 從分頁關閉到 sidecar 收到結束，整條接起來：輪詢掛載時登記，關分頁時同步轉告
+  it("關閉總調度分頁：fetch 還沒回來時 isRunOperable 已經是 false，而且沒有呼叫 closeSession", async () => {
+    vi.useFakeTimers();
+    try {
+      const sent: string[] = [];
+      vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) => {
+        sent.push(`${init?.method} ${url.replace("http://127.0.0.1:1234", "")}`);
+        if (!url.includes("/api/dispatch/state")) return new Promise(() => {});       // 結束的請求一直沒回來
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({
+          enabled: true, boot_id: "b1", runs: [{ run_id: "r1", active: true }] }) });
+      }));
+      const isOperable = () => useDispatchStore.getState().isRunOperable("r1");
+      const App = () => { useDispatchPoller(); return <DndContext><Workspace /></DndContext>; };
+      const id = attach("dispatcher");
+      render(<App />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      expect(isOperable()).toBe(true);
+      act(() => { void app().closeTab(id); });
+      expect(isOperable()).toBe(false);
+      expect(app().tabs).toEqual([]);
+      await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+      expect(sent.filter((r) => !r.includes("/state"))).toEqual(["POST /api/dispatch/runs/r1/end"]);
+      expect(isOperable()).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

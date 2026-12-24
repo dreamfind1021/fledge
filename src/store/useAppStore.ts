@@ -3,6 +3,7 @@ import { nextBackendState, type BackendStatus } from "../lib/backendStatus";
 import { isLiveClaudeTab } from "../lib/liveTab";
 import { reorderTabs, insertTabAdjacent } from "../lib/tabOrder";
 import { findReusablePiTab, isPiErrorTab } from "../lib/piTabs";
+import { notifyDispatcherClosed } from "../lib/dispatchPoll";   // 循環匯入：兩邊的模組頂層都不能用到對方
 import {
   Project,
   AppConfigData,
@@ -76,7 +77,27 @@ export interface Tab {
   errorCode?: string;
   /** 經地端 AI 工作站開的保險室 Pi 分頁（沒有＝普通分頁）。`sessionId` 是問路時對得上的對話，null＝全新 */
   vault?: { sessionId: string | null; workspace: string };
+  /** 調度建立的分頁（沒有＝一般分頁）。session 由 sidecar 開好才掛上來，這裡不建立也不重啟。
+   *  `reattached`＝掛到已經跑了一陣子的程序上：新的終端機沒看過它先前的輸出，要重畫一次 */
+  dispatch?: { role: "dispatcher" | "worker"; runId: string; ws: string | null; reattached: boolean };
   activity?: "working" | "idle"; // 就緒後忙碌態（best-effort，只在 status==="ready" 有意義）
+}
+
+/** `ended` 不算掛著：可能只是連線斷了，程序還在，要能重新掛上。 */
+export function isDispatchMounted(tabs: Tab[], sessionId: string): boolean {
+  return tabs.some((t) => t.sessionId === sessionId && (t.status === "ready" || t.status === "offline"));
+}
+
+interface AttachSessionArgs {
+  sessionId: string;
+  projectPath: string;
+  account: string;
+  title: string;
+  role: "dispatcher" | "worker";
+  runId: string;
+  ws: string | null;
+  reattach: boolean;
+  activate: boolean;
 }
 
 interface AppState {
@@ -105,6 +126,8 @@ interface AppState {
   setPort: (port: number) => void;
   loadProjects: () => Promise<void>;
   openTab: (project: Project, accountOverride?: string, kind?: "claude" | "terminal", forceNew?: boolean, agent?: AgentKind) => Promise<void>;
+  /** 替調度已經開好的 session 掛一個分頁，回 tabId；同一個 session 只會有一個分頁。 */
+  attachSession: (args: AttachSessionArgs) => string;
   openDashboard: () => void;
   openMemory: () => void;
   openTasks: () => void;
@@ -284,7 +307,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         // claude 去重（同專案同帳號同 agent 聚焦既有）；terminal 不去重、每次都開新分頁（spec §1.3/1.4）。
         // 去重 key 含 agent：否則同專案開 Pi 會搶走既有的 Claude 分頁（Pi spec §6.2 #14）。
         // forceNew（右鍵「開新 claude 視窗」/重啟）跳過去重，強制建新分頁與新 session。
-        const sameKey = (t: Tab) => t.kind === "claude" && t.projectPath === project.path
+        // 調度分頁不算：使用者要的是這個專案的一般分頁
+        const sameKey = (t: Tab) => t.kind === "claude" && !t.dispatch && t.projectPath === project.path
           && t.account === account && (t.agent ?? "claude") === agent;
         // error 分頁不算「既有」：帶回去只會看到同一句舊錯誤，使用者裝好 pi 重試卻像沒效（票 49）
         const existing = get().tabs.find((t) => sameKey(t) && t.status !== "error");
@@ -346,6 +370,23 @@ export const useAppStore = create<AppState>((set, get) => ({
     } finally {
       if (isPiOpen) piRouteInFlight.delete(inFlightKey);
     }
+  },
+
+  attachSession: ({ sessionId, projectPath, account, title, role, runId, ws, reattach, activate }) => {
+    const { tabs } = get();
+    const existing = tabs.find((t) => t.sessionId === sessionId);
+    const id = existing?.id ?? crypto.randomUUID();
+    let next = tabs;
+    if (!existing) {
+      next = [...tabs, { id, projectPath, account, title, sessionId, status: "ready", kind: "claude",
+                         dispatch: { role, runId, ws, reattached: reattach } }];
+    } else if (!isDispatchMounted(tabs, sessionId)) {
+      // Terminal 在 ended 時已經卸載；改回 ready，Workspace 就會重新掛上、重新連線
+      next = tabs.map((t) => (t.id === id
+        ? { ...t, status: "ready", dispatch: { role, runId, ws, reattached: true } } : t));
+    }
+    set({ tabs: next, ...(activate ? { activeTabId: id } : {}) });
+    return id;
   },
 
   openDashboard: () => {
@@ -482,6 +523,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     const { port, tabs, activeTabId } = get();
     const tab = tabs.find((t) => t.id === tabId);
     if (!tab) return;
+    const closingRun = tab.dispatch?.role === "dispatcher" ? tab.dispatch.runId : null;
+    // 要在分頁消失之前：關掉的那一刻起，這一輪就不能再開工。連線斷掉（ended）不走這裡，那不是使用者要結束
+    if (closingRun !== null) notifyDispatcherClosed(closingRun);
     // 先移 tab（UI 即時）；active 落到最後一個剩下的 tab
     const remaining = tabs.filter((t) => t.id !== tabId);
     const newActive =
@@ -494,6 +538,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       // 純前端 tab：不打 closeSession，移除後直接結束
       return;
     }
+    if (closingRun !== null) return;   // sidecar 結束這一輪時會先撤銷角色、再關 session；這裡先關就顛倒了
     // async 關 session（claude 子進程）；creating 中的 tab 由 openTab resolve 後補清
     if (port != null && tab.sessionId) {
       await closeSession(port, tab.sessionId);
@@ -547,6 +592,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const tab = get().tabs.find((t) => t.id === tabId);
     if (!tab) return;
     if (tab.kind === "dashboard" || tab.kind === "memory" || tab.kind === "tasks") return; // 純前端 tab，無 session 無法重啟
+    if (tab.dispatch) return; // 重啟會開出一個沒有交接內容、也不在登記表裡的分頁；程序可能還活著
     const project = get().projects.find((p) => p.path === tab.projectPath);
     if (!project) return; // 專案已不在清單（root/manual 被移除）→ 不動，避免無聲銷毀 ended tab
     // Pi 同專案同帳號已有一個正在開：後面的 openTab 會被擋下，若先關了這個分頁就沒有替代品

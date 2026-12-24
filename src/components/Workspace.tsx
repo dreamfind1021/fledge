@@ -83,6 +83,7 @@ export function Workspace() {
                         zoomable // 工作區終端機共用一個可調字級（票 50）；設置卡的 CardTerminal 不傳
                         isVault={t.vault != null}
                         isEnded={t.status === "ended"}
+                        dispatch={t.dispatch}
                       />
                     </div>
                     {/* 右下懸浮「相關」：只給有 projectPath 的 session 分頁（claude／terminal）；
@@ -107,6 +108,11 @@ export function Workspace() {
                         連線中斷，重連中…
                       </div>
                     )}
+                  </div>
+                ) : t.dispatch && t.status === "ended" ? (
+                  /* 調度分頁：可能只是連線斷了，所以不說「已結束」，也不提供重啟（會變成同一份工作開兩次） */
+                  <div className="ws-status">
+                    <div className="ws-ended-text">{tApp("dispatch:ended.hint")}</div>
                   </div>
                 ) : t.status === "ended" ? (
                   /* ended：faint text（§5）+ primary 重啟入口（§5 重啟入口）*/

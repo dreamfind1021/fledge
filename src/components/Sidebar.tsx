@@ -114,12 +114,13 @@ export function Sidebar({ onOpenPicker, onOpenSettings, onSetVaultWorkspace }: {
   const openFolderBtn = useRef<HTMLButtonElement>(null);
 
   const accountKeys = config ? Object.keys(config.accounts) : [];
+  // 調度分頁不算「專案開著」：點專案開的是一般分頁，不會切到調度分頁
   const openTabKeys = new Set(
-    tabs.filter((t) => t.kind === "claude").map((t) => tabKey(t.projectPath, t.account)),
+    tabs.filter((t) => t.kind === "claude" && !t.dispatch).map((t) => tabKey(t.projectPath, t.account)),
   );
   const activeTab = tabs.find((t) => t.id === activeTabId);
   const activeKey =
-    activeTab && activeTab.kind === "claude" ? tabKey(activeTab.projectPath, activeTab.account) : null;
+    activeTab && activeTab.kind === "claude" && !activeTab.dispatch ? tabKey(activeTab.projectPath, activeTab.account) : null;
   const groups = groupProjectsByAccount(projects, openTabKeys, config?.accounts ?? {});
 
   const openMenu = (e: React.MouseEvent, p: Project) => {

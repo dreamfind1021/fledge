@@ -6,7 +6,9 @@ import "@xterm/xterm/css/xterm.css";
 import "./Terminal.css"; // 排在 xterm.css 之後：composition-view 覆寫同特異度、後者勝
 import { WebglAddon } from "@xterm/addon-webgl";
 import { resizeSession, wsUrl } from "../lib/sidecar";
+import { redrawSession, resizeDispatchSession } from "../lib/dispatchApi";
 import { useAppStore } from "../store/useAppStore";
+import { useDispatchStore } from "../store/useDispatchStore";
 import { shouldReconnect, nextDelay, MAX_RECONNECT_ATTEMPTS } from "../lib/wsReconnect";
 import { recordActivity, recordProgramStatus, releaseProgramStatus, clearActivity } from "../lib/activityTracker";
 import { parseProgramStatus } from "../lib/programStatus";
@@ -54,6 +56,73 @@ async function pasteFromClipboard(term: XTerm): Promise<void> {
   }
 }
 
+// 開啟「貼上帶標記」：程式只在啟動時送一次，重新掛上的終端機沒收到過，貼多行就會變成一行一行送出
+const OPEN_PASTE_MODE = "\x1b[?2004h";
+
+/** 調度分頁的大小回報與重畫；一般分頁不經過這裡。
+ *
+ *  同一時間只有一個請求在路上：重畫會先改大小再放回，途中插進別的大小就亂了；兩個大小一起送，到達的順序也不一定。
+ *  回來之後才看還有沒有更新的大小，或又有人要重畫。請求失敗不自己重試（sidecar 不在的話會一直送），
+ *  只忘掉「上次回報的大小」，下一次量到時重送。
+ *  @param isDisposed 終端機卸載或換了 session；之後才回來的請求什麼都不做 */
+function createDispatchSizer(port: number, sessionId: string, isReattached: boolean, isDisposed: () => boolean) {
+  type Size = { rows: number; cols: number };
+  let size: Size | null = null;          // 最近量到的；null＝還沒看得見過
+  let reported: Size | null = null;
+  let wantsRedraw = isReattached;
+  let isOpen = false;
+  let sending: "resize" | "redraw" | null = null;
+
+  const sendSize = (target: Size) => {
+    sending = "resize";
+    reported = target;
+    resizeDispatchSession(port, sessionId, target.rows, target.cols)
+      .catch((e) => {
+        console.error(`調度分頁 ${sessionId} 回報大小失敗`, e);
+        reported = null;
+      })
+      .then(() => {
+        sending = null;
+        if (wantsRedraw || size !== target) next();
+      });
+  };
+
+  const sendRedraw = (target: Size) => {
+    sending = "redraw";
+    wantsRedraw = false;
+    // 還沒讀到調度狀態就沒有 boot_id：不等它，直接補送大小
+    const bootId = useDispatchStore.getState().data?.boot_id;
+    (bootId === undefined ? Promise.resolve() : redrawSession(port, sessionId, bootId, target.rows, target.cols))
+      .catch((e) => console.error(`調度分頁 ${sessionId} 重畫失敗`, e))
+      .then(() => {
+        sending = null;
+        if (!isDisposed()) sendSize(size!);   // 不論成敗都補一次當下的大小：途中改的都合併到這裡
+      });
+  };
+
+  const next = () => {
+    if (isDisposed() || sending || !size) return;
+    if (wantsRedraw) {
+      if (isOpen) sendRedraw(size);           // 還沒連上：畫了也沒有人收，大小也留到重畫之後一起送
+    } else if (size.rows !== reported?.rows || size.cols !== reported.cols) {
+      sendSize(size);
+    }
+  };
+
+  return {
+    measured: (rows: number, cols: number) => {
+      if (size?.rows !== rows || size.cols !== cols) size = { rows, cols };
+      next();
+    },
+    opened: () => { isOpen = true; next(); },
+    closed: () => {
+      isOpen = false;
+      if (sending === "redraw") wantsRedraw = true;   // 正在畫的那一次可能沒收全，連回來再畫
+    },
+    redraw: () => { wantsRedraw = true; next(); },
+  };
+}
+
 interface TerminalProps {
   port: number;
   sessionId: string;
@@ -71,9 +140,12 @@ interface TerminalProps {
   isVault?: boolean;
   /** 保險室分頁結束後保留最後畫面：停止輸入、不重建 xterm（重建會清掉畫面）。 */
   isEnded?: boolean;
+  /** 調度分頁才給；沒給＝一般分頁。`reattached`＝掛到已經跑了一陣子的程序上，要先補設定再連線、連上後重畫一次。
+   *  掛載時固定，不進 effect 依賴。 */
+  dispatch?: { reattached: boolean };
 }
 
-export function Terminal({ port, sessionId, tabId, isActive, projectPath, onEnded, zoomable, isVault, isEnded }: TerminalProps) {
+export function Terminal({ port, sessionId, tabId, isActive, projectPath, onEnded, zoomable, isVault, isEnded, dispatch }: TerminalProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<XTerm | null>(null);
   const isActiveRef = useRef(isActive);
@@ -84,6 +156,7 @@ export function Terminal({ port, sessionId, tabId, isActive, projectPath, onEnde
   // 掛載點決定、不會變（Workspace 傳、設置卡不傳）；走 ref 不放進 effect 依賴，免得多一個重建 xterm 的理由
   const zoomableRef = useRef(zoomable);
   const isVaultRef = useRef(isVault);
+  const dispatchRef = useRef(dispatch);
   const forceRefreshRef = useRef<(() => void) | null>(null);
   const webglRef = useRef<WebglAddon | null>(null);
   const webglCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -359,6 +432,10 @@ export function Terminal({ port, sessionId, tabId, isActive, projectPath, onEnde
     let attempt = 0;
     let reconnectTimer: number | null = null;
     let disposed = false;
+    // null＝一般分頁。下面凡是看它的地方，都是調度分頁才走的分支
+    const dispatchSizer = dispatchRef.current
+      ? createDispatchSizer(port, sessionId, dispatchRef.current.reattached, () => disposed)
+      : null;
 
     const connect = () => {
       const socket = new WebSocket(wsUrl(port, sessionId));
@@ -374,8 +451,10 @@ export function Terminal({ port, sessionId, tabId, isActive, projectPath, onEnde
         }
       };
       socket.onopen = () => {
+        if (dispatchSizer && disposed) return;   // 重新掛上沿用同一個 tabId，舊的連線不能改到新的狀態
         attempt = 0; // 連上就重置重連計數
         setTabStatus(tabId, "ready");
+        dispatchSizer?.opened();
       };
       socket.onmessage = (ev) => {
         const buf = new Uint8Array(ev.data as ArrayBuffer);
@@ -388,6 +467,7 @@ export function Terminal({ port, sessionId, tabId, isActive, projectPath, onEnde
       };
       socket.onclose = (e) => {
         if (disposed) return;
+        dispatchSizer?.closed();
         // 非 dispose 的斷線（重連、offline、ended 都算）：放掉 OSC 7501 的接管，見 activityTracker.releaseProgramStatus。
         // 要排在 xterm 的解析佇列後面：onmessage 的 term.write 是非同步解析（WriteBuffer 用 setTimeout 分批），
         // 斷線前收到、還沒解析的 chunk 若帶 OSC，直接放會被它事後再接管（Codex plan C R2）。空字串 write 的 callback
@@ -406,8 +486,9 @@ export function Terminal({ port, sessionId, tabId, isActive, projectPath, onEnde
         // 刻意用 getState() 讀當下值、不放進 effect 依賴：否則 backendStatus 每次轉換都會 teardown+rebuild
         // xterm（term.dispose 毀掉終端機內容）。已排程的 timer 即使在 backend 掛掉後 fire，也只是 connect
         // 失敗→onclose→這個 gate→offline，無害。
+        // 調度分頁標成 ended：這裡之後不會自己接回來，標成 offline 的話面板會當它還掛著，不提供「掛上」。
         if (useAppStore.getState().backendStatus !== "up") {
-          setTabStatus(tabId, "offline");
+          setTabStatus(tabId, dispatchSizer ? "ended" : "offline");
           return;
         }
         // 網路異常：backoff 重連，最多 5 次
@@ -429,12 +510,20 @@ export function Terminal({ port, sessionId, tabId, isActive, projectPath, onEnde
       }
     });
 
-    connect();
+    if (dispatchRef.current?.reattached) {
+      // 只設定這個 xterm，不送給程序。設定好才連線：連線之前輸入與貼上都送不出去，就不會有「還沒設定好就貼上」
+      term.write(OPEN_PASTE_MODE, () => {
+        if (!disposed) connect();
+      });
+    } else {
+      connect();
+    }
 
     // 註冊貼路徑 handle（需求 4）：dnd drop 命中終端機時由 App onDragEnd 呼叫。
     registerTerminal(tabId, {
       paste: (text: string) => { term.focus(); term.paste(text); },
       isComposing: () => composingRef.current,
+      ...(dispatchSizer ? { redraw: dispatchSizer.redraw } : {}),
     });
 
     // 拖檔貼路徑（包 4）：Finder 拖檔/資料夾進視窗任意位置 → 跳脫後路徑貼進 active terminal。
@@ -465,6 +554,10 @@ export function Terminal({ port, sessionId, tabId, isActive, projectPath, onEnde
     const syncSize = () => {
       if (!containerRef.current?.offsetParent) return;
       fit.fit();
+      if (dispatchSizer) {
+        dispatchSizer.measured(term.rows, term.cols);
+        return;
+      }
       // 行列實際變動才回報 PTY：切回瞬間多觸發點齊發時不連打 resize HTTP（design §4.2）
       if (term.rows !== lastDims.rows || term.cols !== lastDims.cols) {
         lastDims.rows = term.rows;

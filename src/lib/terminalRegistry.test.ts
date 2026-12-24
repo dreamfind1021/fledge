@@ -18,4 +18,11 @@ describe("terminalRegistry", () => {
     registerTerminal("t3", h2);
     expect(getTerminal("t3")).toBe(h2);
   });
+  it("redraw 是選用的：有給就拿得到，沒給就沒有", () => {
+    const redraw = () => {};
+    registerTerminal("t4", { paste: () => {}, isComposing: () => false, redraw });
+    registerTerminal("t5", { paste: () => {}, isComposing: () => false });
+    expect(getTerminal("t4")?.redraw).toBe(redraw);
+    expect(getTerminal("t5")?.redraw).toBeUndefined();
+  });
 });
