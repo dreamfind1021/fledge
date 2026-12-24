@@ -1917,10 +1917,16 @@ class _DirectWs:
         return left
 
 
+# 活不久的 cat：一般分頁的讀取萬一卡住，關閉也會跟著卡住，要等程序結束才放得開
+_SHORT_CAT_SECONDS = 15
+_SHORT_CAT = [sys.executable, "-c",
+              f"import os, signal; signal.alarm({_SHORT_CAT_SECONDS}); os.execv('/bin/cat', ['cat'])"]
+
+
 def _start_cat(rig: _Tracked, kind: str) -> str:
     if kind == "tracked":
         return rig.start().session_id
-    return rig.bridge.create_session(command=["/bin/cat"], cwd=str(rig.tmp_path), env_overrides={}).session_id
+    return rig.bridge.create_session(command=_SHORT_CAT, cwd=str(rig.tmp_path), env_overrides={}).session_id
 
 
 @pytest.mark.parametrize("kind", ["tracked", "plain"])
@@ -1981,7 +1987,6 @@ async def test_ws_cancelled_while_stopping_workers_still_waits_for_them(tracked,
 async def test_cancel_does_not_wait_for_read_that_cannot_stop(tracked, kind):
     """已經交給背景執行緒的讀取取消不了：連線處理不等執行緒返回。"""
     sid = _start_cat(tracked, kind)
-    conn = _DirectWs(tracked, sid)
     can_return, has_returned = threading.Event(), threading.Event()
     real = tracked.bridge.read_nonblocking
 
@@ -1992,6 +1997,7 @@ async def test_cancel_does_not_wait_for_read_that_cannot_stop(tracked, kind):
         return data
 
     tracked.monkeypatch.setattr(tracked.bridge, "read_nonblocking", held)
+    conn = _DirectWs(tracked, sid)               # 在 held 之後建立：占著執行緒的期間也算「還在讀」
     try:
         await conn.is_running()
         conn.handler.cancel()
@@ -2001,27 +2007,66 @@ async def test_cancel_does_not_wait_for_read_that_cannot_stop(tracked, kind):
         can_return.set()
 
 
-@pytest.mark.parametrize("kind", ["tracked", "plain"])
-async def test_close_after_cancel_while_read_is_still_waiting(tracked, kind):
-    """取消後立刻關分頁，那次讀取還在等輸出：關得掉。
+def _close_within_5s(rig: _Tracked, sid: str) -> bool:
+    closing = _Background(rig.bridge.close_session, sid)
+    try:
+        return closing.result(5)
+    finally:
+        closing.done.wait(_SHORT_CAT_SECONDS)       # 失敗時也等它結束，不留到下一條測試
 
-    只涵蓋「等輸出」這一段。一般分頁的程式若剛好在可讀之後清掉輸出，讀取會停在沒有時限的 read，
-    關閉要等到有新輸出；那和取消無關，這裡不驗。"""
-    sid = _start_cat(tracked, kind)
+
+async def test_tracked_close_after_cancel_waits_for_running_read(tracked, monkeypatch):
+    """取消後立刻關調度分頁，那次讀取還握著讀取權：關閉等它放手，然後關得掉。"""
+    sid = _start_cat(tracked, "tracked")
+    control = tracked.sessions[0]._control
+    is_held, is_closing = threading.Event(), threading.Event()
+    real_select, real_reading = pty_bridge.select.select, control.reading
+
+    def select_until_closing(r, w, x, timeout=None):
+        is_held.set()
+        is_closing.wait(5)
+        time.sleep(0.1)                  # 關閉接著就要拿讀取權；讓它真的撞上，再放手
+        return real_select(r, w, x, 0)
+
+    def reading(timeout: float):
+        if is_held.is_set():             # 讀取的人已經在裡面，這次是關閉來拿
+            is_closing.set()
+        return real_reading(timeout)
+
+    monkeypatch.setattr(pty_bridge, "select", SimpleNamespace(select=select_until_closing))
+    monkeypatch.setattr(control, "reading", reading)
     conn = _DirectWs(tracked, sid)
     await conn.is_running()
-    await conn.until(lambda: not conn.reads, "這次讀取結束")
-    await conn.until(lambda: conn.reads, "下一次讀取剛開始")       # 接下來約 0.2 秒都在執行緒裡
+    await conn.until(is_held.is_set, "讀取握著讀取權")
     conn.handler.cancel()
     assert await conn.ended() == []
-    session = tracked.bridge._get(sid)
-    assert conn.reads == 1                                      # 關閉開始的當下，那次讀取還沒返回
-    closing = _Background(tracked.bridge.close_session, sid)
-    try:
-        assert closing.result(5) is True
-    finally:
-        if not closing.done.is_set():                           # 關不掉就放開卡住的讀取，否則整套停在這裡
-            os.kill(session.pty.pid, signal.SIGKILL)
+    assert _close_within_5s(tracked, sid) is True
+    assert is_closing.is_set()                   # 真的撞上了，不是等不到才放手
+
+
+async def test_plain_close_after_cancel_while_read_is_waiting(tracked, monkeypatch):
+    """取消後立刻關一般分頁，那次讀取還在等輸出：關得掉。
+
+    只涵蓋「等輸出」這一段。程式若剛好在可讀之後清掉輸出，讀取會停在沒有時限的 read，
+    關閉要等到有新輸出或程序結束；那和取消無關，這裡不驗。"""
+    sid = _start_cat(tracked, "plain")
+    real_select = pty_bridge.select.select
+    # 一次等 6 秒，比下面關閉的時限長：關閉的時候它一定還沒自己等完
+    monkeypatch.setattr(pty_bridge, "select", SimpleNamespace(select=lambda r, w, x, _: real_select(r, w, x, 6)))
+    pty = tracked.bridge._get(sid).pty
+    real_close, reads_at_close = pty.close, []
+
+    def close(force: bool = True) -> None:
+        reads_at_close.append(conn.reads)
+        real_close(force=force)
+
+    monkeypatch.setattr(pty, "close", close)
+    conn = _DirectWs(tracked, sid)
+    await conn.is_running()
+    conn.handler.cancel()
+    assert await conn.ended() == []
+    assert _close_within_5s(tracked, sid) is True
+    assert reads_at_close == [1]                 # 關終端機的當下，那次讀取還沒返回
 
 
 # --- 輸入：排隊寫，事件迴圈與接收迴圈都不等它 ---
