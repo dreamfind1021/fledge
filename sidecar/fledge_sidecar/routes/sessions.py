@@ -544,6 +544,30 @@ async def session_ws(websocket: WebSocket, session_id: str):
         await _stream_session(websocket, session_id)
 
 
+async def _stop_workers(session_id: str, *workers: asyncio.Task) -> None:
+    """取消一條連線的收送工作，等它們都結束才返回（CancelledError/WebSocketDisconnect 預期、其餘 log）。
+
+    等的途中自己被取消，也先等完再把取消往外傳。不能直接 await 工作：那樣分不出是工作的取消還是自己的，
+    自己的會被吞掉，被取消的連線又繼續往下走。已經交給執行緒的讀取停不下來，這裡不等它。"""
+    for t in workers:
+        t.cancel()
+    cancelled: asyncio.CancelledError | None = None
+    while not all(t.done() for t in workers):
+        try:
+            await asyncio.wait(workers)
+        except asyncio.CancelledError as e:
+            cancelled = e
+    for t in workers:
+        try:
+            await t         # 已經結束，只是取結果
+        except (asyncio.CancelledError, WebSocketDisconnect):
+            pass
+        except Exception:
+            logger.exception("session %s task 結束於非預期例外", session_id)
+    if cancelled is not None:
+        raise cancelled
+
+
 async def _stream_session(websocket: WebSocket, session_id: str) -> None:
     is_tracked = _is_tracked(session_id)
     loop = asyncio.get_running_loop()
@@ -598,19 +622,12 @@ async def _stream_session(websocket: WebSocket, session_id: str) -> None:
     pump_task = asyncio.create_task(pump_pty_to_ws())
     recv_task = asyncio.create_task(pump_ws_to_pty())
 
-    # 兩 task 競賽：先結束的決定走哪條（pump 完＝PTY EOF；recv 拋＝client 斷）
-    await asyncio.wait({pump_task, recv_task}, return_when=asyncio.FIRST_COMPLETED)
-
-    # 收尾兩 task（cancel + 等結束；CancelledError/WebSocketDisconnect 預期、其餘 log）
-    for t in (pump_task, recv_task):
-        t.cancel()
-    for t in (pump_task, recv_task):
-        try:
-            await t
-        except (asyncio.CancelledError, WebSocketDisconnect):
-            pass
-        except Exception:
-            logger.exception("session %s task 結束於非預期例外", session_id)
+    try:
+        # 兩 task 競賽：先結束的決定走哪條（pump 完＝PTY EOF；recv 拋＝client 斷）
+        await asyncio.wait({pump_task, recv_task}, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        # 外層被直接取消（sidecar 關閉逾時）也要收，否則兩個工作還在跑，`attach` 卻已經說沒人在看
+        await _stop_workers(session_id, pump_task, recv_task)
 
     # tie-break 以 is_alive 為準（不靠「哪個 task 先回」）：
     # 死了 → 清 session 並送 4001（client 還連著才送得出，已斷則 except 吞、前端下次 reconnect 收 1008）。

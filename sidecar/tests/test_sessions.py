@@ -1851,6 +1851,150 @@ def test_paused_tracked_session_counts_as_attached(tracked):
         assert session._control._attached == 1
 
 
+# --- 連線處理被直接取消：收輸入、送輸出兩個工作要一起收掉 ---
+# 關閉 sidecar 等太久時 uvicorn 會這樣取消。TestClient 控制不了在哪一步取消，所以直接呼叫 `session_ws`：
+# 連線處理、bridge、終端機程序與背景執行緒裡的讀取都是真的，只有網路那一端是替身。
+
+class _DirectWs:
+    def __init__(self, rig: _Tracked, session_id: str) -> None:
+        self.inbox: asyncio.Queue = asyncio.Queue()
+        self.inbox.put_nowait({"type": "websocket.connect"})
+        self.sent, self.closed_with = b"", None
+        self.workers: set[asyncio.Task] = set()
+        self.unfinished_at_detach: list[asyncio.Task] | None = None      # 計數減回去的當下還沒結束的工作
+        self.reads = 0                                                   # 正在背景執行緒裡的讀取
+        self.on_output: Callable | None = None
+        real_attach, real_read = rig.bridge.attach, rig.bridge.read_nonblocking
+
+        @contextlib.contextmanager
+        def attach(sid: str) -> Iterator[None]:
+            with real_attach(sid):
+                try:
+                    yield
+                finally:
+                    self.unfinished_at_detach = [t for t in self.workers if not t.done()]
+
+        def read(sid: str) -> bytes:
+            self.reads += 1
+            try:
+                return real_read(sid)
+            finally:
+                self.reads -= 1
+
+        rig.monkeypatch.setattr(rig.bridge, "attach", attach)
+        rig.monkeypatch.setattr(rig.bridge, "read_nonblocking", read)
+        scope = {"type": "websocket", "path": f"/ws/{session_id}", "headers": [], "query_string": b""}
+        others = asyncio.all_tasks()
+        self.handler = asyncio.create_task(sr.session_ws(sr.WebSocket(scope, self.inbox.get, self._send), session_id))
+        self._others = others | {self.handler}
+
+    async def _send(self, message: dict) -> None:
+        if message["type"] == "websocket.close":
+            self.closed_with = message["code"]
+        self.sent += message.get("bytes") or b""
+        if message.get("bytes") and self.on_output:
+            await self.on_output()
+
+    async def until(self, check: Callable, what: str) -> None:
+        async with asyncio.timeout(5):
+            while not check():
+                await asyncio.sleep(0.001)
+        assert check(), what
+
+    async def is_running(self) -> None:
+        """兩個工作都開始了：一個在等輸入，一個的讀取正在背景執行緒裡。"""
+        await self.until(lambda: len(asyncio.all_tasks() - self._others) == 2 and self.reads, "兩個工作開始")
+        self.workers = asyncio.all_tasks() - self._others
+
+    async def ended(self) -> list[asyncio.Task]:
+        """等連線處理結束，回還活著的工作；順便收掉它們，測試失敗時才不會連累後面。"""
+        await asyncio.wait([self.handler], timeout=5)
+        assert self.handler.done(), "連線處理 5 秒內沒有結束"
+        left = [t for t in self.workers if not t.done()]
+        for t in left:
+            t.cancel()
+        await asyncio.gather(*left, return_exceptions=True)
+        return left
+
+
+def _start_cat(rig: _Tracked, kind: str) -> str:
+    if kind == "tracked":
+        return rig.start().session_id
+    return rig.bridge.create_session(command=["/bin/cat"], cwd=str(rig.tmp_path), env_overrides={}).session_id
+
+
+@pytest.mark.parametrize("kind", ["tracked", "plain"])
+async def test_cancelled_ws_stops_both_workers(tracked, kind):
+    sid = _start_cat(tracked, kind)
+    conn = _DirectWs(tracked, sid)
+    await conn.is_running()
+    conn.handler.cancel()
+    still_running = len(await conn.ended())
+    attached = tracked.sessions[0]._control._attached if kind == "tracked" else 0      # 一般分頁沒有計數
+    assert (still_running, attached) == (0, 0)
+    assert conn.unfinished_at_detach == []       # 先收完才能說沒人在看
+    assert conn.handler.cancelled() and conn.closed_with is None
+    # 已經在執行緒裡的那次讀取停不下來，讀到的沒有人收：等它放手再接新的連線
+    await conn.until(lambda: not conn.reads, "舊的讀取結束")
+    again = _DirectWs(tracked, sid)
+    await again.is_running()
+    again.inbox.put_nowait({"type": "websocket.receive", "bytes": b"again\n"})
+    await again.until(lambda: b"again" in again.sent, "新的連線收到輸出")
+    again.inbox.put_nowait({"type": "websocket.disconnect", "code": 1000})
+    assert await again.ended() == [] and not again.handler.cancelled()
+
+
+@pytest.mark.parametrize("kind", ["tracked", "plain"])
+async def test_ws_cancelled_while_stopping_workers_still_waits_for_them(tracked, kind):
+    """斷線後正在收尾時才被取消：照樣等兩個工作結束，而且取消要往外傳，不能當成工作自己的取消吞掉。"""
+    sid = _start_cat(tracked, kind)
+    conn = _DirectWs(tracked, sid)
+    is_sending, is_stopping, may_stop = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def slow_to_stop() -> None:
+        is_sending.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            is_stopping.set()
+            await may_stop.wait()
+
+    conn.on_output = slow_to_stop
+    await conn.is_running()
+    async with asyncio.timeout(5):
+        conn.inbox.put_nowait({"type": "websocket.receive", "bytes": b"x\n"})
+        await is_sending.wait()
+        conn.inbox.put_nowait({"type": "websocket.disconnect", "code": 1000})
+        await is_stopping.wait()
+    conn.handler.cancel()
+    await asyncio.sleep(0.05)
+    ended_early = conn.handler.done()
+    may_stop.set()
+    assert await conn.ended() == []
+    assert not ended_early
+    assert conn.unfinished_at_detach == []
+    assert conn.handler.cancelled()
+
+
+@pytest.mark.parametrize("kind", ["tracked", "plain"])
+async def test_read_that_cannot_stop_does_not_hold_up_cancel_or_close(tracked, kind):
+    """已經交給背景執行緒的讀取取消不了：連線處理不等它，接著關閉也不會被它拖住。"""
+    sid = _start_cat(tracked, kind)
+    conn = _DirectWs(tracked, sid)
+    can_return = threading.Event()
+    real = tracked.bridge.read_nonblocking
+    tracked.monkeypatch.setattr(tracked.bridge, "read_nonblocking",
+                                lambda s: (real(s), can_return.wait(10))[0])      # 讀完還占著執行緒
+    try:
+        await conn.is_running()
+        conn.handler.cancel()
+        assert await conn.ended() == []
+        assert await asyncio.wait_for(asyncio.to_thread(tracked.bridge.close_session, sid), 5)
+        assert not can_return.is_set()
+    finally:
+        can_return.set()
+
+
 # --- 輸入：排隊寫，事件迴圈與接收迴圈都不等它 ---
 
 _WEDGE = b"x" * 100_000        # 遠超過終端機的輸入緩衝，程式不讀就一定寫不完
