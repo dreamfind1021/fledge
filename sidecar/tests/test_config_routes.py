@@ -556,6 +556,16 @@ def test_put_dispatcher_project_saves_the_canonical_path(dispatcher_setting, tmp
     assert _saved_dispatcher(cfg_path) == ""
 
 
+def test_put_dispatcher_project_does_not_need_a_usable_account(dispatcher_setting):
+    """專案在側欄上就能設；帳號對不上由面板在每張卡片上說明。"""
+    client, cfg_path, root = dispatcher_setting
+    data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    data["roots"][0]["default_account"] = "ghost"
+    cfg_path.write_text(json.dumps(data), encoding="utf-8")
+    assert _put_dispatcher(client, root / "hub")[0] == 200
+    assert _saved_dispatcher(cfg_path) == str(root / "hub")
+
+
 @pytest.mark.parametrize("wanted", ["elsewhere", "missing", "relative", "nul"])
 def test_put_unknown_dispatcher_project_is_400(dispatcher_setting, tmp_path, monkeypatch, wanted):
     client, cfg_path, root = dispatcher_setting

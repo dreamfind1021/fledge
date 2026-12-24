@@ -268,10 +268,13 @@ class _Reading:
                 found.append(self.judge(key, request, raw.stamp))
                 handled.discard(raw.id)
         for request_id in handled:
-            if listing.names is None or request_id in listing.names:   # None＝看不出檔案還在不在
-                loaded = self._recorded((kind, run_id, request_id), stamps.get(request_id))
-                if kind == "proposal" or loaded.blocked is not None:   # inbox 開好的不再列出
-                    found.append(loaded)
+            loaded = self._recorded((kind, run_id, request_id), stamps.get(request_id))
+            is_lost = loaded.blocked is not None
+            has_file = listing.names is None or request_id in listing.names   # None＝看不出來，當成還在
+            # 失聯的占著名額直到重啟，檔案刪了也要列，不然看不出名額被誰占著。開好的：提案跟著檔案走，
+            # inbox 不再列出
+            if is_lost or (kind == "proposal" and has_file):
+                found.append(loaded)
         found.sort(key=lambda item: (-(item.stamp[3] if item.stamp else 0), item.key[2]))
         return {"status": listing.status, "truncated": listing.truncated, "skipped": listing.skipped,
                 "items": [self._card(loaded) for loaded in found]}
@@ -321,7 +324,9 @@ def build_state(lang: Lang) -> dict[str, Any]:
     is_shown = is_on or any(run.alive or run.workers for run in known.runs)
     reading = _Reading(lang, config, known)
     return {
-        "enabled": is_shown, "boot_id": registry.boot_id,
+        "enabled": is_shown,
+        "config_readable": config is not None or not is_on,   # 還沒有設定檔不算壞掉
+        "boot_id": registry.boot_id,
         "limits": {"per_run": limits.MAX_PER_RUN, "total": limits.MAX_TOTAL},
         "total_active": known.total_active,
         "inbox": reading.folder("inbox") if is_on

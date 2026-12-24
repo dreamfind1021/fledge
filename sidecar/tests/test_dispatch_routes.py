@@ -6,6 +6,7 @@
 `TestClient` 會等背景工作做完才返回，所以「多快回應」量的是最後一段內容送出的時刻（`Rig.end_timed`）。
 """
 import ast
+import contextlib
 import json
 import logging
 import os
@@ -15,6 +16,7 @@ import time
 from dataclasses import asdict
 from pathlib import Path
 
+import anyio.to_thread
 import pytest
 from fastapi.testclient import TestClient
 
@@ -243,6 +245,24 @@ def test_broken_config_is_not_the_same_as_disabled(rig):
     assert rig.inbox()["i1"]["blocked"] == "config_unreadable"
 
 
+def test_state_says_when_config_is_unreadable(rig):
+    """一筆提案都沒有時，也說得出是設定檔壞了；還沒有設定檔不算壞掉。"""
+    def seen() -> tuple:
+        state = rig.state()
+        assert state["runs"] == [] and state["inbox"]["items"] == []
+        return state.get("config_readable"), state["enabled"]
+
+    assert seen() == (True, True)
+    rig.config_path.write_text("{", encoding="utf-8")
+    assert seen() == (False, True)
+    rig.save_config()
+    assert seen() == (True, True)
+    rig.save_config(dispatcher_project="")
+    assert seen() == (True, False)
+    rig.config_path.unlink()
+    assert seen() == (True, False)
+
+
 def test_live_sessions_stay_visible_when_setting_vanishes(rig):
     run = rig.open_run()
     rig.write("p1", run.run_id)
@@ -255,11 +275,19 @@ def test_live_sessions_stay_visible_when_setting_vanishes(rig):
     assert state["enabled"] is True and view.is_enabled() is True
     assert state["total_active"] == 1
     [seen] = state["runs"]
-    assert [w["session_id"] for w in seen["workers"]] == [worker.session_id]
-    assert seen["dispatcher"]["alive"] is True
+    assert seen["workers"] == [{
+        "ws": worker.ws, "session_id": worker.session_id, "title": "標題 p1",
+        "project_path": rig.path("app-a"), "account": "work"}]
+    assert seen["dispatcher"] == {"session_id": run.session_id, "alive": True,
+                                  "project_path": rig.path("hub"), "account": "work"}
     by_id = {i["id"]: i for i in seen["proposals"]["items"]}
     assert by_id["p2"]["blocked"] == "project_unknown" and by_id["p2"]["snapshot"] is None
     assert state["inbox"]["items"] == []              # 設定沒了就不讀 inbox
+
+    rig.fakes[run.session_id].is_running = False      # 總調度也結束了，只剩工作
+    state = rig.state()
+    assert state["enabled"] is True
+    assert [w["session_id"] for r in state["runs"] for w in r["workers"]] == [worker.session_id]
 
     for fake in rig.fakes.values():
         fake.is_running = False
@@ -324,6 +352,52 @@ def test_state_fingerprints_stable_across_polls(rig):
     assert rig.state() == first
     cards = first["runs"][0]["proposals"]["items"] + first["inbox"]["items"]
     assert len({card["fingerprint"] for card in cards}) == 5
+
+
+def test_cards_are_newest_first(rig):
+    """處理過的用登記表的紀錄補上，也要排在該在的位置。"""
+    run = rig.open_run()
+    for request_id, mtime in (("mid", 2_000), ("new", 3_000), ("old", 1_000)):
+        rig.write(request_id, run.run_id, mtime=mtime)
+    rig.agree("proposal", "new", run.run_id)
+    items = rig.run(run.run_id)["proposals"]["items"]
+    assert [(i["id"], i["mtime"]) for i in items] == [("new", 3_000), ("mid", 2_000), ("old", 1_000)]
+
+
+def test_fingerprint_covers_the_whole_title(rig):
+    """分頁名稱只取標題前 40 字，後面的差別只有指紋看得出來。"""
+    run = rig.open_run()
+    cards = []
+    for ending in "甲乙":
+        rig.write("p1", run.run_id, title="字" * limits.SESSION_TITLE_CHARS + ending)
+        cards.append(rig.proposals(run.run_id)["p1"])
+    assert cards[0]["snapshot"] == cards[1]["snapshot"]
+    assert cards[0]["fingerprint"] != cards[1]["fingerprint"]
+
+
+def test_only_inbox_cards_are_marked_maybe_processed(rig):
+    run = rig.open_run()
+    rig.write("x1")
+    rig.write("x1", run.run_id)                           # 編號剛好跟 inbox 的一樣
+    assert rig.inbox()["x1"]["maybe_processed"] is True
+    assert rig.proposals(run.run_id)["x1"]["maybe_processed"] is False
+
+
+def test_too_many_requests_are_reported_as_truncated(rig):
+    for number in range(limits.INBOX_MAX):
+        rig.write(f"i{number}")
+    assert rig.state()["inbox"]["truncated"] is False
+    rig.write("one-more")
+    seen = rig.state()["inbox"]
+    assert seen["truncated"] is True and len(seen["items"]) == limits.INBOX_MAX
+
+
+def test_config_dir_is_expanded(rig, monkeypatch):
+    monkeypatch.setenv("HOME", str(rig.tmp / "home"))
+    run = rig.open_run()
+    _set_config_dir(rig, "~/.claude-x")
+    rig.write("p1", run.run_id)
+    assert rig.proposals(run.run_id)["p1"]["snapshot"]["config_dir"] == str(rig.tmp / "home/.claude-x")
 
 
 def test_language_switch_changes_fingerprint(rig):
@@ -480,8 +554,12 @@ def test_start_lost_stays_listed(rig, kind):
     assert rig.state()["total_active"] == 1
     rig.write("x1", run_id, brief="換了內容")
     assert card()["blocked"] == "id_reused"
-    path.unlink()
-    assert (rig.proposals(run_id) if run_id else rig.inbox()) == {}
+    path.unlink()                                         # 名額還占著，要看得出是誰占的
+    for _ in range(2):
+        assert (card()["blocked"], card()["title"]) == ("start_lost", "標題 x1")
+        assert card()["result"] == asdict(lost)
+    path.parent.rmdir()
+    assert card()["blocked"] == "start_lost"
 
 
 @pytest.mark.parametrize("kind", ["proposal", "inbox"])
@@ -625,10 +703,10 @@ def _file_as_project(rig: Rig) -> str:
     return rig.path("note")
 
 
-def _two_rows(rig: Rig) -> None:
+def _two_rows(rig: Rig, account: str = "home") -> None:
     if not (rig.root / "APP-A").exists():
         pytest.skip("這個磁碟分大小寫，同一個資料夾不會有兩種寫法")
-    rig.save_config(manual_projects=[{"path": rig.path("APP-A"), "account": "home"}])
+    rig.save_config(manual_projects=[{"path": rig.path("APP-A"), "account": account}])
 
 
 def _set_config_dir(rig: Rig, value) -> None:
@@ -677,6 +755,15 @@ def test_blocked_reasons(rig, monkeypatch, mutate, code):
     assert (card["blocked"], card["state"], card["snapshot"]) == (code, "pending", None)
     assert (loaded.blocked, loaded.snapshot) == (code, None)
     assert loaded.fingerprint == card["fingerprint"]
+
+
+def test_two_rows_with_the_same_account_are_fine(rig):
+    run = rig.open_run()
+    _two_rows(rig, "work")
+    assert len(rig.client.get("/api/projects").json()["projects"]) == 4      # 側欄真的有兩列
+    rig.write("p1", run.run_id)
+    card = rig.proposals(run.run_id)["p1"]
+    assert (card["blocked"], (card["snapshot"] or {}).get("account")) == (None, "work")
 
 
 @pytest.mark.parametrize("project", ["app-a", "./app-a", "~", "~nobody-here/app-a"])
@@ -782,16 +869,23 @@ def test_resolve_project_uses_the_sidebar_row(rig):
 def test_consented_card_still_matches_after_creation(rig, kind):
     """連按兩下：第二次要由登記表回「處理過了」，不能因為預先配的編號換新就變成「內容變了」。"""
     run = rig.open_run()
-    run_id = run.run_id if kind == "proposal" else ""
+    run_id = run.run_id if kind == "proposal" else registry.run_id_for(kind, "x1")     # 卡片上的
     if kind != "manual":
-        rig.write("x1", run_id or None)
+        rig.write("x1", run_id if kind == "proposal" else None)
     before = view.load_launch(kind, run_id, "x1", ZH)
+    if kind == "inbox":
+        card = rig.inbox()["x1"]
+        assert (card["run_id"], card["fingerprint"]) == (run_id, before.fingerprint)
     rig.agree(kind, "x1", run_id)
     after = view.load_launch(kind, run_id, "x1", ZH)
+    assert after.key == (kind, run_id if kind == "proposal" else "", "x1")
     assert (after.blocked, after.fingerprint) == (None, before.fingerprint)
     again = registry.launch(after.key, "second", after.snapshot, after.title, after.digest, after.stamp,
                             lambda *_: pytest.fail("不能再開一次"))
     assert again.code == "already_handled"
+    if kind != "manual":
+        rig.write("x1", run_id if kind == "proposal" else None, brief="另一件事")
+        assert view.load_launch(kind, run_id, "x1", ZH).blocked == "id_reused"
 
 
 def test_load_launch_matches_the_card(rig):
@@ -877,10 +971,49 @@ def _failing_close(rig: Rig, monkeypatch, result: bool | Exception = False) -> l
     return asked
 
 
-def test_failed_background_close_is_tried_again(rig, monkeypatch):
+def test_other_requests_are_served_during_background_close(rig, monkeypatch):
+    """關閉要等程序結束，不能占住事件迴圈。用 with 才會讓所有請求共用一個迴圈。"""
+    run = rig.open_run()
+    is_closing, go = threading.Event(), threading.Event()
+
+    def close(_session_id: str) -> bool:
+        is_closing.set()
+        return go.wait(10)
+
+    monkeypatch.setattr(rig.bridge, "close_session", close)
+    with TestClient(rig.app) as client:
+        ending = Background(lambda: client.post(
+            f"/api/dispatch/runs/{run.run_id}/end", json={"boot_id": registry.boot_id}))
+        try:
+            assert is_closing.wait(5)
+            other = Background(lambda: _ask_state(client))
+            assert other.result(2).json()["runs"][0]["active"] is False
+            assert not ending.done.is_set()               # 關閉真的還沒結束
+        finally:
+            go.set()
+        assert ending.result().status_code == 200
+
+
+def test_end_and_delete_retry_equally_long(rig, monkeypatch):
+    run = rig.open_run()
+    waits: list[float] = []
+    monkeypatch.setattr(sr, "_CLOSE_RETRY_SECONDS", 0.123)
+    monkeypatch.setattr(sr, "_is_tracked", lambda _session_id: True)
+    monkeypatch.setattr(sr, "close_session_by_id",
+                        lambda _session_id, *, retry_seconds=0: waits.append(retry_seconds) or True)
+    assert rig.end(run.run_id).status_code == 200
+    assert rig.client.delete(f"/api/sessions/{run.session_id}").status_code == 200
+    assert waits == [0.123, 0.123]
+
+
+def test_failed_background_close_is_tried_again(rig, monkeypatch, caplog):
     run = rig.open_run()
     asked = _failing_close(rig, monkeypatch)
-    assert rig.end(run.run_id).status_code == 200
+    with caplog.at_level(logging.WARNING, logger="fledge_sidecar.routes.dispatch"):
+        assert rig.end(run.run_id).status_code == 200
+    warned = [r.levelname for r in caplog.records
+              if r.name == "fledge_sidecar.routes.dispatch" and run.run_id in r.getMessage()]
+    assert warned == ["WARNING"]
     first = len(asked)
     assert first > 1 and set(asked) == {run.session_id}   # 一次請求裡就會重試
     assert rig.end(run.run_id).json()["ended"] is True
@@ -943,6 +1076,92 @@ def test_boot_id_mismatch_is_409(rig):
     assert response.status_code == 409
     assert response.json() == {"boot_id": registry.boot_id, "error": "boot_changed"}
     assert rig.run(run.run_id)["active"] is True
+
+
+# --- 讀狀態同一時間只跑一個 ---
+
+def _ask_state(client: TestClient):
+    return client.get("/api/dispatch/state", params={"lang": ZH})
+
+
+@contextlib.contextmanager
+def _state_waiting_for_a_launch(rig: Rig, monkeypatch, client: TestClient):
+    """一筆開工卡在閘門前，第一個讀狀態正在等它。給（那個請求, 碰過 bridge 與登記表的紀錄），
+    離開時放開。"""
+    rig.write("stuck")
+    is_stuck, go, is_reading = threading.Event(), threading.Event(), threading.Event()
+    touched: list[str] = []
+    real_view, real_reap = registry.view, rig.bridge.reap_pending
+
+    def slow(_snap, session_id, gate):
+        is_stuck.set()
+        assert go.wait(20)
+        return gate(lambda: rig.fake(session_id))
+
+    def view_spy():
+        touched.append("view")
+        is_reading.set()
+        return real_view()
+
+    launching = Background(lambda: rig.agree("inbox", "stuck", spawn=slow))
+    try:
+        assert is_stuck.wait(5)
+        monkeypatch.setattr(registry, "view", view_spy)
+        monkeypatch.setattr(rig.bridge, "reap_pending", lambda: touched.append("reap") or real_reap())
+        first = Background(lambda: _ask_state(client))
+        assert is_reading.wait(5) and first.is_waiting()
+        yield first, touched
+        assert not first.done.is_set()                    # 從頭到尾都還在等
+    finally:
+        go.set()
+    assert launching.result().outcome == "created"
+
+
+def test_state_is_busy_while_another_is_waiting(rig, monkeypatch):
+    with _state_waiting_for_a_launch(rig, monkeypatch, rig.client) as (first, touched):
+        second = Background(lambda: _ask_state(rig.client)).result(1)
+        assert second.status_code == 503
+        assert second.json() == {"boot_id": registry.boot_id, "error": "busy"}
+        assert touched == ["reap", "view"]                # 只有第一個碰過
+    assert first.result().status_code == 200
+    assert len(first.result().json()["runs"]) == 1        # 等到了，看得到剛開好的那一輪
+    assert len(rig.state()["runs"]) == 1
+
+
+def test_waiting_states_never_use_up_the_threads(rig, monkeypatch):
+    """前端放棄的請求，在 sidecar 仍占著執行緒：都去等的話，其他分頁的請求也會跟著停住。
+
+    同步端點共用一個執行緒池，每個事件迴圈一份，大小是 anyio 的預設 40。`with TestClient` 讓所有請求
+    跑在同一個迴圈，跟真的 sidecar 一樣共用那 40 條；不用 with 的話每個請求各有一個池，永遠占不滿。
+    其他請求挑的兩個都是同步端點，要拿得到執行緒才回得來。
+    """
+    async def pool_size() -> float:
+        return anyio.to_thread.current_default_thread_limiter().total_tokens
+
+    run = rig.open_run()
+    with TestClient(rig.app) as client:
+        count = int(client.portal.call(pool_size)) + 10
+        assert count == 50
+        with _state_waiting_for_a_launch(rig, monkeypatch, client) as (first, touched):
+            flood = [Background(lambda: _ask_state(client)) for _ in range(count)]
+            deadline = time.monotonic() + 3
+            for request in flood:                         # 只是等它們都送到，結果最後才看
+                request.done.wait(max(0.0, deadline - time.monotonic()))
+            config = Background(lambda: client.get("/api/config"))
+            ending = Background(lambda: client.post(
+                f"/api/dispatch/runs/{run.run_id}/end", json={"boot_id": registry.boot_id}))
+            assert config.result(2).status_code == 200
+            assert ending.result(2).json()["ended"] is True
+            assert [request.result(1).status_code for request in flood] == [503] * count
+            assert touched == ["reap", "view"]
+        assert first.result().status_code == 200
+
+
+def test_state_recovers_after_an_error(rig, monkeypatch):
+    with monkeypatch.context() as broken:
+        broken.setattr(view, "build_state", lambda _lang: 1 / 0)
+        assert _ask_state(rig.client).status_code == 500
+    assert _ask_state(rig.client).status_code == 200
 
 
 # --- 沒有人在看的時候 ---

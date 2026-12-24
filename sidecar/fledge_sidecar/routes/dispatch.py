@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks
@@ -21,6 +22,8 @@ from fledge_sidecar.routes import sessions
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/dispatch")
+
+_state_turn = threading.Lock()       # 正在讀狀態的人握著
 
 
 class _AsciiJSON(JSONResponse):
@@ -42,7 +45,20 @@ def _error(status: int, code: str) -> JSONResponse:
 # 以下用到的 bridge 每次都從 `sessions` 重新取：測試會換掉它
 
 @router.get("/state")
-def get_state(lang: Lang) -> _AsciiJSON:
+def get_state(lang: Lang) -> JSONResponse:
+    """同一時間只跑一個，其他的立刻回 busy。
+
+    讀狀態會等進行中的開工。前端等太久會放棄、之後再問，但放棄的那次在這裡仍占著一條執行緒；
+    都等下去的話會占滿所有同步端點共用的執行緒池，其他分頁也跟著停住。"""
+    if not _state_turn.acquire(blocking=False):
+        return _error(503, "busy")
+    try:
+        return _read_state(lang)
+    finally:
+        _state_turn.release()
+
+
+def _read_state(lang: Lang) -> _AsciiJSON:
     sessions._bridge.reap_pending()
     # 沒有人掛著的分頁由這裡讀掉輸出：不讀的話程序結束不了，登記表也查不出它結束
     sessions._bridge.drain_unattended()
