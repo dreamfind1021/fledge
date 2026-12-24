@@ -128,7 +128,9 @@ class _TrackedInput:
                 data = queue[0]
             try:
                 _bridge.write(session_id, data)
-            except Exception:       # 一筆出錯不能讓後面的永遠沒有人寫
+            except BaseException:
+                # 接這麼寬：執行緒一停，佇列就留在原地，後面的輸入再也沒有人寫，session 關了也不會釋放。
+                # 出錯的那一筆不重送，可能已經寫了一部分
                 logger.exception("session %s 的輸入沒有寫進去", session_id)
             with self._lock:
                 queue.popleft()
@@ -148,12 +150,20 @@ def live_session_ids() -> set[str]:
     return _bridge.live_ids()
 
 
-def close_session_by_id(session_id: str) -> bool:
+def close_session_by_id(session_id: str, *, retry_seconds: float = 0) -> bool:
     """關閉任何一種 session；是調度的總調度就先撤銷角色，關不掉也不會再開出新的工作。
 
-    True＝已經不在，或保證有人會收尾；False＝程序還在，可以再關。會等，不能在事件迴圈裡呼叫。"""
+    True＝已經不在，或保證有人會收尾；False＝程序還在，可以再關。會等，不能在事件迴圈裡呼叫。
+    `retry_seconds`＝回 False 時再試多久；預設只關一次。"""
     registry.end_run_by_session(session_id)     # 不是總調度的不拿任何鎖，立刻返回
-    return _bridge.close_session(session_id)
+    deadline = time.monotonic() + retry_seconds     # 撤銷完才起算：等閘門的時間不能吃掉重試的時間
+    is_closed = _bridge.close_session(session_id)
+    while not is_closed and (left := deadline - time.monotonic()) > 0:
+        time.sleep(min(left, _CLOSE_RETRY_INTERVAL_SECONDS))
+        if time.monotonic() >= deadline:        # 到期才開始的那次可能又花滿一整輪
+            break
+        is_closed = _bridge.close_session(session_id)
+    return is_closed
 
 
 def close_all_sessions() -> None:
@@ -333,11 +343,15 @@ def start_claude_session(
     # spawn 前記 open（消除 claude 先吐 usage 的競態）
     account_activity.record_open(path, account, session_id, time.time())
     _opened_session_ids.add(session_id)            # 標記為被歸屬，on_close 才會補 close
-    try:
-        if gate is None:
+    if gate is None:
+        try:
             return _bridge.create_session(**options)
+        except Exception:                          # spawn 失敗 → 補 close（不留 phantom live span）
+            _record_close_once(session_id)
+            raise
+    try:
         return gate(lambda: _bridge.create_session(**options, tracked=True))
-    except Exception:                              # spawn 失敗 → 補 close（不留 phantom live span）
+    except BaseException:                          # 含中斷：登記表會接住它，不補記就一直開著
         # 建立之後才出錯的，程序可能還在 bridge 裡跑：真的結束時由 on_close 記
         if not _bridge.has_session(session_id):
             _record_close_once(session_id)
@@ -502,14 +516,9 @@ def create_session(req: CreateSessionRequest):
 @router.delete("/api/sessions/{session_id}")
 def delete_session(session_id: str):
     is_tracked = _is_tracked(session_id)           # 關掉之後就查不到了
-    deadline = time.monotonic() + _CLOSE_RETRY_SECONDS
-    is_closed = close_session_by_id(session_id)
-    if is_tracked:
-        while not is_closed and time.monotonic() < deadline:
-            time.sleep(_CLOSE_RETRY_INTERVAL_SECONDS)
-            is_closed = _bridge.close_session(session_id)
-        if not is_closed:
-            return JSONResponse(status_code=409, content={"error": "still_running"})
+    is_closed = close_session_by_id(session_id, retry_seconds=_CLOSE_RETRY_SECONDS if is_tracked else 0)
+    if is_tracked and not is_closed:
+        return JSONResponse(status_code=409, content={"error": "still_running"})
     return {"closed": session_id}
 
 

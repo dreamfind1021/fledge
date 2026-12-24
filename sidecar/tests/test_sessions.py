@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import itertools
 import json
 import os
 import signal
@@ -1503,6 +1504,51 @@ def test_error_after_create_leaves_activity_open_until_closed(tracked):
     assert tracked.events("s1") == ["open", "close"]
 
 
+class _Interrupted(BaseException):
+    """不是 Exception 的中斷。"""
+
+
+def test_interrupted_start_without_session_records_close(tracked):
+    """登記表會接住中斷、不往外拋；這裡不補記的話，活動就一直開著，用量算錯帳號。"""
+    interrupt = _Interrupted()
+
+    def interrupted(_create):
+        raise interrupt
+
+    with pytest.raises(_Interrupted) as caught:
+        tracked.start(session_id="s1", gate=interrupted)
+    assert caught.value is interrupt
+    assert tracked.events("s1") == ["open", "close"]
+    assert "s1" not in sr._opened_session_ids
+
+
+def test_interrupted_start_with_session_leaves_activity_open(tracked):
+    """中斷時程序已經在 bridge 裡跑：真的結束時才記。"""
+    def interrupted(create):
+        tracked.sessions.append(create())
+        raise _Interrupted
+
+    with pytest.raises(_Interrupted):
+        tracked.start(session_id="s1", gate=interrupted)
+    assert tracked.events("s1") == ["open"]
+    assert sr.close_session_by_id("s1") is True
+    assert tracked.events("s1") == ["open", "close"]
+
+
+def test_plain_start_failure_never_touches_bridge_lock(tracked, monkeypatch):
+    """一般分頁開不起來：直接補記結束，不必等別人放開 bridge 的鎖。"""
+    monkeypatch.setenv("FLEDGE_TEST_COMMAND", "/nonexistent/claude")
+    asked: list[str] = []
+    monkeypatch.setattr(tracked.bridge, "has_session", lambda sid: asked.append(sid) or False)
+    with tracked.bridge._lock:
+        start = _Background(lambda: sr.start_claude_session(
+            path=str(tracked.tmp_path), account="work", config_dir="/c", session_id="s1"))
+        with pytest.raises(FileNotFoundError):
+            start.result()
+    assert asked == []
+    assert tracked.events("s1") == ["open", "close"]
+
+
 def test_activity_is_closed_exactly_once(tracked, monkeypatch):
     """兩條執行緒同時收尾：讓「看有沒有」的人在動手拿掉之前停住，等另一個也看過。"""
     barrier = threading.Barrier(2)
@@ -1635,6 +1681,53 @@ def test_slow_failed_close_is_not_retried(tracked, monkeypatch):
     assert TestClient(create_app()).delete(f"/api/sessions/{session.session_id}").status_code == 409
     assert len(tries) == 1
     del session._control.end_process
+
+
+class _Clock:
+    """假時鐘：只在 sleep 與測試指定的地方前進，順便擋掉真的等待。"""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
+def _fake_close(monkeypatch, *, revoke: float, close: float, results: Iterator[bool]) -> tuple[_Clock, list[float]]:
+    """撤銷與每次關閉各花指定的時間；回（時鐘, 每次關閉開始的時間）。"""
+    clock, starts = _Clock(), []
+
+    def close_session(_sid) -> bool:
+        starts.append(clock.now)
+        clock.sleep(close)
+        return next(results)
+
+    monkeypatch.setattr(sr, "time", clock)
+    monkeypatch.setattr(sr._bridge, "_get", lambda _sid: SimpleNamespace(tracked=True))
+    monkeypatch.setattr(sr._bridge, "close_session", close_session)
+    monkeypatch.setattr(registry, "end_run_by_session", lambda _sid: clock.sleep(revoke))
+    return clock, starts
+
+
+def test_waiting_to_revoke_does_not_use_up_close_retry(monkeypatch):
+    """撤銷要等進行中的開工；等得再久，別人正在關的時候還是要等到結果，不能誤報關不掉。"""
+    _, starts = _fake_close(monkeypatch, revoke=4.0, close=0.0, results=iter([False, True]))
+    assert sr.delete_session("s1") == {"closed": "s1"}
+    assert starts == pytest.approx([4.0, 4.1])
+
+
+@pytest.mark.parametrize("close", [0.0, 0.03, 3.42])
+def test_no_close_starts_after_deadline(monkeypatch, close):
+    """期限前一刻的重試若照開，又是一整輪，使用者多等一倍；睡過頭也一樣。"""
+    clock, starts = _fake_close(monkeypatch, revoke=0.0, close=close, results=itertools.repeat(False))
+    assert sr.delete_session("s1").status_code == 409
+    assert max(starts) < sr._CLOSE_RETRY_SECONDS
+    # 沒有睡過期限（只容許浮點誤差）
+    assert clock.now <= max(sr._CLOSE_RETRY_SECONDS, starts[-1] + close) + 1e-9
+    assert len(starts) == 1 if close > 3 else len(starts) > 20
 
 
 def test_close_retry_matches_bridge_close_steps():
@@ -1864,29 +1957,34 @@ def test_input_never_crosses_sessions_or_connections(tracked):
     with tracked.serve() as client:
         with tracked.connect(client, left.id) as one, tracked.connect(client, left.id) as two, \
                 tracked.connect(client, right.id) as other:
+            sent = 0
             for ws, letter in ((one, b"1"), (other, b"r"), (two, b"2"), (other, b"R"), (one, b"3")):
                 ws.send_bytes(letter * 5_000)
-                _until(lambda: _pending(left.id) + _pending(right.id) >= 5_000, what="收下這一筆")
-            _until(lambda: (_pending(left.id), _pending(right.id)) == (15_000, 10_000), what="全部收下")
+                sent += 5_000                        # 等這一筆真的收下才送下一筆，先後才是固定的
+                _until(lambda: _pending(left.id) + _pending(right.id) == sent, what=f"收下第 {sent} 個位元組")
+            assert (_pending(left.id), _pending(right.id)) == (15_000, 10_000)
             left.listen()
             right.listen()
+            _until(lambda: _pending(left.id) + _pending(right.id) == 0, what="全部寫完")
             _until(lambda: len(left.heard()) >= 15_000 and len(right.heard()) >= 10_000, what="都收到")
-    assert sorted(left.heard()[i:i + 5_000] for i in range(0, 15_000, 5_000)) == [
-        b"1" * 5_000, b"2" * 5_000, b"3" * 5_000]
-    assert left.heard().index(b"1") < left.heard().index(b"3")      # 同一條連線的順序不變
+    assert left.heard() == b"1" * 5_000 + b"2" * 5_000 + b"3" * 5_000
     assert right.heard() == b"r" * 5_000 + b"R" * 5_000
 
 
-@pytest.mark.parametrize("skip", [0, 1, 2])
-def test_input_put_while_writer_is_leaving_is_not_stranded(monkeypatch, skip):
+@pytest.mark.parametrize("inject_at, expected", [
+    (1, [b"first", b"late", b"second"]),
+    (2, [b"first", b"second", b"late"]),
+])
+def test_input_put_while_writer_is_leaving_is_not_stranded(monkeypatch, inject_at, expected):
     """寫完最後一筆、正要離開時又放進新的：不能留在佇列裡沒有人寫。
 
-    寫入執行緒每次放開鎖、而佇列已經空了又還登記著，就是能插進來的空檔；逐個空檔各試一次。"""
+    寫入執行緒放開鎖、而佇列已經空了又還登記著，就是能插進來的空檔。先後放兩筆，每筆寫完各有一個；
+    離開時若多放開一次鎖，第二個空檔就會落在「看過是空的」與「拿掉佇列」之間。"""
     written: list[bytes] = []
     monkeypatch.setattr(sr._bridge, "write", lambda _sid, data: written.append(data))
     inputs = sr._TrackedInput()
-    expected = [b"first"]
     gaps = 0
+    is_injected = False
 
     class GapLock:
         def __init__(self, lock) -> None:
@@ -1896,19 +1994,38 @@ def test_input_put_while_writer_is_leaving_is_not_stranded(monkeypatch, skip):
             self._lock.acquire()
 
         def __exit__(self, *_exc) -> None:
-            nonlocal gaps
+            nonlocal gaps, is_injected
             is_gap = threading.current_thread().name.startswith("dispatch-input") and inputs._queues.get("s") == deque()
             self._lock.release()
             if is_gap:
                 gaps += 1
-                if gaps == skip + 1:
-                    expected.append(b"late")
+                if gaps == inject_at:
                     _within(2, inputs.put, "s", b"late")
+                    is_injected = True
 
     inputs._lock = GapLock(inputs._lock)
-    inputs.put("s", b"first")
-    _until(lambda: written == expected and not inputs._queues, what="全部寫完、寫入執行緒離開")
-    assert gaps >= 1            # 真的走過空檔
+    for item in (b"first", b"second"):
+        inputs.put("s", item)
+        _until(lambda: not inputs._queues, what="寫入執行緒離開")
+    assert is_injected
+    assert written == expected
+
+
+def test_writer_survives_being_interrupted(monkeypatch):
+    """寫一筆時遇到連 Exception 都不是的中斷：後面的照樣寫完，佇列也要拿掉。"""
+    written: list[bytes] = []
+
+    def write(_sid, data: bytes) -> None:
+        if data == b"bad":
+            raise SystemExit
+        written.append(data)
+
+    monkeypatch.setattr(sr._bridge, "write", write)
+    inputs = sr._TrackedInput()
+    for item in (b"bad", b"one", b"two"):
+        inputs.put("s", item)
+    _until(lambda: not inputs._queues, what="佇列拿掉")
+    assert written == [b"one", b"two"]           # 中斷的那一筆不重送：可能已經寫了一部分
 
 
 def test_one_failed_write_does_not_block_the_rest(tracked, monkeypatch):
