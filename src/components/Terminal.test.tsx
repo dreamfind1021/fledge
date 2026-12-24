@@ -96,10 +96,10 @@ let sockets: FakeWebSocket[] = [];
 class FakeWebSocket {
   static OPEN = 1;
   readyState = 0;
-  binaryType = "";
+  binaryType = "blob";                                     // 瀏覽器的預設值
   sent: unknown[] = [];
   onopen: (() => void) | null = null;
-  onmessage: ((e: { data: ArrayBuffer }) => void) | null = null;
+  onmessage: ((e: { data: ArrayBuffer | Blob }) => void) | null = null;
   onclose: ((e: { code: number }) => void) | null = null;
   constructor(readonly url: string) {
     sockets.push(this);
@@ -107,6 +107,11 @@ class FakeWebSocket {
   }
   send(data: unknown) { this.sent.push(data); }
   close() { this.readyState = 3; }
+  /** 收到程式的輸出。跟瀏覽器一樣，由 binaryType 決定交出哪一種 */
+  receive(text: string) {
+    const bytes = new TextEncoder().encode(text);
+    this.onmessage?.({ data: this.binaryType === "arraybuffer" ? bytes.buffer as ArrayBuffer : new Blob([bytes]) });
+  }
 }
 let resizeObservers: Array<() => void> = [];
 class FakeResizeObserver {
@@ -335,6 +340,8 @@ const resizePost = (rows: number, cols: number) => `POST /api/sessions/s1/resize
 /** 送出的請求走完（含失敗後的處理） */
 const settle = () => act(async () => { await vi.advanceTimersByTimeAsync(0); });
 const current = () => sockets[sockets.length - 1];
+/** 這條連線送出的輸入 */
+const typed = () => current().sent.map((d) => new TextDecoder().decode(d as Uint8Array));
 const open = (socket = current()) => act(async () => { socket.readyState = 1; socket.onopen?.(); });
 const drop = (code = 1006, socket = current()) => act(async () => { socket.readyState = 3; socket.onclose?.({ code }); });
 /** 視窗改變大小：真的瀏覽器由 ResizeObserver 通知 */
@@ -403,14 +410,22 @@ describe.each([
     expect(Object.keys(getTerminal("t1")!)).toEqual(["paste", "isComposing"]);
   });
 
-  it("輸出原樣寫進 xterm，輸入原樣送出", async () => {
+  it("輸出原樣寫進 xterm，輸入原樣送出；重連後的新連線也一樣", async () => {
     await mount();
     h.input!("a");                                            // 還沒連上：丟掉
     await open();
-    act(() => { current().onmessage!({ data: new TextEncoder().encode("hello").buffer as ArrayBuffer }); });
+    act(() => current().receive("hello 你好"));
     h.input!("ls\r");
-    expect(writes()).toEqual(['write "hello"']);
-    expect(current().sent.map((d) => new TextDecoder().decode(d as Uint8Array))).toEqual(["ls\r"]);
+    expect(writes()).toEqual(['write "hello 你好"']);
+    expect(typed()).toEqual(["ls\r"]);
+    await drop();
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    await open();
+    expect(sockets).toHaveLength(2);
+    act(() => current().receive("again"));
+    h.input!("pwd\r");
+    expect(writes()).toEqual(['write "hello 你好"', 'write ""', 'write "again"']);
+    expect(typed()).toEqual(["pwd\r"]);
   });
 
   it("程序結束（4001）→ ended 並通知；不重連", async () => {
@@ -523,6 +538,19 @@ describe("調度分頁", () => {
     expect(current().sent).toEqual([]);
     h.input!("b");
     expect(current().sent).toHaveLength(1);
+  });
+
+  it.each([["重新掛上的", true], ["全新開的", false]])("調度分頁的輸出原樣寫進 xterm，重連後也一樣：%s", async (_name, reattached) => {
+    await mount(reattached);
+    for (const text of ["hello 你好", "again"]) {
+      await open();
+      h.events.length = 0;
+      act(() => current().receive(text));
+      expect(writes()).toEqual([`write ${JSON.stringify(text)}`]);
+      await drop();
+      await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    }
+    expect(sockets).toHaveLength(3);
   });
 
   it("reattached：連上後呼叫 redraw 一次，之後用當下的大小再 resize；redraw 失敗也一樣", async () => {

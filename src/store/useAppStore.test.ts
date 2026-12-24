@@ -818,7 +818,7 @@ describe("一般分頁關閉與重啟送出的請求", () => {
   const app = () => useAppStore.getState();
   const mocked = [sidecar.closeSession, sidecar.createSession, sidecar.fetchPiRoute] as const;
   const vaultRoute = { route: "vault", session_id: "v-1", workspace: "proj-a" };
-  let requests: string[];
+  let requests: string[][];                            // [方法, 網址, 內容]；沒有內容的只有前兩個
   let tabsAtRequest: string[][];                       // 送出每個請求的當下，還有哪些分頁
   let closing: Promise<void>;                          // 關閉的請求等它才回應
   let piRoute: object;
@@ -836,7 +836,7 @@ describe("一般分頁關閉與重啟送出的請求", () => {
     piRoute = { route: "normal" };
     vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
       const method = init?.method ?? "GET";
-      requests.push(`${method} ${url}`);
+      requests.push([method, url, ...(init?.body ? [JSON.parse(init.body as string)] : [])]);
       tabsAtRequest.push(app().tabs.map((t) => t.id));
       if (method === "DELETE") await closing;
       const body = url.includes("/api/pi/") ? piRoute : { session_id: "s-new" };
@@ -849,11 +849,17 @@ describe("一般分頁關閉與重啟送出的請求", () => {
     vi.unstubAllGlobals();
   });
 
-  const KINDS: [string, Partial<Tab>][] = [
-    ["claude", { kind: "claude" }],
-    ["終端機", { kind: "terminal" }],
-    ["Pi", { kind: "claude", agent: "pi" }],
-    ["保險室 Pi", { kind: "claude", agent: "pi", vault: { sessionId: "v-1", workspace: "proj-a" } }],
+  const BASE = "http://127.0.0.1:4321/api";
+  const CLOSE = ["DELETE", `${BASE}/sessions/s-old`];
+  const ASK = ["POST", `${BASE}/pi/route`, { path: "/p/a" }];   // Pi 開分頁前先問路
+  const create = (body: object) => ["POST", `${BASE}/sessions`, { path: "/p/a", account: "work", ...body }];
+  // 名稱、分頁、重啟時關掉舊的之後要送出的請求
+  const KINDS: [string, Partial<Tab>, unknown[][]][] = [
+    ["claude", { kind: "claude" }, [create({ kind: "claude" })]],
+    ["終端機", { kind: "terminal" }, [create({ kind: "terminal" })]],
+    ["Pi", { kind: "claude", agent: "pi" }, [ASK, create({ kind: "claude", agent: "pi", pi_route: "normal" })]],
+    ["保險室 Pi", { kind: "claude", agent: "pi", vault: { sessionId: "v-1", workspace: "proj-a" } }, [ASK, create({
+      kind: "claude", agent: "pi", pi_route: "vault", pi_session_id: "v-1", pi_workspace: "proj-a" })]],
   ];
   const put = (over: Partial<Tab>) => useAppStore.setState({
     port: 4321, projects: [proj("/p/a")], activeTabId: "old", piRouteChecking: [],
@@ -862,8 +868,6 @@ describe("一般分頁關閉與重啟送出的請求", () => {
       { id: "old", projectPath: "/p/a", account: "work", title: "a", sessionId: "s-old", status: "ready", kind: "claude", ...over },
     ],
   });
-  const CLOSE = "DELETE http://127.0.0.1:4321/api/sessions/s-old";
-  const CREATE = "POST http://127.0.0.1:4321/api/sessions";
 
   it.each(KINDS)("關閉%s分頁：先移除分頁，再送一次關閉；沒有通知調度", async (_name, over) => {
     for (const status of ["ready", "offline", "ended"] as const) {
@@ -884,7 +888,7 @@ describe("一般分頁關閉與重啟送出的請求", () => {
     expect(requests).toEqual([]);
   });
 
-  it.each(KINDS)("重啟%s分頁：先關舊的 session，關完才建新的，各一次", async (_name, over) => {
+  it.each(KINDS)("重啟%s分頁：先關舊的 session，關完才建新的，各一次", async (_name, over, afterClose) => {
     put({ ...over, status: "ended" });
     if (over.vault) piRoute = vaultRoute;
     let finishClosing!: () => void;
@@ -894,7 +898,7 @@ describe("一般分頁關閉與重啟送出的請求", () => {
     expect(requests).toEqual([CLOSE]);                   // 舊的還沒關完，什麼都還沒開
     finishClosing();
     await restarting;
-    expect(requests.filter((r) => !r.includes("/api/pi/"))).toEqual([CLOSE, CREATE]);
+    expect(requests).toEqual([CLOSE, ...afterClose]);
     expect(app().tabs.map((t) => t.sessionId)).toEqual(["s-other", "s-new"]);
     expect(notified).not.toHaveBeenCalled();
   });
