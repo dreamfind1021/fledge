@@ -36,6 +36,11 @@ const state = (over: Partial<DispatchState> = {}): DispatchState => ({
   inbox: folder(), runs: [], ...over,
 });
 
+const configWith = (dispatcher: string) => ({
+  version: 1, roots: [], accounts: {}, manual_projects: [], project_overrides: {}, ui: { theme: "dark" },
+  dispatcher_project: dispatcher,
+});
+
 const NOW = new Date("2026-01-01T00:00:00Z").getTime();
 const show = (data: DispatchState | null, over: Partial<ReturnType<typeof useDispatchStore.getState>> = {}) =>
   act(() => { useDispatchStore.setState({ data, receivedAt: data ? Date.now() : null, failures: 0, ...over }); });
@@ -50,7 +55,7 @@ const fill = (s: string, vars: Record<string, string | number>) =>
 beforeEach(async () => {
   await i18n.changeLanguage("en");
   vi.useFakeTimers({ now: NOW });
-  useAppStore.setState({ backendStatus: "up", tabs: [], activeTabId: null, config: null, projects: [], port: 1234 });
+  useAppStore.setState({ backendStatus: "up", tabs: [], activeTabId: null, config: configWith("/p/dispatch"), projects: [], port: 1234 });
   useDispatchStore.setState({ data: null, receivedAt: null, failures: 0, localEnded: [] });
 });
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); });
@@ -88,13 +93,31 @@ describe("調度面板外殼", () => {
     expect(text()).not.toContain(en.run.none);
   });
 
-  it("功能關閉但還有 run：列出 run 與進行中，不畫收件匣與提案", () => {
+  it("設定不見、只剩活著的工作：提案全被擋下不計件數，run 與工作件數照常顯示", () => {
+    useAppStore.setState({ config: configWith("") });
+    const blocked = [item("p1", { blocked: "project_unknown" }), item("p2", { blocked: "project_unknown" })];
+    const data = state({ runs: [run("aaaa1111", { proposals: folder(blocked), workers: [worker("w1")] })] });
+    expect(dispatchPendingTotal(data, [])).toBe(0);
     render(panel());
-    show(state({ enabled: false, inbox: folder([item("i1")]), runs: [run("aaaa1111", { workers: [worker("w1")] })] }));
+    show(data);
     expect(runButtons()).toHaveLength(1);
-    expect(section(en.working.title)).not.toBeNull();
+    expect(runButtons()[0].textContent).toContain(fill(en.run.working, { n: 1, max: 3 }));
+    expect(runButtons()[0].querySelector(".dispatch-badge")).toBeNull();
+    expect(section(en.waiting.title)?.querySelector(".dispatch-n")?.textContent).toBe("0");
+    expect(section(en.working.title)?.querySelector(".dispatch-n")?.textContent).toBe("1/3");
+  });
+
+  it("沒設定總調度專案時 sidecar 沒讀收件匣：不畫收件匣，不說還沒有請求", () => {
+    useAppStore.setState({ config: configWith("") });
+    render(panel());
+    show(state({ runs: [run("aaaa1111", { proposals: folder([], { status: "ok" }), workers: [worker("w1")] })] }));
+    expect(runButtons()).toHaveLength(1);
     expect(section(en.inbox.title)).toBeNull();
-    expect(section(en.waiting.title)).toBeNull();
+    act(() => { useAppStore.setState({ config: configWith("/p/dispatch") }); });
+    expect(sectionText(en.inbox.title)).toContain(en.inbox.empty);
+    act(() => { useAppStore.setState({ config: configWith("") }); });
+    show(state({ inbox: folder([item("i1", { kind: "inbox" })]) }));
+    expect(section(en.inbox.title)?.querySelector(".dispatch-n")?.textContent).toBe("1");
   });
 
   it("skipped 大於 0 時顯示略過幾個檔案；truncated 時顯示還有更多", () => {
@@ -199,14 +222,32 @@ describe("調度面板外殼", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("sidecar 沒回應（輪詢暫停、failures 不增加）也標明內容是多久以前的", () => {
+  it("一次健康檢查失敗不提示，內容照舊", () => {
+    render(panel());
+    show(state({ runs: [run("aaaa1111")] }), { receivedAt: Date.now() - 10_000 });
+    const before = text();
+    act(() => { useAppStore.setState({ backendStatus: "suspect" }); });
+    expect(text()).toBe(before);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("sidecar 連不上（輪詢暫停、failures 不增加）要標明內容是多久以前的，時間會走", () => {
     render(panel());
     show(state(), { receivedAt: Date.now() - 10_000 });
-    expect(text()).not.toContain(fill(en.stale, { age: fill(en.age.seconds, { n: 10 }) }));
-    act(() => { useAppStore.setState({ backendStatus: "suspect" }); });
-    expect(text()).toContain(fill(en.stale, { age: fill(en.age.seconds, { n: 10 }) }));
+    const stale = (n: number) => fill(en.stale, { age: fill(en.age.seconds, { n }) });
+    act(() => { useAppStore.setState({ backendStatus: "down" }); });
+    expect(text()).toContain(stale(10));
+    act(() => { vi.advanceTimersByTime(5_000); });
+    expect(text()).toContain(stale(15));
     act(() => { useAppStore.setState({ backendStatus: "up" }); });
-    expect(text()).not.toContain(fill(en.stale, { age: fill(en.age.seconds, { n: 10 }) }));
+    expect(text()).not.toContain(stale(15));
+  });
+
+  it("sidecar 重啟中（內容已清空）顯示讀取中，不說讀不到", () => {
+    act(() => { useAppStore.setState({ backendStatus: "restarting" }); });
+    render(panel());
+    expect(text()).toContain(en.loading);
+    expect(text()).not.toContain(en.read_failed);
   });
 
   it("設定檔讀不出來要寫明；讀得出來時不多話", () => {

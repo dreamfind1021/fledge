@@ -3,6 +3,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import type { DispatchState, LaunchItem, ReadStatus, RunView } from "../lib/dispatchApi";
+import { readDispatcherProject } from "../lib/appConfigGuard";
 import { useAppStore } from "../store/useAppStore";
 import { READ_FAILED_AFTER, useDispatchStore } from "../store/useDispatchStore";
 import "./Dispatch.css";
@@ -86,15 +87,13 @@ function Runs({ data }: { data: DispatchState }) {
     if (shownId !== undefined) setSelectedId(shownId);
   }, [shownId]);
 
-  if (selected === undefined) {
-    return data.enabled ? <p className="dispatch-note">{t("run.none")}</p> : null;
-  }
+  if (selected === undefined) return <p className="dispatch-note">{t("run.none")}</p>;
   const max = data.limits.per_run;
   return (
     <>
       <div className="dispatch-runs">
         {runs.map((run) => {
-          const pending = data.enabled ? runPending(run, localEnded) : 0;
+          const pending = runPending(run, localEnded);
           return (
             <button
               key={run.run_id}
@@ -112,14 +111,12 @@ function Runs({ data }: { data: DispatchState }) {
         })}
       </div>
       <div className="dispatch-cols">
-        {data.enabled && (
-          <Section
-            title={t("waiting.title")}
-            count={folderCount(selected.proposals.status, runPending(selected, localEnded))}
-          >
-            <FolderNotes folder={selected.proposals} kind="waiting" />
-          </Section>
-        )}
+        <Section
+          title={t("waiting.title")}
+          count={folderCount(selected.proposals.status, runPending(selected, localEnded))}
+        >
+          <FolderNotes folder={selected.proposals} kind="waiting" />
+        </Section>
         <Section title={t("working.title")} count={`${selected.workers.length}/${max}`}>
           {selected.workers.length === 0 && <p className="dispatch-note">{t("working.empty")}</p>}
         </Section>
@@ -134,8 +131,10 @@ export function Dispatch({ isActive }: { isActive: boolean }) {
   const receivedAt = useDispatchStore((s) => s.receivedAt);
   const failures = useDispatchStore((s) => s.failures);
   const backendStatus = useAppStore((s) => s.backendStatus);
-  // sidecar 沒回應時輪詢整個暫停、failures 不會增加，所以兩個都要看
-  const isStale = failures >= READ_FAILED_AFTER || backendStatus !== "up";
+  const hasDispatcher = useAppStore((s) => readDispatcherProject(s.config) !== "");
+  // sidecar 連不上時輪詢整個暫停、failures 不會增加，所以兩個都要看。一次失敗（suspect）不提示；
+  // 重啟中內容已經清空，照「讀取中」顯示
+  const isStale = failures >= READ_FAILED_AFTER || backendStatus === "down";
   useTicking(isActive && isStale && receivedAt !== null);
 
   return (
@@ -155,13 +154,17 @@ export function Dispatch({ isActive }: { isActive: boolean }) {
         ) : (
           <>
             {!data.config_readable && <p className="dispatch-warn">{t("config_unreadable")}</p>}
-            {!data.enabled && <p className="dispatch-note">{t("disabled")}</p>}
-            {data.enabled && (
-              <Section title={t("inbox.title")} count={folderCount(data.inbox.status, countPending(data.inbox.items))}>
-                <FolderNotes folder={data.inbox} kind="inbox" />
-              </Section>
+            {!data.enabled ? <p className="dispatch-note">{t("disabled")}</p> : (
+              <>
+                {/* 沒設定總調度專案時 sidecar 不讀收件匣，回的 absent 不代表沒有請求 */}
+                {(data.inbox.status !== "absent" || hasDispatcher) && (
+                  <Section title={t("inbox.title")} count={folderCount(data.inbox.status, countPending(data.inbox.items))}>
+                    <FolderNotes folder={data.inbox} kind="inbox" />
+                  </Section>
+                )}
+                <Runs data={data} />
+              </>
             )}
-            <Runs data={data} />
           </>
         )}
       </div>
