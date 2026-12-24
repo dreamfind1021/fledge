@@ -237,6 +237,69 @@ describe("輪詢", () => {
     expect(stateCalls()).toHaveLength(3);
   });
 
+  it("詢問時帶目前介面的語言；zh-TW 以外一律帶 en", async () => {
+    const { default: current } = await import("../i18n");   // 輪詢用的那一份（模組每條測試重載）
+    const original = current.language;
+    try {
+      onState = () => reply(200, live());
+      await current.changeLanguage("zh-TW");
+      await startPoller();
+      for (const [language, lang] of [["zh-TW", "zh-TW"], ["en", "en"], ["ja", "en"]]) {
+        await act(async () => { await current.changeLanguage(language); });
+        await tick(poll.POLL_INTERVAL_MS);
+        expect(current.language).toBe(language);
+        expect(stateCalls()[stateCalls().length - 1].url).toMatch(new RegExp(`lang=${lang}$`));
+      }
+    } finally {
+      await current.changeLanguage(original);
+    }
+  });
+
+  it("舊請求在重設後才回來，不會解除新請求的「進行中」", async () => {
+    const first = deferred();
+    onState = () => first.promise;
+    await startPoller({ config: config("/p/demo") });
+    onState = () => new Promise<Response>(() => {});
+    act(() => s().resetForSidecar());
+    await tick();
+    expect(stateCalls()).toHaveLength(2);
+    first.resolve(reply(200, live()));
+    await tick(poll.POLL_INTERVAL_MS * 3);
+    expect(stateCalls()).toHaveLength(2);
+  });
+
+  it("port 換掉後，舊 port 的回應一瞬間都不套用", async () => {
+    const first = deferred();
+    onState = () => first.promise;
+    await startPoller();
+    onState = () => new Promise<Response>(() => {});
+    act(() => useAppStore.setState({ port: 4321 }));
+    await tick();
+    expect(stateCalls()).toHaveLength(2);
+    const seen: (string | undefined)[] = [];
+    const off = useDispatchStore.subscribe((next) => seen.push(next.data?.boot_id));
+    first.resolve(reply(200, live({ boot_id: "old" })));
+    await tick();
+    off();
+    expect(seen).not.toContain("old");
+    expect(s().data).toBeNull();
+  });
+
+  it("重設之後、下一次回應之前關掉的那一輪，照樣排入並送出 /end", async () => {
+    onState = () => reply(200, live());
+    await startPoller();
+    onState = () => new Promise<Response>(() => {});
+    act(() => s().resetForSidecar());
+    await tick();
+    expect(s().data).toBeNull();
+    act(() => s().endRunLocally("r1"));
+    expect(stored()).toEqual([{ run_id: "r1", boot_id: "b1" }]);
+    await tick(poll.POLL_INTERVAL_MS);
+    expect(endCalls()).toHaveLength(1);
+    expect(endCalls()[0].url).toBe("http://127.0.0.1:1234/api/dispatch/runs/r1/end");
+    expect(JSON.parse(endCalls()[0].init!.body as string)).toEqual({ boot_id: "b1" });
+  });
+
   it("前一次請求沒回來時不送下一次", async () => {
     const first = deferred();
     onState = () => first.promise;

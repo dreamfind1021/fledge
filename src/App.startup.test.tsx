@@ -85,6 +85,33 @@ async function settleSplash() {
   });
 }
 
+// 掛上整個 App 就會跟著輪詢調度狀態。這個檔不碰網路：調度的請求給假回應，其他網址記下來讓測試失敗
+// （只丟例外不夠，呼叫端會接住、測試照過）
+let unstubbedUrls: string[] = [];
+
+async function fakeFetch(url: string): Promise<Response> {
+  if (url.startsWith("http://127.0.0.1:1234/api/dispatch/state?")) {
+    return { ok: true, status: 200, json: async () => ({
+      enabled: false, boot_id: "test", config_readable: true, limits: { per_run: 3, total: 6 }, total_active: 0,
+      inbox: { status: "absent", truncated: false, skipped: 0, items: [] }, runs: [],
+    }) } as Response;
+  }
+  unstubbedUrls.push(url);
+  throw new TypeError(`測試沒有換掉這個請求：${url}`);
+}
+
+// 掛在檔案層級、整檔不拆掉：每個 describe 都會掛 App，卸載後才冒出來的請求也不能連出去。
+// 這裡的 afterEach 排在各 describe 的 cleanup 之後
+vi.stubGlobal("fetch", fakeFetch);
+
+beforeEach(() => {
+  unstubbedUrls = [];
+});
+
+afterEach(() => {
+  expect(unstubbedUrls, "有沒被換掉的 fetch").toEqual([]);
+});
+
 describe("App 啟動接線", () => {
   beforeEach(async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
