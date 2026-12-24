@@ -1960,9 +1960,9 @@ def test_many_small_inputs_are_released_quickly(tracked):
 
 
 def test_backlog_is_kept_when_close_fails(tracked, monkeypatch):
-    """關不掉、程式也沒在讀：正在寫的那一筆擋住後面的，積壓一筆都沒少，之後照順序寫完。
+    """關不掉，而且有一筆卡著：它擋住後面的，積壓一筆都沒少，之後照順序寫完。
 
-    程式若剛好在關閉途中開始讀，排著的會被略過；那是已知限制，這裡不守。"""
+    程式有在讀，或前面沒有卡著的一筆時，關閉期間輪到寫的會被略過；那是已知限制，這裡不守。"""
     monkeypatch.setattr(sr, "_CLOSE_RETRY_SECONDS", 0.5)
     deaf = tracked.deaf()
     chunks = [bytes([65 + i]) * 20_000 for i in range(5)]
