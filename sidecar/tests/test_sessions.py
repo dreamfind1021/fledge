@@ -1941,7 +1941,8 @@ async def test_cancelled_ws_stops_both_workers(tracked, kind):
     again.inbox.put_nowait({"type": "websocket.receive", "bytes": b"again\n"})
     await again.until(lambda: b"again" in again.sent, "新的連線收到輸出")
     again.inbox.put_nowait({"type": "websocket.disconnect", "code": 1000})
-    assert await again.ended() == [] and not again.handler.cancelled()
+    assert await again.ended() == []
+    again.handler.result()                       # 正常斷線要正常結束；例外不取出來的話，測試看不到
 
 
 @pytest.mark.parametrize("kind", ["tracked", "plain"])
@@ -1977,22 +1978,50 @@ async def test_ws_cancelled_while_stopping_workers_still_waits_for_them(tracked,
 
 
 @pytest.mark.parametrize("kind", ["tracked", "plain"])
-async def test_read_that_cannot_stop_does_not_hold_up_cancel_or_close(tracked, kind):
-    """已經交給背景執行緒的讀取取消不了：連線處理不等它，接著關閉也不會被它拖住。"""
+async def test_cancel_does_not_wait_for_read_that_cannot_stop(tracked, kind):
+    """已經交給背景執行緒的讀取取消不了：連線處理不等執行緒返回。"""
     sid = _start_cat(tracked, kind)
     conn = _DirectWs(tracked, sid)
-    can_return = threading.Event()
+    can_return, has_returned = threading.Event(), threading.Event()
     real = tracked.bridge.read_nonblocking
-    tracked.monkeypatch.setattr(tracked.bridge, "read_nonblocking",
-                                lambda s: (real(s), can_return.wait(10))[0])      # 讀完還占著執行緒
+
+    def held(s: str) -> bytes:
+        data = real(s)
+        can_return.wait(10)
+        has_returned.set()
+        return data
+
+    tracked.monkeypatch.setattr(tracked.bridge, "read_nonblocking", held)
     try:
         await conn.is_running()
         conn.handler.cancel()
         assert await conn.ended() == []
-        assert await asyncio.wait_for(asyncio.to_thread(tracked.bridge.close_session, sid), 5)
-        assert not can_return.is_set()
+        assert not has_returned.is_set()
     finally:
         can_return.set()
+
+
+@pytest.mark.parametrize("kind", ["tracked", "plain"])
+async def test_close_after_cancel_while_read_is_still_waiting(tracked, kind):
+    """取消後立刻關分頁，那次讀取還在等輸出：關得掉。
+
+    只涵蓋「等輸出」這一段。一般分頁的程式若剛好在可讀之後清掉輸出，讀取會停在沒有時限的 read，
+    關閉要等到有新輸出；那和取消無關，這裡不驗。"""
+    sid = _start_cat(tracked, kind)
+    conn = _DirectWs(tracked, sid)
+    await conn.is_running()
+    await conn.until(lambda: not conn.reads, "這次讀取結束")
+    await conn.until(lambda: conn.reads, "下一次讀取剛開始")       # 接下來約 0.2 秒都在執行緒裡
+    conn.handler.cancel()
+    assert await conn.ended() == []
+    session = tracked.bridge._get(sid)
+    assert conn.reads == 1                                      # 關閉開始的當下，那次讀取還沒返回
+    closing = _Background(tracked.bridge.close_session, sid)
+    try:
+        assert closing.result(5) is True
+    finally:
+        if not closing.done.is_set():                           # 關不掉就放開卡住的讀取，否則整套停在這裡
+            os.kill(session.pty.pid, signal.SIGKILL)
 
 
 # --- 輸入：排隊寫，事件迴圈與接收迴圈都不等它 ---

@@ -548,7 +548,8 @@ async def _stop_workers(session_id: str, *workers: asyncio.Task) -> None:
     """取消一條連線的收送工作，等它們都結束才返回（CancelledError/WebSocketDisconnect 預期、其餘 log）。
 
     等的途中自己被取消，也先等完再把取消往外傳。不能直接 await 工作：那樣分不出是工作的取消還是自己的，
-    自己的會被吞掉，被取消的連線又繼續往下走。已經交給執行緒的讀取停不下來，這裡不等它。"""
+    自己的會被吞掉，被取消的連線又繼續往下走。已經交給執行緒的讀取停不下來，這裡不等它；
+    之後關分頁仍可能要等到它放手。"""
     for t in workers:
         t.cancel()
     cancelled: asyncio.CancelledError | None = None
