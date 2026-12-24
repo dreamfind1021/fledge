@@ -26,12 +26,12 @@
   "truncated": "檔案太多，還有更多沒有列出。",
   "inbox": {
     "title": "收件匣",
-    "empty": "還沒有請求。",
+    "empty": "目前沒有請求。",
     "unreadable": "收件匣讀不出來。"
   },
   "waiting": {
     "title": "等你",
-    "empty": "還沒有請求。",
+    "empty": "目前沒有請求。",
     "unreadable": "提案讀不出來。"
   },
   "working": {

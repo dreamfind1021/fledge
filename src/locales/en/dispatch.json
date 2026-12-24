@@ -26,12 +26,12 @@
   "truncated": "Too many files. There are more that aren't listed.",
   "inbox": {
     "title": "Inbox",
-    "empty": "No requests yet.",
+    "empty": "No requests right now.",
     "unreadable": "The inbox can't be read."
   },
   "waiting": {
     "title": "Waiting for you",
-    "empty": "No requests yet.",
+    "empty": "No requests right now.",
     "unreadable": "The proposals can't be read."
   },
   "working": {

@@ -3,6 +3,11 @@ import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { DndContext } from "@dnd-kit/core";
 import type { ReactElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import {
+  Brain, ChartColumn, ChevronRight, ChevronsLeft, ChevronsRight, Folder, FolderPlus, ListTodo, Pin, Search,
+  Settings, SquareTerminal, X, type LucideIcon,
+} from "lucide-react";
 import i18n from "../i18n";
 import en from "../locales/en/dispatch.json";
 import zh from "../locales/zh-TW/dispatch.json";
@@ -195,7 +200,9 @@ describe("調度面板外殼", () => {
     expect(text()).toContain(fill(en.age.seconds, { n: 0 }));
     act(() => { vi.advanceTimersByTime(30_000); });
     expect(text()).toContain(fill(en.age.seconds, { n: 30 }));
-    act(() => { vi.advanceTimersByTime(90_000); });
+    act(() => { vi.advanceTimersByTime(60_000); });
+    expect(text()).toContain(fill(en.age.minutes, { n: 1 }));      // 90 秒：不滿的不進位
+    act(() => { vi.advanceTimersByTime(30_000); });
     expect(text()).toContain(fill(en.age.minutes, { n: 2 }));
     act(() => { vi.advanceTimersByTime(2 * 3600_000); });
     expect(text()).toContain(fill(en.age.hours, { n: 2 }));
@@ -294,6 +301,16 @@ describe("調度面板外殼", () => {
     expect(labels.map((l) => l.includes(fill(en.run.pending, { n: 1 })))).toEqual([true, false, false]);
   });
 
+  it("本地結束的那一輪點開後，等你的件數是 0", () => {
+    render(panel());
+    const withPending = { proposals: folder([item("p")]) };
+    show(state({ runs: [run("aaaa", withPending), run("bbbb", withPending)] }), { localEnded: ["bbbb"] });
+    const ended = runButtons().find((b) => b.textContent?.includes("bbbb"))!;
+    fireEvent.click(ended);
+    expect(selectedRun()[0]).toContain("bbbb");
+    expect(section(en.waiting.title)?.querySelector(".dispatch-n")?.textContent).toBe("0");
+  });
+
   it("輪詢更新不改變選取；選中的那一輪結束了也留在原地", () => {
     render(panel());
     show(state({ runs: [run("aaaa"), run("bbbb")] }));
@@ -343,18 +360,36 @@ describe("調度分頁的接線", () => {
     expect(tab?.querySelector(".lucide-workflow")).not.toBeNull();
     expect(container.querySelector(".tab-dot")).toBeNull();
   });
+
+  it("調度面板不是作用中的分頁時沒有計時器", () => {
+    useAppStore.setState({ activeTabId: "c", tabs: [
+      { id: "c", projectPath: "/w/demo", account: "work", title: "demo", sessionId: null, status: "creating", kind: "claude" },
+      { id: "d", projectPath: "", account: "", title: "", sessionId: null, status: "ready", kind: "dispatch" },
+    ] });
+    useDispatchStore.setState({ data: state(), receivedAt: Date.now(), failures: 2 });
+    render(<DndContext><Workspace /></DndContext>);
+    expect(screen.queryByTestId("dispatch-panel")).not.toBeNull();
+    expect(vi.getTimerCount()).toBe(0);
+    act(() => { useAppStore.getState().setActive("d"); });
+    expect(vi.getTimerCount()).toBe(1);
+  });
 });
 
 // ── 功能沒啟用時，畫面與加入調度前相同 ──
 // 下面的基準是在加入調度入口之前，用同一組情境抓下來的。
 function outline(el: Element, depth = 0): string[] {
-  const isIcon = el.tagName === "svg";
   const attrs = [...el.attributes]
-    .filter((a) => !isIcon || a.name === "class")
     .map((a) => `${a.name}=${a.value.replace(/Dnd(\w+)-\d+/g, "Dnd$1-N")}`).join(" ");
   const own = [...el.childNodes].filter((n) => n.nodeType === 3).map((n) => n.textContent).join("");
   const line = `${"  ".repeat(depth)}${el.tagName.toLowerCase()}${attrs ? ` [${attrs}]` : ""}${own ? ` "${own}"` : ""}`;
-  return [line, ...(isIcon ? [] : [...el.children].flatMap((c) => outline(c, depth + 1)))];
+  return [line, ...[...el.children].flatMap((c) => outline(c, depth + 1))];
+}
+
+/** 基準裡的圖示：大小與線寬寫在基準裡，屬性與子節點由 lucide 自己畫出來再整份比對。 */
+function icon(depth: number, Icon: LucideIcon, size: number, strokeWidth: number, color?: string): string {
+  const box = document.createElement("div");
+  box.innerHTML = renderToStaticMarkup(<Icon size={size} strokeWidth={strokeWidth} color={color} />);
+  return outline(box.firstElementChild!, depth).join("\n");
 }
 
 const SIDEBAR_EXPANDED = `
@@ -363,20 +398,20 @@ div [class=sidebar]
     img [alt= aria-hidden=true width=23 height=24 style=display: block; src=/src/assets/fledge-feather.png]
     span [class=sidebar-brand-name] "Fledge"
     button [class=sidebar-gear aria-label=Settings title=Settings]
-      svg [class=lucide lucide-settings]
+${icon(3, Settings, 16, 1.75)}
     button [class=sidebar-collapse-btn aria-label=Collapse sidebar title=Collapse sidebar]
-      svg [class=lucide lucide-chevrons-left]
+${icon(3, ChevronsLeft, 18, 2)}
   div [class=sidebar-topbar]
     button [class=sidebar-search aria-label=Search projects]
-      svg [class=lucide lucide-search]
+${icon(3, Search, 14, 1.75)}
       span [class=sidebar-search-text] "Search projects…"
       kbd [class=kbd] "⌘T"
     button [class=sidebar-dash-btn aria-label=Tasks title=Tasks]
-      svg [class=lucide lucide-list-todo]
+${icon(3, ListTodo, 16, 1.75)}
     button [class=sidebar-dash-btn aria-label=Data Usage title=Data Usage]
-      svg [class=lucide lucide-chart-column]
+${icon(3, ChartColumn, 16, 1.75)}
     button [class=sidebar-dash-btn aria-label=Memory Layer title=Memory Layer]
-      svg [class=lucide lucide-brain]
+${icon(3, Brain, 16, 1.75)}
   div [class=sidebar-scroll]
     div [class=sidebar-group]
       div [class=sidebar-acct]
@@ -387,34 +422,34 @@ div [class=sidebar]
       div [class=sidebar-row-wrap]
         button [role=button tabindex=0 aria-disabled=false aria-roledescription=draggable aria-describedby=DndDescribedBy-N class=sidebar-item]
           span [class=sidebar-tree-caret aria-label=Expand]
-            svg [class=lucide lucide-chevron-right]
+${icon(6, ChevronRight, 13, 2)}
           span [class=sidebar-item-ico]
-            svg [class=lucide lucide-folder]
+${icon(6, Folder, 16, 1.75)}
           span [class=sidebar-item-name] "demo"
           span [class=sidebar-item-trail]
-            svg [class=lucide lucide-pin]
+${icon(6, Pin, 12, 1.75, "var(--faint)")}
   div [class=sidebar-foot]
     button [class=sidebar-openbtn] "Open another folder"
-      svg [class=lucide lucide-folder-plus]`;
+${icon(3, FolderPlus, 15, 2)}`;
 
 const SIDEBAR_COLLAPSED = `
 div [class=sidebar is-collapsed]
   div [class=sidebar-rail-top]
     img [alt= aria-hidden=true width=23 height=24 style=display: block; src=/src/assets/fledge-feather.png]
     button [class=sidebar-rail-btn aria-label=Expand sidebar title=Expand sidebar]
-      svg [class=lucide lucide-chevrons-right]
+${icon(3, ChevronsRight, 18, 2)}
     button [class=sidebar-rail-btn aria-label=Settings title=Settings]
-      svg [class=lucide lucide-settings]
+${icon(3, Settings, 18, 1.75)}
     button [class=sidebar-rail-btn aria-label=Tasks title=Tasks]
-      svg [class=lucide lucide-list-todo]
+${icon(3, ListTodo, 18, 1.75)}
     button [class=sidebar-rail-btn title=Data Usage]
-      svg [class=lucide lucide-chart-column]
+${icon(3, ChartColumn, 18, 1.75)}
     button [class=sidebar-rail-btn aria-label=Memory Layer title=Memory Layer]
-      svg [class=lucide lucide-brain]
+${icon(3, Brain, 18, 1.75)}
   div [class=sidebar-rail-spacer]
   div [class=sidebar-rail-foot]
     button [class=sidebar-rail-btn sidebar-rail-btn--accent aria-label=Open another folder title=Open another folder]
-      svg [class=lucide lucide-folder-plus]`;
+${icon(3, FolderPlus, 18, 2)}`;
 
 const TABBAR = `
 div [class=tabbar]
@@ -423,14 +458,14 @@ div [class=tabbar]
     span [class=tabbar-tab-title] "demo"
     span [class=tabbar-chip style=background: rgb(96, 165, 250);] "work"
     button [class=tabbar-close aria-label=Close tab]
-      svg [class=lucide lucide-x]
+${icon(3, X, 14, 1.75)}
   div [style=opacity: 1; role=button tabindex=0 aria-disabled=false aria-roledescription=sortable aria-describedby=DndDescribedBy-N class=tabbar-tab]
     span [class=tabbar-term-ico aria-label=Terminal]
-      svg [class=lucide lucide-square-terminal]
+${icon(3, SquareTerminal, 13, 1.75)}
     span [class=tabbar-tab-title] "demo"
     span [class=tabbar-chip style=background: rgb(96, 165, 250);] "work"
     button [class=tabbar-close aria-label=Close tab]
-      svg [class=lucide lucide-x]`;
+${icon(3, X, 14, 1.75)}`;
 
 const WORKSPACE = `
 div [class=ws-main]

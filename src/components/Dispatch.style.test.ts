@@ -56,6 +56,19 @@ describe("Dispatch.css 的規矩", () => {
     expect(all.filter((d) => banned.test(d))).toEqual([]);
   });
 
+  it("不用外框、外輪廓或陰影畫線", () => {
+    const drawn = rules.flatMap((r) => r.decls.filter((d) => {
+      const [prop, value = ""] = d.split(/\s*:\s*/);
+      if (/^(none|0)$/.test(value)) return false;
+      if (/^border(?!-radius)(-[a-z]+)*$/.test(prop)) return true;
+      // 焦點外框是唯一的例外
+      if (/^outline(?!-offset)/.test(prop)) return !r.selector.split(",").every((s) => s.includes(":focus-visible"));
+      // 只准主題的浮起陰影；自己寫位移的陰影就能畫出一條線
+      return prop === "box-shadow" && !/^var\(--[a-z-]*shadow[a-z-]*\)$/.test(value);
+    }).map((d) => `${r.selector} → ${d}`));
+    expect(drawn).toEqual([]);
+  });
+
   it("用到的變數每個主題都有定義", () => {
     const used = [...css.matchAll(/var\(\s*--([a-z0-9-]+)/g)].map((m) => m[1]);
     expect(used.length).toBeGreaterThan(0);
