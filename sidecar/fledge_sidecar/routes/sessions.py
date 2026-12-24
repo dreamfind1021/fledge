@@ -59,8 +59,6 @@ _DRAIN_MAX_SECONDS = 2.0
 # （連按兩次）時還沒等到結果就說關不掉；比它長，真的關不掉的會整輪重來，使用者多等一倍。
 _CLOSE_RETRY_SECONDS = 3.5
 _CLOSE_RETRY_INTERVAL_SECONDS = 0.1
-# 連線斷了之後，收完已經進到連線層的輸入最多等多久；最後一筆一定是斷線訊息，平常不會等到。
-_LEFTOVER_INPUT_SECONDS = 1.0
 
 
 def _record_close_once(session_id: str) -> None:
@@ -592,10 +590,6 @@ async def _stream_session(websocket: WebSocket, session_id: str) -> None:
 
     # 兩 task 競賽：先結束的決定走哪條（pump 完＝PTY EOF；recv 拋＝client 斷）
     await asyncio.wait({pump_task, recv_task}, return_when=asyncio.FIRST_COMPLETED)
-
-    if is_tracked and pump_task.done() and _bridge.is_alive(session_id):
-        # 送輸出失敗才發現連線斷了：已經收進來的輸入先收完，不能跟著接收迴圈一起取消
-        await asyncio.wait({recv_task}, timeout=_LEFTOVER_INPUT_SECONDS)
 
     # 收尾兩 task（cancel + 等結束；CancelledError/WebSocketDisconnect 預期、其餘 log）
     for t in (pump_task, recv_task):
