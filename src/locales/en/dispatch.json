@@ -4,7 +4,7 @@
   },
   "close_confirm": {
     "title": "Close the dispatcher?",
-    "desc": "Closing \"<name/>\" ends this run, and it can't start any new work. Worker tabs that are already open aren't affected. Close it anyway?",
+    "desc": "Closing \"<name/>\" stops whatever the dispatcher is doing and ends this run, and it can't start any new work. Worker tabs that are already open aren't affected. Close it anyway?",
     "cancel": "Cancel",
     "confirm": "Close dispatcher"
   }

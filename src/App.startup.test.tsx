@@ -852,7 +852,7 @@ describe("App：關閉確認框與總調度分頁", () => {
     const desc = () => ui.container.querySelector("#close-confirm-desc")!;
     expect(ui.queryByText("關閉總調度？")).not.toBeNull();
     expect(desc().textContent).toBe(
-      `關閉「${title}」會結束這一輪，不能再開新工作。已經開出去的工作分頁不受影響。確定要關閉嗎？`);
+      `關閉「${title}」會停止總調度正在做的事，並結束這一輪，不能再開新工作。已經開出去的工作分頁不受影響。確定要關閉嗎？`);
     expect(desc().querySelector("b")).toBeNull();
     await act(async () => { await i18n.changeLanguage("en"); });
     expect(ui.queryByText(dispatchEn.close_confirm.title)).not.toBeNull();
