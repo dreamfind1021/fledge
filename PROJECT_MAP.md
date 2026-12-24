@@ -9,7 +9,7 @@
 
 - **專案名稱：** Fledge — AI Workflow Studio（短名 `fledge`）
 - **技術棧：** Tauri 2.x（Rust 殼）+ Python sidecar（FastAPI）+ React + TypeScript（Vite）
-- **最後更新：** 2026-12-22
+- **最後更新：** 2026-12-24
 
 > 一句話定位：給 Claude Code 套圖形化 OS 殼，底層跑真實 `claude` CLI（繼承所有 skills/CLAUDE.md/MCP/帳號），上層 GUI 管理專案選擇、帳號分隔、多 sessions。
 
@@ -50,6 +50,13 @@ React UI                           → src/         Zustand store + Sidebar/TabB
 | `routes/sessions.py` | `POST/DELETE /api/sessions` + `POST .../resize` + WS `/ws/{id}`（accept 前 `require_ws_token` 驗 `?token=`；模式 A：WS 斷不關 session；PTY EOF→close 4001+清 session、tie-break 以 is_alive 為準）+ flow control gate（connection-scoped `asyncio.Event`：WS text frame `{"type":"pause"/"resume"}` 經 `_apply_flow_control` 閘住 PTY→WS 方向；binary=PTY bytes、text 永不入 PTY；pump 1s timeout 仍可察覺 paused 中 EOF）；`CreateSessionRequest.kind`（claude/terminal/install/login/**backup**/**restore**，`extra="forbid"` 擋未知欄位注入）＋ `agent`（claude／pi，只對 kind=claude 有意義；獨立欄位不擴 kind——前端 `kind === "claude"` 的語意是「AI 分頁」）→`_resolve_command`：**agent 分支回 `shutil.which` 的絕對路徑、找不到回 None → 400 `agent_not_found`**（裸指令名靠 PATH，找不到時 FileNotFoundError 冒成 500；`FLEDGE_TEST_COMMAND` 只覆蓋 claude）、terminal 跑 `$SHELL -l`、login 跑 `claude`（OAuth）或 `codex login`（`login_target`）；**agent=pi**：帳號照常驗、wire 照常帶，但不注入且剔除 `CLAUDE_CONFIG_DIR`、注入 `PI_PROGRAM_STATUS=1`（OSC 7501 不經支援查詢直接送）、不進帳號活動；install 走獨立分支：`get_install_command(install_id)` allowlist 查表（未知→400）、空 env_overrides + `env_remove=["CLAUDE_CONFIG_DIR"]`（最小 env、不歸屬帳號）；**kind=backup 走 `_backup_blocked()` 七道閘**（not_set→invalid→containment 三態→unusable→script_missing→python3_missing，順序即優先序且與備份卡顯示阻斷原因的順序一致；前端本來就 disable 按鈕，這層是防繞過——route 才是安全邊界不是 UI）後同樣走 `_unattributed_session`，argv 由 `build_argv` 從 config 組出、前端只送 `kind`+`backup_mode`；**kind=restore 走 `_restore_gate()`**（來源給了沒有→備份目錄〔**只有名字模式需要**〕→還原腳本→python3→備份包→展開位置，順序即優先序且與還原卡一致；請求本身壞掉優先於環境問題）；**閘放行時回的是它驗過的 `(bundle_abs, dest_abs)`，route 直接拿去組 argv 不重新解析**——閘裡算一組、組 argv 時又算一組的話，實際跑的可能是沒被 `check_dest` 驗過的另一個位置（`resolve_dest` 的撞名迴圈會探測檔案系統），重解析本身也可能拋 `ValueError` 變成裸 500〔隨身碟在這中間被拔掉〕（Codex 票 11 審查）；來源**二擇一**（票 11）：`restore_bundle` 是名字（過 `list_bundles` allowlist 才變成路徑）、`restore_bundle_path` 是使用者選的絕對路徑（**路徑模式跳過備份目錄那道閘**——新機器上 `backup_dir` 還是空字串是正常狀態，拿它擋只會擋死移機）；二擇一在 route 多判一次**不是為了規則而是為了判別碼**（本端點的缺席碼是既有的 `restore_bundle_required`，模組層是欄位中立的 `bundle_required`），實際解析仍只走 `restore.resolve_source_and_dest` 那一份；同樣走 `_unattributed_session`；其餘 kind 建立時驗 `req.account` 合法（未知→400）、**claude** login 注入帳號 env 但 **cwd 走 `Path.home()`**（登入不屬於任何專案、也不進活動歸屬，與 install 一致——精靈登入頁沒有專案路徑可傳；已知副作用：claude 會把 cwd 底下的 `.claude/` 當**專案級**設定讀入，而那恰好是 work 帳號的 `config_dir`——帳號 env 注入不受影響，只是 TUI 啟動時多讀一份設定，登入為一次性動作故不處理）；**`login_target=codex` 比照 install 完全不綁帳號**（codex 登入是全域的，B-1 收尾票已確認）——兩者共用 `_unattributed_session()`：跑在 home、不注入帳號 env 且主動剔除 `CLAUDE_CONFIG_DIR`、不進活動歸屬、claude session **spawn 前** `account_activity.record_open`（spawn 失敗補 close）、`on_close` wiring 記 close（僅有 record_open 的 claude session，`_opened_session_ids` gating）、暴露 `live_session_ids()` 給歸屬判 liveness；`agent=pi` 改走 `_create_pi_session`（先嚴格讀設定、驗帳號、`judge_route` 自己再判斷一次，與前端帶回的 `pi_route`／`pi_session_id`／`pi_workspace` 不同回 409 `pi_route_changed`）；保險室分支經 `vault/workstation.py` 的 `vault_pi_argv` 以 `SHELL_WRAPPER` 包一層起、cwd 用工作站目錄、記入 `_vault_session_ids`；普通 Pi 建好 session 後一律再判斷一次（開關關著時只重讀設定檔與記號檔、不查地端 AI 工作站），結果不同就關掉剛開的；WS 在 PTY EOF 後對保險室分頁多讀一輪緩衝區（防禦性，有時限） | `router`, `live_session_ids()` |
 | `routes/config.py` | `GET /api/config`（附 is_first_run）+ 細粒度寫入（roots/manual/overrides/accounts；add 類 canonicalize+驗存在、移除/改帳號類只 canonicalize）+ `POST .../onboard`（first-run 判定走 `app_config.create_if_absent`，票 07——與 adopt-config 共用原語與 `_config_lock`，語意不變）+ `POST .../check-dir`（回 `status` 判別碼）+ `PUT .../subscriptions`（訂閱費清單；判準走 `app_config.normalize_subscription`，判別碼→本端點的兩句 400；`list[dict]` 註記留著＝非物件仍是 422）+ `PUT .../kms-root`（KmsRootBody Pydantic、`_config_lock`、回 `{ok,kms_root}`、不驗目錄存在）；account CRUD（級聯 reassign、key grammar、至少留1），鎖 + 驗證；`PUT /api/config/vault`（「在 Fledge 用保險室」開關與三個路徑；只有打開時才驗路徑，打開先寫記號檔再存設定、關掉先存設定再刪記號檔）＋ `PUT /api/config/vault-workspace`（專案的工作區名稱，空字串＝清除；`workspace_invalid`／`workspace_taken`） | `router` |
 | `routes/pi.py` | Pi 鈕問路：`POST /api/pi/route`（回 `{route:"normal"}` 或 `{route:"vault", session_id, workspace}`；用 `def`＝在 threadpool 跑狀態指令；只接 `RouteError`，其他例外一律 500、不當成普通 Pi）、`POST /api/pi/workspace-suggestion`（設定對話框預填）、`GET /api/pi/panel-paths`（讀 `WorkstationPanel` 的 `Info.plist` 帶入三個路徑，找不到 404 `panel_not_found`）；`JUDGE_ERROR_STATUS` 是判別碼→HTTP 狀態表，`routes/sessions.py` 開分頁的守門共用 | `router`, `JUDGE_ERROR_STATUS`, `judge_error_response()` |
+| `routes/dispatch.py` | 調度面板端點：`GET /api/dispatch/state?lang=`（前一個還沒做完就回 503 `busy`）、`POST /api/dispatch/runs/{run_id}/end`（撤銷角色後於背景關程序）、`POST /api/dispatch/sessions/{session_id}/redraw`；回應都帶 `boot_id`，錯誤只回英文判別碼 | — |
+| `dispatch/limits.py` | 調度功能的所有上限數值 | `MAX_PER_RUN`, `MAX_TOTAL` 等 |
+| `dispatch/files.py` | 調度資料夾（`inbox/`、`runs/<run_id>/proposals/`）的開啟與讀取：逐層 `O_NOFOLLOW`、只讀一般檔案、有大小上限；唯一的寫入是建 run 資料夾 | `dispatch_root()`, `list_requests()`, `read_request()`, `create_run_dir()` |
+| `dispatch/schema.py` | 請求檔的文字規則與解析；不拋例外，問題用判別碼回報 | `parse_request()` |
+| `dispatch/compose.py` | 啟動快照、開工前言（中英）、指紋；純函式 | `LaunchSnapshot`, `fingerprint()`, `content_digest()` |
+| `dispatch/registry.py` | 記憶體登記表：同一筆請求只開一次、名額、撤銷與建立程序的先後（鎖序：登記表 → 建立閘門 → `Session` → `PtyBridge`） | `registry`, `DispatchRegistry` |
+| `dispatch/view.py` | 把調度資料夾、設定與登記表組成 `state` 回應；同意前重算單一請求 | `build_state()`, `load_launch()`, `is_enabled()` |
 | `api/workstation_status.py` | 地端 AI 工作站的狀態指令：整個 sidecar 唯一執行 `admin/workstation.py status --json` 的出口（api/ 層）；逾時 15 秒、不快取、環境只有面板那組；只讀 `mode.name`、`mode.session.id`、結束碼 0，輸出不合形狀丟 `WorkstationStatusError`（訊息不含 stdout） | `run_workstation_status()`, `WorkstationMode`, `WorkstationStatusError` |
 | `vault/workstation.py` | 與地端 AI 工作站的外部契約（值都是對方定的）：`parse_vault`（嚴格解析設定檔的 vault 區段，畸形丟 ValueError）、`validate_vault`（三個路徑，用 `os.stat` 跟著連結；回 `vault_repo_invalid`／`vault_python_invalid`／`vault_localai_home_invalid`）、`panel_env`（面板那組環境：`HOME`、`PATH`＝`PANEL_PATH`、`PYTHONIOENCODING`，有填才帶 `LOCALAI_HOME`）、`vault_env_remove`、`vault_pi_argv`（`scripts/agent.py pi --workspace`，外包 `SHELL_WRAPPER`）、`read_panel_paths`（讀 `WorkstationPanel` 的 `Info.plist` 三個鍵，壞檔回 None） | `VaultSettings`, `PANEL_PATH`, `SHELL_WRAPPER`, `parse_vault()`, `validate_vault()`, `panel_env()`, `vault_pi_argv()`, `read_panel_paths()` |
 | `vault/workspace.py` | 保險室 Pi 的工作區名稱：`WORKSPACE_RE`（小寫英數字開頭、可含 `-`、最長 32，`re.ASCII`＋`fullmatch`）、`derive_workspace`（由資料夾名自動轉，非 ASCII 不音譯回 None）、`resolve_workspace`（手動值優先；自動轉的撞名或手動值互撞算「需要設定」）、`workspace_taken`、`suggest_workspace`（對話框預填） | `WORKSPACE_RE`, `is_valid_workspace()`, `resolve_workspace()`, `workspace_taken()`, `suggest_workspace()` |
@@ -107,6 +114,10 @@ React UI                           → src/         Zustand store + Sidebar/TabB
 | `lib/sidebarGroups.ts` | 純函式：依帳號分組 + 三 band 分類/排序（開啟中/已接觸/自動發現）；每群組 recent band 最多 `RECENT_BAND_LIMIT`(=3) 筆（manual 豁免）、溢出存 `AccountGroup.surfacedMore`（Sidebar 呈現邏輯，可單元測試） | `groupProjectsByAccount()`, `tabKey()`, `AccountGroup`, `RECENT_BAND_LIMIT` |
 | `lib/wsReconnect.ts` | 純函式：WS 重連策略（4001/1008 不重連、其他 backoff 5 次） | `shouldReconnect()`, `nextDelay()`, `MAX_RECONNECT_ATTEMPTS` |
 | `lib/backendStatus.ts` | 純函式：backend health 狀態機（up/suspect/down/restarting + up-hysteresis） | `nextBackendState()`, `BackendStatus`, `BackendState` |
+| `lib/dispatchApi.ts` | 調度面板的型別與全部 HTTP 呼叫（有時限；失敗一律拋 `DispatchError`） | `DispatchState`, `fetchDispatchState()`, `endDispatchRun()` |
+| `lib/dispatchPoll.ts` | 調度狀態的輪詢與待送關閉的重送，掛在 `App`、與面板開不開無關 | `useDispatchPoller()`, `onPoll()` |
+| `store/useDispatchStore.ts` | 最近一次讀到的調度狀態、本地先結束的那幾輪、還沒被確認的關閉（存 localStorage） | `useDispatchStore`, `READ_FAILED_AFTER` |
+| `components/Dispatch.tsx` + `Dispatch.css` | 調度面板外殼（`kind: "dispatch"` 單例分頁）：收件匣、每一輪一個內層分頁、「等你」與「進行中」兩欄；容器寬度 900px 以上才兩欄。`Dispatch.css` 也放側欄入口的樣式，選擇器一律 `.dispatch-` 前綴。側欄入口只在設定了總調度專案或 `data.enabled` 時出現 | `Dispatch`, `dispatchPendingTotal()` |
 | `lib/activityTracker.ts` | PTY 活動偵測：**`recordProgramStatus(tabId, state)`＝程式自己回報狀態（Pi 的 OSC 7501）時接管該分頁——取消 size-gate 已排的閒置計時器、之後 `recordActivity` 對它忽略（計時器 callback 不另外檢查：取消後它不會再跑、接管後也不會再排）；working→working、其餘→idle；`releaseProgramStatus`（socket 非 dispose 的斷線）放掉接管並設 idle、`clearActivity` 一併清掉接管**；per-tab 閒置計時器 + 轉換節流（IDLE_MS=2000，離開 working 的確認窗，容忍思考暫停、防 working↔waiting 閃爍）+ **size-gate（MIN_OUTPUT_BYTES=16，忽略 idle 游標心跳等小 chunk；打字整行重繪 >16 無法濾，屬接受限制）**，由 Terminal.onmessage 餵（含 chunk size）、標記 `Tab.activity`（best-effort working/idle） | `recordActivity(tabId,size)`, `recordProgramStatus(tabId,state)`, `releaseProgramStatus(tabId)`, `clearActivity()`, `IDLE_MS`, `MIN_OUTPUT_BYTES` |
 | `lib/programStatus.ts` | 純函式：解析 OSC 7501 的內容（`state=…:app=…:msg=…`）只取 `state`；查詢 `?`／沒有 state 回 null，未知值原樣回傳 | `parseProgramStatus()` |
 | `lib/tabDotState.ts` | 純函式：`Tab` 的 status × activity → 單一 `DotState`（status 優先；給 TabBar 狀態點用） | `tabDotState()`, `DotState` |
@@ -222,6 +233,11 @@ React UI                           → src/         Zustand store + Sidebar/TabB
 | `test_vault_workspace.py` | 工作區名稱：自動轉、非 ASCII 回 None、手動優先、撞名、`re.ASCII` 與結尾換行 |
 | `test_vault_judge.py` | `judge_route` 的每一條放行／不放行路徑（記號檔、開關關著不跑狀態指令、`maintenance` 才放行、讀不到不放行）（注入假 runner） |
 | `test_pi_routes.py` | 問路端點、工作區預填、面板路徑帶入的狀態碼與判別碼 |
+| `test_dispatch_files.py` | 調度資料夾的讀寫邊界（符號連結、非一般檔案、超大檔、列舉上限） |
+| `test_dispatch_schema.py` | 請求解析與文字規則 |
+| `test_dispatch_compose.py` | 前言、`@` 中和、快照與指紋 |
+| `test_dispatch_registry.py` | 一次性開工、名額、撤銷與建立的先後 |
+| `test_dispatch_routes.py` | `state`／`end`／`redraw` 端點與功能關閉時的行為 |
 | `test_usage_pricing.py` | 定價正規化（別名/後綴/synthetic/表外未知款不猜價）＋兩源計價公式＋Claude 分段（門檻嚴格大於／長度四項各自能越線／output 不計入長度／五欄整組換／無分段的款不受影響／Haiku 5.5 官方分段價釘死） |
 | `test_sync_pricing.py` | `admin/sync_pricing.py` 的表建構與渲染（假上游 dict、不連外也不掃本機）：裸 key 過濾／日期版合併／同名不同價視為衝突／PINNED 保值／EXCLUDED 不入表／cached 缺失退回 input 價／已知合理偏離不被防線換掉且仍擋得住二次漂移／新世代不被靜默略過且字首要有世代邊界／非文字產品依 mode 擋掉／查無定價的四種原因分得開（EXCLUDED 優先）／上游正數不論偏離多遠都照收而非改寫／非有限正數才推導並出聲／診斷與建表共用候選（同名多 key 不誤判）／渲染結果可 exec 回原表／版本隨內容變／分段：門檻從欄位名讀、batch 變體不混入、分段 cache 缺層推導並標估值、分段 output 缺值擋下、多門檻與同名分段不一致算衝突、EXCLUDED 連分段不收、PINNED 不管分段、只改分段價或門檻也換版本、dry-run 印新增與改動的分段、移除分段需 `--allow-removals` |
 | `test_derive_theme.py` | `admin/derive_theme.py`：推導主題的現值＝推導結果、淺色配方 `primary`（主色換成指定色）的輸出釘在字面值且不改傳進來的午夜藍基準、CLI 結束碼、改一格恰好點名那一格；結構防線的負對照（同一塊兩次、沒有配方的塊、`[data-theme]:root` 寫法、區塊內重複宣告、午夜藍的 `!important`、漏分號的最後一條等） |
@@ -402,6 +418,10 @@ React UI                           → src/         Zustand store + Sidebar/TabB
 | 新增一條用功能色（`--primary` 等）當 `color` 的 CSS 規則 | 寫字用 `--X-text`；真的是圖示才用 `--X`，並登記在 `src/index.textColor.test.ts` 的 `ICON_OK`（寫理由）；規則層的對比測試照「文字每個主題都跑、功能色非文字只跑深色主題（淺色知情接受）」分組 |
 | `src/components/Tasks.css` 的 `.tasks-col-detail`（待辦抽屜卡片的底色、圓角、陰影變更） | `src/components/Memory.css` 的 `.mem-detail`——記憶右欄卡片刻意同值、測試不跨檔比對（spec §3.7），要人工同步；`src/components/Memory.style.test.ts` 的卡片值斷言跟著改 |
 | `src/components/Sidebar.css` 的 `.sidebar` `margin`、`src/components/Workspace.css` 的 `.ws-main` `padding-left`（第一批的 5px 縫變更） | `src/components/Dashboard.css` 的 `.dash-kpi`／`.dash-row`（`gap`、`margin-bottom`）與 `.dash-table`（`border-spacing`）——觀測面板卡片之間、專案表列與列之間的縫刻意同值（spec §4.7），測試不斷言，要人工同步 |
+| `sidecar/.../dispatch/view.py` 的回應欄位、`routes/dispatch.py` 的端點 | `src/lib/dispatchApi.ts`（型別與 `isUsableState`）、`src/store/useDispatchStore.ts`、`src/components/Dispatch.tsx`、`test_dispatch_routes.py` |
+| `sidecar/.../dispatch/registry.py`（介面變更） | `routes/dispatch.py`、`routes/sessions.py`、`routes/config.py`（`PUT /api/config/dispatcher-project`）、`app.py`、`test_dispatch_registry.py` |
+| `src/locales/*/dispatch.json`（key 增刪） | 另一語言同步（`dispatch-parity.test.ts` 會擋）、`Dispatch.tsx`／`Sidebar.tsx`／`TabBar.tsx`／`Workspace.tsx`／`App.tsx` 的引用 |
+| `src/store/useAppStore.ts` 的 `isPanelKind`（純前端分頁的判斷） | `closeTab`／`restartTab`／`markAllTabsEnded` 三處共用；新增面板種類要加進來 |
 
 ---
 
@@ -419,6 +439,7 @@ React UI                           → src/         Zustand store + Sidebar/TabB
 | `FLEDGE_CODEX_ACCOUNT_USAGE` | 覆蓋 Codex 帳號每日用量歷史檔路徑（測試用） | `~/.fledge/codex-account-usage.json` | ❌ |
 | `FLEDGE_TEST_NO_CODEX_POLL` | 有值時 lifespan 不起 Codex 帳號用量背景更新（conftest autouse 預設設此：測試不得啟動真的 codex） | 無 | ❌（僅測試） |
 | `FLEDGE_MEMORY_LINKS` | 覆蓋記憶層連結存儲路徑（測試用） | `~/.fledge/memory-links.json` | ❌ |
+| `FLEDGE_DISPATCH_DIR` | 覆蓋調度資料夾（測試用；conftest autouse 指到暫存路徑） | 設定檔所在資料夾下的 `dispatch` | ❌ |
 | `FLEDGE_TEMPLATES_DIR` | 覆蓋範本根目錄（測試用） | 凍結時 `_MEIPASS/templates`，否則 repo `sidecar/resources/templates-public` | ❌ |
 | `FLEDGE_PRIVATE_TEMPLATES_DIR` | build 時私有範本 staging 來源（僅搭配 `--with-private-templates`；沒帶 flag 時完全不生效，release 禁止設定） | 無 | ❌ |
 
