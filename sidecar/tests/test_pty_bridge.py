@@ -7,6 +7,7 @@ import hashlib
 import os
 import select
 import signal
+import socket
 import stat
 import struct
 import subprocess
@@ -104,20 +105,28 @@ def test_close_all_is_best_effort_when_one_fails(tmp_path):
     assert good.pty.fd == -1
 
 
+class _FakePty:
+    """假的程式。建立時會把 fd 設成非阻塞，所以要一個自己的，不能拿測試程序的標準輸入。"""
+
+    def __init__(self):
+        self.fd = os.open(os.devnull, os.O_RDWR)
+
+    def close(self, force=False):
+        os.close(self.fd)
+
+
+def _fake_spawn(captured: dict):
+    def spawn(command, cwd, env):
+        captured["env"] = env
+        return _FakePty()
+    return staticmethod(spawn)
+
+
 def test_create_session_strips_secrets_from_child_env(monkeypatch):
     from fledge_sidecar import pty_bridge
 
     captured = {}
-
-    class _FakePty:
-        def isalive(self):
-            return True
-
-    def _fake_spawn(command, cwd, env):
-        captured["env"] = env
-        return _FakePty()
-
-    monkeypatch.setattr(pty_bridge.PtyProcess, "spawn", staticmethod(_fake_spawn))
+    monkeypatch.setattr(pty_bridge.PtyProcess, "spawn", _fake_spawn(captured))
     monkeypatch.setenv("FLEDGE_TOKEN", "secret")
     monkeypatch.setenv("FLEDGE_TEST_UNAUTH", "1")
     monkeypatch.setenv("FLEDGE_PORT", "54321")
@@ -129,6 +138,7 @@ def test_create_session_strips_secrets_from_child_env(monkeypatch):
     # 連 caller 若不慎在 overrides 傳入 secret 也要被剔除（最終 env 剔除）
     bridge.create_session(command=["x"], cwd=".",
                           env_overrides={"CLAUDE_CONFIG_DIR": "/tmp/cc", "FLEDGE_TOKEN": "sneaky"})
+    bridge.close_all()
     env = captured["env"]
     assert "FLEDGE_TOKEN" not in env
     assert "FLEDGE_TEST_UNAUTH" not in env
@@ -166,36 +176,28 @@ def test_on_close_called_with_session():
     assert closed == ["x"]
 
 
-class _FakePty:
-    fd = 0
-    def isalive(self): return True
-    def close(self, force=False): pass
-
-
 def test_create_session_seeds_lang_when_absent(monkeypatch):
     # prod（GUI 啟動的 sidecar）os.environ 無 LANG → 應 seed UTF-8 預設給 claude（直接 exec、
     # 無 login shell 設 locale）。修「缺 locale → claude 多行 bracketed paste 一閃就消」。
     captured = {}
-    def fake_spawn(command, cwd, env):
-        captured["env"] = env
-        return _FakePty()
-    monkeypatch.setattr("fledge_sidecar.pty_bridge.PtyProcess.spawn", fake_spawn)
+    monkeypatch.setattr("fledge_sidecar.pty_bridge.PtyProcess.spawn", _fake_spawn(captured))
     monkeypatch.delenv("LANG", raising=False)
     monkeypatch.delenv("LC_CTYPE", raising=False)
     monkeypatch.delenv("LC_ALL", raising=False)
-    PtyBridge().create_session(command=["true"], cwd=".", env_overrides={}, session_id="x")
+    bridge = PtyBridge()
+    bridge.create_session(command=["true"], cwd=".", env_overrides={}, session_id="x")
+    bridge.close_all()
     assert captured["env"]["LANG"] == "en_US.UTF-8"
 
 
 def test_create_session_real_lang_overrides_seed(monkeypatch):
     # dev：從 terminal 起、os.environ 有真實 LANG → 覆蓋 seed（放在 os.environ 之前）
     captured = {}
-    def fake_spawn(command, cwd, env):
-        captured["env"] = env
-        return _FakePty()
-    monkeypatch.setattr("fledge_sidecar.pty_bridge.PtyProcess.spawn", fake_spawn)
+    monkeypatch.setattr("fledge_sidecar.pty_bridge.PtyProcess.spawn", _fake_spawn(captured))
     monkeypatch.setenv("LANG", "zh_TW.UTF-8")
-    PtyBridge().create_session(command=["true"], cwd=".", env_overrides={}, session_id="y")
+    bridge = PtyBridge()
+    bridge.create_session(command=["true"], cwd=".", env_overrides={}, session_id="y")
+    bridge.close_all()
     assert captured["env"]["LANG"] == "zh_TW.UTF-8"
 
 
@@ -205,22 +207,14 @@ def test_create_session_env_remove_pops_key(monkeypatch):
     from fledge_sidecar import pty_bridge
 
     captured = {}
-
-    class _FakePty:
-        def isalive(self):
-            return True
-
-    def _fake_spawn(command, cwd, env):
-        captured["env"] = env
-        return _FakePty()
-
-    monkeypatch.setattr(pty_bridge.PtyProcess, "spawn", staticmethod(_fake_spawn))
+    monkeypatch.setattr(pty_bridge.PtyProcess, "spawn", _fake_spawn(captured))
     bridge = pty_bridge.PtyBridge()
     bridge.create_session(
         command=["x"], cwd=".",
         env_overrides={"CLAUDE_CONFIG_DIR": "/should/be/removed"},
         env_remove=["CLAUDE_CONFIG_DIR"],
     )
+    bridge.close_all()
     assert "CLAUDE_CONFIG_DIR" not in captured["env"]
 
 
@@ -840,6 +834,16 @@ def test_close_all_order(rig, monkeypatch):
     assert len(set(rig.closed)) == 8
 
 
+def test_plain_tabs_do_not_shorten_tracked_grace(rig, tmp_path):
+    """一般分頁逐一關，調度的程序在這段時間收尾；一般分頁變成同時關的話，這段時間就沒了。"""
+    done = tmp_path / "done"
+    rig.start(f"trap 'sleep 0.28; echo x >{done}; exit' HUP; echo READY; while :; do sleep 0.02; done")
+    for _ in range(5):
+        rig.start("echo READY; exec cat", tracked=False)
+    _within(4, rig.bridge.close_all)
+    assert done.exists()
+
+
 def test_close_all_takes_over_running_close(rig):
     # 使用者按了關閉、還在等 SIGHUP 時 app 結束：不能等滿 1.5 秒，也不能收尾兩次
     session = rig.start_behaviour("ignores_hup")
@@ -947,8 +951,9 @@ def test_output_flushed_between_select_and_read(rig, monkeypatch):
     assert _within(4, rig.bridge.close_session, session.session_id) is True
 
 
-@pytest.mark.parametrize("closing", [False, True], ids=["idle", "closing"])
-def test_slow_reader_gets_every_byte_in_order(rig, monkeypatch, tmp_path, closing):
+@pytest.mark.parametrize("is_tracked, closing", [(False, False), (True, False), (True, True)],
+                         ids=["plain", "idle", "closing"])
+def test_slow_reader_gets_every_byte_in_order(rig, monkeypatch, tmp_path, is_tracked, closing):
     data = b"".join(b"%07d " % i for i in range(5000))   # 40 KB，遠超過終端機緩衝區；亂序或漏掉都會改變摘要
     child = (
         "import hashlib, os, sys, time, tty\n"
@@ -960,7 +965,7 @@ def test_slow_reader_gets_every_byte_in_order(rig, monkeypatch, tmp_path, closin
         "os.write(1, h.hexdigest().encode()); time.sleep(60)\n"
     )
     go, blocked, real_write = tmp_path / "go", threading.Event(), os.write
-    session = rig.start(command=[sys.executable, "-c", child, str(len(data)), str(go)])
+    session = rig.start(command=[sys.executable, "-c", child, str(len(data)), str(go)], tracked=is_tracked)
     fd = session.pty.fd
 
     def write(target, chunk):
@@ -1737,7 +1742,7 @@ def test_drain_interleaved_with_close_and_attach(rig, no_grace):
 def test_untracked_session_behaviour_unchanged(monkeypatch):
     from ptyprocess import PtyProcess
 
-    from fledge_sidecar.pty_bridge import Session
+    from fledge_sidecar.pty_bridge import Session, _PlainIo
 
     monkeypatch.setattr("fledge_sidecar.pty_bridge._CLOSE_GRACE_SECONDS", 0.05)
     closed = []
@@ -1758,20 +1763,20 @@ def test_untracked_session_behaviour_unchanged(monkeypatch):
 
     calls = []
 
-    readable, feeder = os.pipe()             # select 要真的 fd
-    os.write(feeder, b"x")
+    feeder, fd = socket.socketpair()         # 讀寫都要真的 fd
+    feeder.settimeout(2)
+    output = b"0123456789" + b"rest"
+    feeder.send(output)
 
     class _Pty:
-        fd = readable
         answer: object = True
         size_error: object = None
 
         def read(self, size):
-            calls.append(f"read:{size}")
-            return b"data"
+            pytest.fail("ptyprocess 的 read 有鎖，會讓關閉卡住")
 
         def write(self, data):
-            calls.append(f"write:{data!r}")
+            pytest.fail("ptyprocess 的 write 有鎖，會讓關閉卡住")
 
         def setwinsize(self, rows, cols):
             calls.append(f"setwinsize:{rows}x{cols}")
@@ -1797,9 +1802,11 @@ def test_untracked_session_behaviour_unchanged(monkeypatch):
 
     pty = _Pty()
     session = Session(session_id="s", pty=pty)  # type: ignore[arg-type]
-    # 建構時就不建立任何鎖或狀態：除了原本四個欄位，只多這兩個
+    # 建構時就不建立任何鎖或狀態：除了原本四個欄位，只多這三個
     assert vars(session) == {"session_id": "s", "pty": pty, "project_path": "", "account": "",
-                             "tracked": False, "_control": None}
+                             "tracked": False, "_control": None, "_io": None}
+    session._io = _PlainIo("s")
+    session._io.open(fd.fileno())
     session._control = _Forbidden()  # type: ignore[assignment]
     session.alive = no_alive  # type: ignore[attr-defined,method-assign]
     bridge.sessions["s"] = session
@@ -1810,10 +1817,11 @@ def test_untracked_session_behaviour_unchanged(monkeypatch):
     assert calls == ["isalive", "isalive"]
 
     calls.clear()
-    assert bridge.read_nonblocking("s", size=10) == b"data"
+    assert [bridge.read_nonblocking("s", size=10) for _ in range(2)] == [output[:10], output[10:]]
     bridge.write("s", b"in")
     bridge.setwinsize("s", 3, 4)
-    assert calls == ["read:10", "write:b'in'", "setwinsize:3x4"]
+    assert calls == ["setwinsize:3x4"]
+    assert feeder.recv(100) == b"in"
 
     # 改大小：同樣的大小也照送，一次呼叫送一次；這兩種錯誤吞掉，其他的往外拋；沒有版本可以回
     calls.clear()
@@ -1844,8 +1852,11 @@ def test_untracked_session_behaviour_unchanged(monkeypatch):
     bridge.close_all()
     assert calls == ["on_close:s", "close:True"]
     assert bridge.live_ids() == set()
-    os.close(readable)
-    os.close(feeder)
+    with pytest.raises(TimeoutError):        # 沒有多寫一份
+        feeder.settimeout(0.1)
+        feeder.recv(100)
+    fd.close()
+    feeder.close()
 
 
 def test_untracked_close_reports_result(monkeypatch):

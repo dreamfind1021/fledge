@@ -3,6 +3,7 @@ import contextlib
 import itertools
 import json
 import os
+import select
 import signal
 import sys
 import threading
@@ -29,6 +30,7 @@ from fledge_sidecar.dispatch.registry import Revoked, registry
 from fledge_sidecar.pty_bridge import PtyBridge, Session
 from fledge_sidecar.routes import sessions as sr
 from fledge_sidecar.vault.workstation import SHELL_WRAPPER, panel_env, parse_vault, vault_env_remove
+from test_plain_tab_io import high_fd  # noqa: F401
 
 
 @pytest.fixture(autouse=True)
@@ -1128,7 +1130,10 @@ def test_vault_drain_stops_at_the_time_limit_when_output_never_ends(tmp_path: Pa
     assert b"x" in data                 # 真的進了讀完緩衝區，不是直接收尾
 
 
-def test_vault_tail_reaches_the_screen_after_pause_and_resume(tmp_path: Path, monkeypatch):
+@pytest.mark.parametrize("numbering", ["low", "high"])
+def test_vault_tail_reaches_the_screen_after_pause_and_resume(tmp_path: Path, monkeypatch, request, numbering):
+    if numbering == "high":
+        request.getfixturevalue("high_fd")
     # 守的是使用者看得到的結果（最後的輸出送到畫面、之後才 4001），不是讀完緩衝區的機制
     _write_config(tmp_path, monkeypatch)
     monkeypatch.setenv("FLEDGE_TEST_COMMAND", _child_script(tmp_path, "sleep 1\nprintf 'TAIL-MARK-7c1'\n"))
@@ -1302,18 +1307,28 @@ class _Tracked:
         self.sessions.append(session)
         return session
 
+    def plain(self, command: str = "cat", *, session_id: str = "plain") -> Session:
+        """一般分頁。不進 `sessions`：那份清單的收拾與等斷線都靠調度專用的狀態。"""
+        self.monkeypatch.setenv("FLEDGE_TEST_COMMAND", command)
+        return sr.start_claude_session(
+            path=str(self.tmp_path), account="work", config_dir=str(self.tmp_path / "claude"),
+            session_id=session_id)
+
     def script(self, name: str, body: str) -> str:
         path = self.tmp_path / name
         path.write_text("#!/bin/sh\n" + body, encoding="utf-8")
         path.chmod(0o755)
         return str(path)
 
-    def deaf(self, name: str = "deaf", *, ticks: bool = False) -> "_Deaf":
+    def deaf(self, name: str = "deaf", *, ticks: bool = False, is_tracked: bool = True) -> "_Deaf":
         source = self.tmp_path / "deaf.py"
         source.write_text(_DEAF, encoding="utf-8")
         go, out = self.tmp_path / f"{name}.go", self.tmp_path / f"{name}.out"
         command = f"{sys.executable} {source} {go} {out}" + (" ticks" if ticks else "")
-        session = self.start(command, session_id=name)
+        if is_tracked:
+            session = self.start(command, session_id=name)
+        else:
+            session = self.plain(command, session_id=name)
         # 等它切到 raw 模式：在那之前終端機會替它收下輸入、裝不下的直接丟掉，寫入不會卡住
         got = b""
 
@@ -1343,7 +1358,7 @@ class _Tracked:
     def _release(self) -> None:
         """放開卡住的寫入：事件迴圈被占住時，不先放開就連離開都走不完。"""
         for session in list(self.bridge.sessions.values()):
-            if not session.tracked:      # 一般分頁關閉時會等還停在 read 的讀取者，先讓它讀到結尾
+            if not session.tracked:      # 程式被改壞時一般分頁可能關不掉，先讓它結束
                 with contextlib.suppress(OSError):
                     os.kill(session.pty.pid, signal.SIGKILL)
         self.bridge.close_all()
@@ -1547,6 +1562,33 @@ def test_plain_start_failure_never_touches_bridge_lock(tracked, monkeypatch):
             start.result()
     assert asked == []
     assert tracked.events("s1") == ["open", "close"]
+
+
+@pytest.mark.parametrize("broken", ["writer_thread", "set_blocking"])
+def test_plain_tab_that_cannot_be_prepared_is_an_error_with_its_activity_closed(tracked, monkeypatch, broken):
+    """開寫入執行緒、設非阻塞失敗，都和開不起終端機程序走同一條路：500、活動補記結束、不留登記。"""
+    real_start, hits = threading.Thread.start, []
+
+    def start(self) -> None:
+        if self.name.startswith("session-input"):
+            hits.append(broken)
+            raise RuntimeError("can't start new thread")
+        real_start(self)
+
+    def set_blocking(_fd: int, _blocking: bool) -> None:
+        hits.append(broken)
+        raise OSError("人工注入")
+    monkeypatch.setenv("FLEDGE_TEST_COMMAND", "cat")
+    with tracked.serve() as client, monkeypatch.context() as m:
+        if broken == "writer_thread":
+            m.setattr(threading.Thread, "start", start)
+        else:
+            m.setattr(os, "set_blocking", set_blocking)
+        resp = client.post("/api/sessions", json={"path": str(tracked.tmp_path), "account": "work"})
+        assert resp.status_code == 500 and hits == [broken]
+    assert tracked.bridge.live_ids() == set()
+    [opened, closed] = map(json.loads, tracked.activity.read_text(encoding="utf-8").splitlines())
+    assert (opened["event"], closed["event"]) == ("open", "close") and opened["session"] == closed["session"]
 
 
 def test_activity_is_closed_exactly_once(tracked, monkeypatch):
@@ -2047,8 +2089,7 @@ async def test_tracked_close_after_cancel_waits_for_running_read(tracked, monkey
 async def test_plain_close_after_cancel_while_read_is_waiting(tracked, monkeypatch):
     """取消後立刻關一般分頁，那次讀取還在等輸出：關得掉。
 
-    只涵蓋「等輸出」這一段。程式若剛好在可讀之後清掉輸出，讀取會停在沒有時限的 read，
-    關閉要等到有新輸出或程序結束；那和取消無關，這裡不驗。"""
+    只涵蓋「等輸出」這一段。可讀之後輸出被清掉的在 test_plain_tab_io.py。"""
     sid = _start_cat(tracked, "plain")
     real_select = pty_bridge.select.select
     # 一次等 6 秒，比下面關閉的時限長：關閉的時候它一定還沒自己等完
@@ -2075,33 +2116,42 @@ _WEDGE = b"x" * 100_000        # 遠超過終端機的輸入緩衝，程式不�
 _BACKLOG = [bytes([65 + i]) * 1_000_000 for i in range(5)]      # 很多：停止接收的話早就停了
 
 
-def test_only_tracked_input_leaves_the_event_loop(tracked, monkeypatch):
-    """一般分頁維持在事件迴圈裡直接寫；調度的一定不在那裡寫。"""
-    writers: dict[str, str] = {}
-    real = tracked.bridge.write
-    monkeypatch.setattr(tracked.bridge, "write", lambda sid, data: (
-        writers.__setitem__(sid, threading.current_thread().name), real(sid, data)))
+def test_no_terminal_write_happens_on_the_event_loop(tracked, monkeypatch):
+    """真正寫進終端機的那一步：一般分頁在它專屬的執行緒，調度的在調度的執行緒。"""
+    writers: dict[int, set[str]] = {}
+    real = os.write
+
+    def write(fd: int, data) -> int:
+        writers.setdefault(fd, set()).add(threading.current_thread().name)
+        return real(fd, data)
+    monkeypatch.setattr(os, "write", write)
     session = tracked.start()
     with tracked.serve() as client:
         plain = client.post("/api/sessions", json={"path": str(tracked.tmp_path), "account": "work"}
                             ).json()["session_id"]
-
-        async def loop_thread() -> str:
-            return threading.current_thread().name
-        expected = client.portal.call(loop_thread)
+        fds = tracked.bridge.sessions[plain].pty.fd, session.pty.fd
+        writers.clear()
         with tracked.connect(client, session.session_id) as ws, \
                 client.websocket_connect(f"/ws/{plain}") as plain_ws:
             for each in (ws, plain_ws):
                 each.send_bytes(b"hello\n")
                 _collect(each, b"hello")
-    assert writers[plain] == expected
-    assert writers[session.session_id].startswith("dispatch-input")
+            seen = [set(writers[fd]) for fd in fds]        # 現在就記：關掉之後編號會給別人用
+    assert seen == [{f"session-input-{plain}"}, {f"dispatch-input-{session.session_id}"}]
 
 
+def _unwritten(session: Session, sent: int) -> int:
+    """送出的裡面還沒寫進終端機的；一般分頁的佇列不含正在寫的那一筆，只能確定塞住了沒有。"""
+    if session.tracked:
+        return _pending(session.session_id)
+    return 0 if select.select([], [session.pty.fd], [], 0)[1] else sent
+
+
+@pytest.mark.parametrize("is_tracked", [True, False], ids=["tracked", "plain"])
 @pytest.mark.parametrize("probe", ["health", "other_tab", "delete"])
-def test_blocked_write_does_not_stall_others(tracked, monkeypatch, probe):
-    deaf = tracked.deaf()
-    monkeypatch.setenv("FLEDGE_TEST_COMMAND", "cat")
+def test_blocked_write_does_not_stall_others(tracked, monkeypatch, probe, is_tracked):
+    deaf = tracked.deaf(is_tracked=is_tracked)
+    monkeypatch.setenv("FLEDGE_TEST_COMMAND", tracked.script("talker", _TALKER))
     with tracked.serve() as client:
         plain = client.post("/api/sessions", json={"path": str(tracked.tmp_path), "account": "work"}
                             ).json()["session_id"]
@@ -2113,26 +2163,27 @@ def test_blocked_write_does_not_stall_others(tracked, monkeypatch, probe):
                 assert _within(2, client.get, "/api/health").status_code == 200
             elif probe == "other_tab":
                 _within(2, other.send_bytes, b"hello\n")
-                _collect(other, b"hello", 2)
+                _collect(other, b"got:hello", 2)      # 程式讀到了才會這樣回；只收 hello 的話，終端機自己的回顯就夠了
             else:
                 assert _within(4, client.delete, f"/api/sessions/{deaf.id}").status_code == 200
                 _, closed, _ = _within(6, _collect_until_close, ws, 5.0)
                 assert closed is not None and closed["code"] == 4001
             if probe != "delete":
-                assert _pending(deaf.id) == len(_WEDGE)      # 還卡著，不是已經寫完
+                assert _unwritten(deaf.session, len(_WEDGE)) == len(_WEDGE)      # 還卡著，不是已經寫完
 
 
-def test_resume_works_while_write_is_blocked(tracked):
+@pytest.mark.parametrize("is_tracked", [True, False], ids=["tracked", "plain"])
+def test_resume_works_while_write_is_blocked(tracked, is_tracked):
     """恢復讀取的控制訊息排在輸入後面：接收迴圈若在等寫入，就永遠收不到它。"""
-    deaf = tracked.deaf(ticks=True)
-    with tracked.serve() as client, tracked.connect(client, deaf.id) as ws:
+    deaf = tracked.deaf(ticks=True, is_tracked=is_tracked)
+    with tracked.serve() as client, tracked.connect(client, deaf.id, wait_detached=is_tracked) as ws:
         _collect(ws, b"tick")
         ws.send_text(json.dumps({"type": "pause"}))
         ws.send_bytes(_WEDGE)
         _until(lambda: not _still_flows(ws, b"tick"), what="輸出暫停")
         _within(2, ws.send_text, json.dumps({"type": "resume"}))
         _collect(ws, b"tick")
-        assert _pending(deaf.id) == len(_WEDGE)
+        assert _unwritten(deaf.session, len(_WEDGE)) == len(_WEDGE)
 
 
 def test_large_backlog_does_not_stop_receiving(tracked):
@@ -2167,6 +2218,64 @@ def test_input_survives_disconnect_and_keeps_order(tracked):
         deaf.listen()
         _until(lambda: len(deaf.heard()) >= len(sent), seconds=20, what="程式收到全部輸入")
     assert deaf.heard() == sent
+
+
+def test_plain_input_survives_disconnect_and_keeps_order(tracked, monkeypatch):
+    """一般分頁也一樣：sidecar 收下的，斷線、重連之後照原順序全部送到，中文不會被切壞。"""
+    deaf = tracked.deaf(is_tracked=False)
+    io, received = deaf.session._io, []
+    real_put = io.put
+    monkeypatch.setattr(io, "put", lambda data: (real_put(data), received.append(data)))
+    rounds = [[f"第{i}段中文".encode() * 500 for i in range(4)], ["斷線後".encode(), b"b" * 3000, "尾".encode()]]
+    sent = [chunk for batch in rounds for chunk in batch]
+    with tracked.serve() as client:
+        for batch in rounds:
+            before = len(received)
+            with tracked.connect(client, deaf.id, wait_detached=False) as ws:
+                for chunk in batch:
+                    ws.send_bytes(chunk)
+                _until(lambda: len(received) == before + len(batch), what="sidecar 收下")
+        assert received == sent and deaf.heard() == b""
+        deaf.listen()
+        _until(lambda: len(deaf.heard()) >= len(b"".join(sent)), what="程式收到全部輸入")
+        assert deaf.heard() == b"".join(sent)
+
+
+def test_every_connection_hears_the_end_after_the_close_is_recorded(tracked, monkeypatch):
+    """兩條連線同時發現程式結束：活動恰好記一次，而且都在記完之後才送 4001。"""
+    talker = tracked.plain(tracked.script("talker", _TALKER))
+    sid, seen = talker.session_id, []
+    real_close = sr.WebSocket.close
+
+    async def close(self, code: int = 1000, reason=None) -> None:
+        seen.append((code, tracked.events(sid)))
+        await real_close(self, code, reason)
+    monkeypatch.setattr(sr.WebSocket, "close", close)
+    with tracked.serve() as client:
+        with tracked.connect(client, sid, wait_detached=False) as one, \
+                tracked.connect(client, sid, wait_detached=False) as two:
+            one.send_bytes(b"quit\n")
+            for ws in (one, two):
+                assert _within(6, _collect_until_close, ws, 5.0)[1] is not None
+    assert seen == [(4001, ["open", "close"])] * 2
+
+
+@pytest.mark.parametrize("round_", range(5))
+def test_natural_end_and_delete_together_close_once(tracked, monkeypatch, round_):
+    talker = tracked.plain(tracked.script("talker", _TALKER))
+    sid, pid, closes, callbacks = talker.session_id, talker.pty.pid, [], []
+    real_close, real_callback = talker.pty.close, tracked.bridge.on_close
+    monkeypatch.setattr(talker.pty, "close", lambda force=True: (closes.append(force), real_close(force)))
+    monkeypatch.setattr(tracked.bridge, "on_close", lambda s: (callbacks.append(s.session_id), real_callback(s)))
+    with tracked.serve() as client, tracked.connect(client, sid, wait_detached=False) as ws:
+        ws.send_bytes(b"quit\n")
+        time.sleep(0.02 * round_)              # 讓兩邊的先後每輪不同
+        assert _within(4, client.delete, f"/api/sessions/{sid}").status_code == 200
+        assert _within(6, _collect_until_close, ws, 5.0)[1] is not None
+        _until(lambda: tracked.events(sid) == ["open", "close"], what="記下結束")
+    assert (closes, callbacks, tracked.events(sid)) == ([True], [sid], ["open", "close"])
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
 
 
 def test_input_never_crosses_sessions_or_connections(tracked):

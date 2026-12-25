@@ -7,6 +7,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
+import queue
 import select
 import signal
 import threading
@@ -17,7 +18,7 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from typing import Callable
 
-from ptyprocess import PtyProcess
+from ptyprocess import PtyProcess, PtyProcessError
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +27,10 @@ logger = logging.getLogger(__name__)
 # 不等的話它會被放回 registry、usage span 不收尾，一直到 app 關閉才清（票 10）。
 _CLOSE_GRACE_SECONDS = 2.0
 _CLOSE_POLL_SECONDS = 0.05
+# 等可寫、或寫入出錯後再試，每次最多等多久；也是分頁關閉後寫入執行緒最晚離開的時間。
+_WRITE_WAIT_SECONDS = 0.2
+# 一般分頁讀到結尾或出錯時歇一下：這時等待會立刻返回，不歇的話讀取迴圈會空轉。
+_IDLE_SECONDS = 0.05
 
 # ---- 以下只用在調度建立的 session（tracked）----
 # 關閉的步驟：先請它自己結束，不聽再強制。
@@ -35,7 +40,6 @@ _TRACKED_POLL_SECONDS = 0.02
 # 每次讀最多拿著讀取權多久；關閉流程等讀取權的時間要比它長，才等得到目前的讀取者放手。
 _READ_HOLD_SECONDS = 0.2
 _READ_RIGHT_WAIT_SECONDS = 0.5
-_WRITE_WAIT_SECONDS = 0.2
 # 每輪排空的上限：程序不停輸出時也要能回去查存活、看期限。
 _DRAIN_SLICE_SECONDS = 0.02
 _READ_CHUNK = 65536
@@ -47,6 +51,108 @@ _CREATE_FAILED_REAP_SECONDS = 2.0
 # ② 前端斷線會自動重連（1、2、4、8、8 秒，共約 23 秒）。連回來會重畫，但不補模式設定：斷線期間丟掉的
 #    輸出若含模式設定，就補不回來。超過之後前端把分頁標成結束，重新掛上時會補「貼上帶標記」再重畫。
 _UNATTENDED_SECONDS = 60.0
+
+
+def _wait_ready(fd: int, for_write: bool, timeout: float) -> bool:
+    """等到可以讀（寫）；True 只表示值得試一次，編號可能已經換人，呼叫端要在鎖內重看退休旗標。"""
+    try:
+        return any(select.select([] if for_write else [fd], [fd] if for_write else [], [], timeout))
+    except ValueError:       # select 不收 1024 以上的編號
+        if hasattr(select, "poll"):
+            poller = select.poll()
+            poller.register(fd, select.POLLOUT if for_write else select.POLLIN)
+            events = poller.poll(timeout * 1000)     # 毫秒
+            if not any(event & select.POLLNVAL for _, event in events):
+                return bool(events)
+    except OSError:          # 剛被關掉
+        pass
+    time.sleep(_IDLE_SECONDS)    # 沒有辦法等：只保證會繼續，不保證速度
+    return True
+
+
+class _PlainIo:
+    """一般分頁（不是調度建立的）終端機的讀寫，加上一條專屬的寫入執行緒。
+
+    程式不讀輸入時，寫入會一直等；在事件迴圈裡等會卡住整個 sidecar。所以輸入只管放進佇列，由執行緒寫。
+
+    - 不經過 ptyprocess 的 read／write：它們的緩衝物件有鎖，卡住的讀寫會讓關閉也卡住；讀到結尾
+      還會讓之後的 `isalive()` 變成會等待。終端機設成非阻塞，也不能再用有緩衝的物件（沒資料會被當成結尾）。
+    - 每次真正的讀寫都在短鎖內、先看退休旗標。關閉之前先退休，之後沒有人再碰這個編號，
+      編號給了別的分頁也不會讀錯、寫錯。鎖內不等待，所以事件迴圈也能拿。
+    - 旗標不清除，關不掉而被放回登記的也一樣：那時終端機已經關了，編號卻還是舊的。
+    - 執行緒只拿這個物件，不拿 `Session` 或程式物件，也不查存活：第一次沒關成的要靠程式物件釋放時
+      再關一次，多一個人拿著會延後它；多一個人回收，送訊號時就可能撞上。
+    - 佇列不設上限，理由同 `_TrackedInput`。分頁關閉時還沒寫的會丟掉。
+    """
+
+    def __init__(self, session_id: str) -> None:
+        self._session_id = session_id
+        self._fd = -1
+        self._lock = threading.Lock()
+        self._is_retired = False
+        self._inbox: queue.SimpleQueue[bytes | None] = queue.SimpleQueue()    # None＝結束記號
+        self._nudge = threading.Event()      # 有新輸入或退休：不必等滿就再試
+        threading.Thread(target=self._write_out, name=f"session-input-{session_id}", daemon=True).start()
+
+    def open(self, fd: int) -> None:
+        os.set_blocking(fd, False)
+        self._fd = fd
+
+    def retire(self) -> None:
+        """之後不再讀寫。不等正在讀寫的人離開，關閉的時間才不會變長。"""
+        with self._lock:
+            self._is_retired = True
+            self._inbox.put(None)
+            self._nudge.set()
+
+    def put(self, data: bytes) -> None:
+        with self._lock:         # 和退休互斥：結束記號後面不能再有東西
+            if not self._is_retired:
+                self._inbox.put(data)
+                self._nudge.set()
+
+    def read(self, size: int, timeout: float) -> bytes:
+        if not self._is_retired and not _wait_ready(self._fd, False, timeout):
+            return b""
+        data = b""
+        with self._lock:
+            if not self._is_retired:
+                try:
+                    data = os.read(self._fd, size)
+                except BlockingIOError:      # 說可讀之後，程式把輸出清掉了
+                    return b""
+                except OSError:
+                    pass
+        if not data:
+            time.sleep(_IDLE_SECONDS)
+        return data
+
+    def _write_out(self) -> None:
+        while (data := self._inbox.get()) is not None:
+            try:
+                self._write(data)
+            except Exception:    # 執行緒一停，後面的輸入就沒有人寫。這一筆不重送，可能已經寫了一部分
+                logger.exception("session %s 的輸入沒有寫進去", self._session_id)
+
+    def _write(self, data: bytes) -> None:
+        """寫到完或退休為止。出錯也留著再試：程式可能只是暫時關掉自己的終端機。"""
+        rest = memoryview(data)
+        while rest:
+            with self._lock:
+                if self._is_retired:
+                    return
+                self._nudge.clear()      # 和放入輸入同一把鎖：清掉之後才放進來的一定叫得醒
+                try:
+                    rest = rest[os.write(self._fd, rest):]
+                    continue
+                except BlockingIOError:
+                    is_full = True
+                except OSError:
+                    is_full = False
+            if is_full:
+                _wait_ready(self._fd, True, _WRITE_WAIT_SECONDS)
+            else:
+                self._nudge.wait(_WRITE_WAIT_SECONDS)
 
 
 class _TrackedPty(PtyProcess):
@@ -334,7 +440,7 @@ def _spawn_tracked(control: _TrackedControl, command: list[str], cwd: str, env: 
 
 @dataclass
 class Session:
-    """一個終端機 session。三個方法只給 tracked 用。"""
+    """一個終端機 session。三個方法只給 tracked 用。`_control` 只有 tracked 有，`_io` 只有其他的有。"""
 
     session_id: str
     pty: PtyProcess
@@ -342,6 +448,7 @@ class Session:
     account: str = ""
     tracked: bool = False
     _control: _TrackedControl | None = field(default=None, repr=False, compare=False)
+    _io: _PlainIo | None = field(default=None, repr=False, compare=False)
 
     def alive(self) -> bool:
         """作業系統是否還沒回報這個程序結束。不等待。
@@ -400,13 +507,26 @@ class PtyBridge:
         if tracked:
             return self._create_tracked(
                 command, cwd, env, session_id or uuid.uuid4().hex, project_path, account)
-        pty = PtyProcess.spawn(command, cwd=cwd, env=env)
         session_id = session_id or uuid.uuid4().hex
+        pty = None
+        io = _PlainIo(session_id)     # 開執行緒是唯一可能要等的一步，等的時候還不能有程式
+        try:
+            pty = PtyProcess.spawn(command, cwd=cwd, env=env)
+            io.open(pty.fd)
+        except BaseException:
+            io.retire()
+            if pty is not None:
+                try:
+                    pty.close(force=True)
+                except Exception:
+                    logger.exception("session %s 建立失敗後沒有收乾淨", session_id)
+            raise
         session = Session(
             session_id=session_id,
             pty=pty,
             project_path=project_path,
             account=account,
+            _io=io,
         )
         with self._lock:
             self.sessions[session_id] = session
@@ -508,24 +628,22 @@ class PtyBridge:
             return set(self.sessions)
 
     def write(self, session_id: str, data: bytes) -> None:
+        """一般分頁只放進佇列、立刻返回；tracked 會等到寫完，不能在事件迴圈裡呼叫。"""
         session = self._get(session_id)
         if session is None:
             return
         if session.tracked:
             session._control.write_all(data)
-            return
-        try:
-            session.pty.write(data)
-        except (OSError, EOFError):
-            pass
+        else:
+            session._io.put(data)
 
     def read_nonblocking(
         self, session_id: str, size: int = 65536, poll_timeout: float = 0.2
     ) -> bytes:
-        """讀取現有輸出：先用 select 等最多 poll_timeout 秒。
+        """讀取現有輸出：先等最多 poll_timeout 秒。
 
         回 b"" 可能是「暫無資料」或「已結束」——呼叫端須另以 is_alive() 區分。
-        select 的時間上限讓跑在 executor thread 的此呼叫能定期返回被回收，
+        等待的時間上限讓跑在 executor thread 的此呼叫能定期返回被回收，
         避免 blocking read 卡死 thread（Py3.14 asyncio executor 關閉時 join 等待）。
         """
         session = self._get(session_id)
@@ -533,13 +651,7 @@ class PtyBridge:
             return b""
         if session.tracked:
             return session._control.read_for_viewer(size, poll_timeout)
-        try:
-            rlist, _, _ = select.select([session.pty.fd], [], [], poll_timeout)
-            if not rlist:
-                return b""
-            return session.pty.read(size)
-        except (EOFError, OSError):
-            return b""
+        return session._io.read(size, poll_timeout)
 
     def setwinsize(self, session_id: str, rows: int, cols: int, *, if_version: int | None = None) -> int | None:
         """tracked 回大小的版本，`if_version` 也只對它有用（見 `_TrackedControl.resize`）；其他一律回 None。"""
@@ -561,8 +673,17 @@ class PtyBridge:
             return session.alive()
         try:
             return session.pty.isalive()
+        except PtyProcessError as e:
+            # 別的執行緒剛把它回收＝已結束；其他的（程序被暫停）還在
+            return not isinstance(e.__context__, ChildProcessError)
         except (OSError, ValueError):
             return False
+
+    @staticmethod
+    def _close_plain(session: Session) -> None:
+        if session._io is not None:
+            session._io.retire()      # 一定在關終端機之前：關了之後編號隨時可能給別的分頁
+        session.pty.close(force=True)
 
     def close_session(self, session_id: str) -> bool:
         """True＝已不在（含本來就沒有）；False＝還沒確認結束，保留原狀、可以再關。"""
@@ -577,7 +698,7 @@ class PtyBridge:
         try:
             # close() 關閉 PTY master fd 並終止子進程；只用 terminate() 不關 fd，
             # 會每 session 洩漏一個 fd 直到 EMFILE（Codex 對抗式審查 HIGH）。
-            session.pty.close(force=True)
+            self._close_plain(session)
         except Exception as e:
             # 清理階段 best-effort：進程可能已自行結束，記錄但不中斷關閉流程
             logger.debug("close session %s failed: %s", session_id, e)
@@ -691,7 +812,7 @@ class PtyBridge:
                 except Exception as e:
                     logger.debug("on_close callback failed for %s: %s", session.session_id, e)
             try:
-                session.pty.close(force=True)
+                self._close_plain(session)
             except Exception as e:
                 logger.debug("close_all: session %s failed: %s", session.session_id, e)
         self._kill_all_tracked(tracked)

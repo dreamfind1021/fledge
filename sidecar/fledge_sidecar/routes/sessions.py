@@ -88,7 +88,7 @@ registry.close_session = lambda session_id: _bridge.close_session(session_id)
 
 
 class _TrackedInput:
-    """調度 session 還沒寫進終端機的輸入，依 session 分開排隊。
+    """調度 session 還沒寫進終端機的輸入，依 session 分開排隊。一般分頁的在 `pty_bridge._PlainIo`。
 
     程式不讀輸入時，寫入會一直等；在事件迴圈裡等會卡住整個 sidecar，在接收迴圈裡等會收不到
     「恢復讀取」而互等。所以接收迴圈只管放進來，由寫入執行緒一筆一筆寫。
@@ -618,7 +618,7 @@ async def _stream_session(websocket: WebSocket, session_id: str) -> None:
             if data is not None and is_tracked:
                 _tracked_input.put(session_id, data)
             elif data is not None:
-                _bridge.write(session_id, data)
+                _bridge.write(session_id, data)      # 一般分頁只放進佇列，不會卡住事件迴圈
 
     pump_task = asyncio.create_task(pump_pty_to_ws())
     recv_task = asyncio.create_task(pump_ws_to_pty())
