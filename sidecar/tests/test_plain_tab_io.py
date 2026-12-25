@@ -725,10 +725,12 @@ class _Spawns:
 
 
 class _WriterStarts:
-    """接管「開寫入執行緒」那一步。`stuck` 的停住到放行；`broken` 的每次都失敗。用分頁 id 指定。"""
+    """接管「開寫入執行緒」那一步。`stuck` 的停住到放行；`broken` 的每次都失敗。用分頁 id 指定。
+    `began` 是真的開成的執行緒。"""
 
     def __init__(self, monkeypatch):
         self.stuck, self.broken, self.tries, self.go = set(), set(), [], threading.Event()
+        self.began: list[threading.Thread] = []
         real, prefix = threading.Thread.start, "session-input-"
 
         def start(thread):
@@ -739,7 +741,9 @@ class _WriterStarts:
                     self.go.wait(20)
                 if sid in self.broken:
                     raise RuntimeError("can't start new thread")
-            return real(thread)
+            real(thread)
+            if thread.name.startswith(prefix):
+                self.began.append(thread)
         monkeypatch.setattr(threading.Thread, "start", start)
 
 
@@ -778,15 +782,20 @@ def test_opening_a_tab_never_waits_for_a_thread(starts, tab):
 def test_tab_closed_before_its_writer_exists(starts, rig, tab, how):  # noqa: F811
     starts.stuck.add("late")
     late = tab("exit" if how == "ends_itself" else "deaf", session_id="late")
-    late.send(b"never")
+    late.send(b"never").join(2)
+    assert late.session._io._inbox.qsize() == 1
     _until(lambda: starts.tries == ["late"], what="正在開它的執行緒")
     if how == "ends_itself":
         late.mark("go")
         _until(lambda: not late.bridge.is_alive(late.id), what="發現程式結束")
     _within(2, late.bridge.close_all if how == "close_all" else late.close)
     assert _gone(late.pid) and rig.closed == ["late"]
+    assert starts.began == []
     starts.go.set()
-    _until(lambda: not _writers(), 2, "後來才開的執行緒自己離開")
+    # 要先等它真的開了：只看「沒有寫入執行緒」的話，還沒開也會成立
+    _until(lambda: starts.began, what="後來才開的執行緒真的開了")
+    starts.began[0].join(2)
+    assert not starts.began[0].is_alive(), "後來才開的執行緒沒有離開"
 
 
 def test_tab_whose_writer_keeps_failing_does_not_block_others(starts, tab, caplog):
