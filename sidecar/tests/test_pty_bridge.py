@@ -1805,8 +1805,8 @@ def test_untracked_session_behaviour_unchanged(monkeypatch):
     # 建構時就不建立任何鎖或狀態：除了原本四個欄位，只多這三個
     assert vars(session) == {"session_id": "s", "pty": pty, "project_path": "", "account": "",
                              "tracked": False, "_control": None, "_io": None}
-    session._io = _PlainIo("s")
-    session._io.open(fd.fileno())
+    session._io = _PlainIo("s", fd.fileno())
+    session._io.start()
     session._control = _Forbidden()  # type: ignore[assignment]
     session.alive = no_alive  # type: ignore[attr-defined,method-assign]
     bridge.sessions["s"] = session

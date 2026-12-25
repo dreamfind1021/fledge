@@ -1566,7 +1566,7 @@ def test_plain_start_failure_never_touches_bridge_lock(tracked, monkeypatch):
 
 @pytest.mark.parametrize("broken", ["writer_thread", "set_blocking"])
 def test_plain_tab_that_cannot_be_prepared_is_an_error_with_its_activity_closed(tracked, monkeypatch, broken):
-    """開寫入執行緒、設非阻塞失敗，都和開不起終端機程序走同一條路：500、活動補記結束、不留登記。"""
+    """開寫入執行緒、設非阻塞失敗，前端看到的都和開不起終端機程序一樣：500、活動恰好補記一次結束、不留登記。"""
     real_start, hits = threading.Thread.start, []
 
     def start(self) -> None:
@@ -2158,7 +2158,7 @@ def test_blocked_write_does_not_stall_others(tracked, monkeypatch, probe, is_tra
         with client.websocket_connect(f"/ws/{plain}") as other, \
                 tracked.connect(client, deaf.id, wait_detached=False) as ws:
             ws.send_bytes(_WEDGE)
-            time.sleep(0.2)                         # 讓它真的卡進寫入
+            _until(lambda: not select.select([], [deaf.session.pty.fd], [], 0)[1], what="寫入塞住")
             if probe == "health":
                 assert _within(2, client.get, "/api/health").status_code == 200
             elif probe == "other_tab":
@@ -2262,18 +2262,29 @@ def test_every_connection_hears_the_end_after_the_close_is_recorded(tracked, mon
 
 @pytest.mark.parametrize("round_", range(5))
 def test_natural_end_and_delete_together_close_once(tracked, monkeypatch, round_):
+    """程式自己結束的收尾與使用者關分頁同時走到關閉；接下來誰先是真的競爭，所以跑幾輪。"""
     talker = tracked.plain(tracked.script("talker", _TALKER))
     sid, pid, closes, callbacks = talker.session_id, talker.pty.pid, [], []
-    real_close, real_callback = talker.pty.close, tracked.bridge.on_close
+    both, deleting = threading.Barrier(2), threading.Event()
+    real_close, real_callback, real_session = talker.pty.close, tracked.bridge.on_close, tracked.bridge.close_session
+
+    def close_session(session_id: str) -> bool:
+        deleting.set()
+        both.wait(5)
+        return real_session(session_id)
     monkeypatch.setattr(talker.pty, "close", lambda force=True: (closes.append(force), real_close(force)))
     monkeypatch.setattr(tracked.bridge, "on_close", lambda s: (callbacks.append(s.session_id), real_callback(s)))
     with tracked.serve() as client, tracked.connect(client, sid, wait_detached=False) as ws:
-        ws.send_bytes(b"quit\n")
-        time.sleep(0.02 * round_)              # 讓兩邊的先後每輪不同
-        assert _within(4, client.delete, f"/api/sessions/{sid}").status_code == 200
-        assert _within(6, _collect_until_close, ws, 5.0)[1] is not None
+        with monkeypatch.context() as m:
+            m.setattr(tracked.bridge, "close_session", close_session)
+            delete = _Background(client.delete, f"/api/sessions/{sid}")
+            assert deleting.wait(5)
+            ws.send_bytes(b"quit\n")
+            assert delete.result(6).status_code == 200
+            assert _within(6, _collect_until_close, ws, 5.0)[1] is not None
         _until(lambda: tracked.events(sid) == ["open", "close"], what="記下結束")
     assert (closes, callbacks, tracked.events(sid)) == ([True], [sid], ["open", "close"])
+    assert not both.broken
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
 

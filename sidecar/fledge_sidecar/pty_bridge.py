@@ -27,8 +27,11 @@ logger = logging.getLogger(__name__)
 # 不等的話它會被放回 registry、usage span 不收尾，一直到 app 關閉才清（票 10）。
 _CLOSE_GRACE_SECONDS = 2.0
 _CLOSE_POLL_SECONDS = 0.05
-# 等可寫、或寫入出錯後再試，每次最多等多久；也是分頁關閉後寫入執行緒最晚離開的時間。
+# 等可寫、或寫入出錯後再試，每次最多等多久。
 _WRITE_WAIT_SECONDS = 0.2
+# 一般分頁每次最多寫這麼多。非阻塞只保證不等空位：整行模式沒有換行時，核心會把整筆逐字處理完才返回
+# （實測 1 MB 約 20 毫秒），這段時間關分頁要等它。4 KB 約 0.1 毫秒；raw 模式一次本來就只收 1 KB 左右。
+_WRITE_CHUNK = 4096
 # 一般分頁讀到結尾或出錯時歇一下：這時等待會立刻返回，不歇的話讀取迴圈會空轉。
 _IDLE_SECONDS = 0.05
 
@@ -56,15 +59,16 @@ _UNATTENDED_SECONDS = 60.0
 def _wait_ready(fd: int, for_write: bool, timeout: float) -> bool:
     """等到可以讀（寫）；True 只表示值得試一次，編號可能已經換人，呼叫端要在鎖內重看退休旗標。"""
     try:
-        return any(select.select([] if for_write else [fd], [fd] if for_write else [], [], timeout))
-    except ValueError:       # select 不收 1024 以上的編號
-        if hasattr(select, "poll"):
-            poller = select.poll()
-            poller.register(fd, select.POLLOUT if for_write else select.POLLIN)
-            events = poller.poll(timeout * 1000)     # 毫秒
-            if not any(event & select.POLLNVAL for _, event in events):
-                return bool(events)
-    except OSError:          # 剛被關掉
+        try:
+            return any(select.select([] if for_write else [fd], [fd] if for_write else [], [], timeout))
+        except ValueError:       # select 不收 1024 以上的編號
+            if hasattr(select, "poll"):
+                poller = select.poll()
+                poller.register(fd, select.POLLOUT if for_write else select.POLLIN)
+                events = poller.poll(timeout * 1000)     # 毫秒
+                if not any(event & select.POLLNVAL for _, event in events):
+                    return bool(events)
+    except OSError:              # 剛被關掉，或 poll 暫時要不到資源
         pass
     time.sleep(_IDLE_SECONDS)    # 沒有辦法等：只保證會繼續，不保證速度
     return True
@@ -77,36 +81,39 @@ class _PlainIo:
 
     - 不經過 ptyprocess 的 read／write：它們的緩衝物件有鎖，卡住的讀寫會讓關閉也卡住；讀到結尾
       還會讓之後的 `isalive()` 變成會等待。終端機設成非阻塞，也不能再用有緩衝的物件（沒資料會被當成結尾）。
-    - 每次真正的讀寫都在短鎖內、先看退休旗標。關閉之前先退休，之後沒有人再碰這個編號，
-      編號給了別的分頁也不會讀錯、寫錯。鎖內不等待，所以事件迴圈也能拿。
+    - 每次真正的讀寫都在 `_lock` 內、先看退休旗標。關閉之前先退休，之後沒有人再碰這個編號，
+      編號給了別的分頁也不會讀錯、寫錯。鎖內不等待，但一次寫入仍要一點時間。
+    - 放入輸入用另一把鎖，事件迴圈才不必和寫入搶：長輸入分很多次寫，放開鎖馬上又拿，
+      Python 3.12 的鎖會讓等著的人一直搶不到（實測和一次寫完一樣久）。
     - 旗標不清除，關不掉而被放回登記的也一樣：那時終端機已經關了，編號卻還是舊的。
     - 執行緒只拿這個物件，不拿 `Session` 或程式物件，也不查存活：第一次沒關成的要靠程式物件釋放時
       再關一次，多一個人拿著會延後它；多一個人回收，送訊號時就可能撞上。
     - 佇列不設上限，理由同 `_TrackedInput`。分頁關閉時還沒寫的會丟掉。
     """
 
-    def __init__(self, session_id: str) -> None:
-        self._session_id = session_id
-        self._fd = -1
+    def __init__(self, session_id: str, fd: int) -> None:
+        os.set_blocking(fd, False)
+        self._session_id, self._fd = session_id, fd
         self._lock = threading.Lock()
         self._is_retired = False
+        self._inbox_lock = threading.Lock()
         self._inbox: queue.SimpleQueue[bytes | None] = queue.SimpleQueue()    # None＝結束記號
         self._nudge = threading.Event()      # 有新輸入或退休：不必等滿就再試
-        threading.Thread(target=self._write_out, name=f"session-input-{session_id}", daemon=True).start()
 
-    def open(self, fd: int) -> None:
-        os.set_blocking(fd, False)
-        self._fd = fd
+    def start(self) -> None:
+        threading.Thread(target=self._write_out, name=f"session-input-{self._session_id}", daemon=True).start()
 
     def retire(self) -> None:
-        """之後不再讀寫。不等正在讀寫的人離開，關閉的時間才不會變長。"""
-        with self._lock:
-            self._is_retired = True
+        """返回之後不再有人讀寫。只等正在進行的那一次系統呼叫，不等讀寫的人離開。"""
+        self._is_retired = True      # 在鎖外先設：長輸入寫到一半的，寫完這一小段就停
+        with self._inbox_lock:
             self._inbox.put(None)
-            self._nudge.set()
+        self._nudge.set()
+        with self._lock:
+            pass
 
     def put(self, data: bytes) -> None:
-        with self._lock:         # 和退休互斥：結束記號後面不能再有東西
+        with self._inbox_lock:       # 和退休互斥：結束記號後面不能再有東西
             if not self._is_retired:
                 self._inbox.put(data)
                 self._nudge.set()
@@ -128,22 +135,23 @@ class _PlainIo:
         return data
 
     def _write_out(self) -> None:
-        while (data := self._inbox.get()) is not None:
+        while (data := self._inbox.get()) is not None and not self._is_retired:
             try:
                 self._write(data)
             except Exception:    # 執行緒一停，後面的輸入就沒有人寫。這一筆不重送，可能已經寫了一部分
                 logger.exception("session %s 的輸入沒有寫進去", self._session_id)
+            del data             # 等下一筆的時候不要還留著這一筆
 
     def _write(self, data: bytes) -> None:
         """寫到完或退休為止。出錯也留著再試：程式可能只是暫時關掉自己的終端機。"""
         rest = memoryview(data)
         while rest:
             with self._lock:
+                self._nudge.clear()      # 要在看旗標與試著寫之前：之後才來的一定叫得醒
                 if self._is_retired:
                     return
-                self._nudge.clear()      # 和放入輸入同一把鎖：清掉之後才放進來的一定叫得醒
                 try:
-                    rest = rest[os.write(self._fd, rest):]
+                    rest = rest[os.write(self._fd, rest[:_WRITE_CHUNK]):]
                     continue
                 except BlockingIOError:
                     is_full = True
@@ -508,18 +516,14 @@ class PtyBridge:
             return self._create_tracked(
                 command, cwd, env, session_id or uuid.uuid4().hex, project_path, account)
         session_id = session_id or uuid.uuid4().hex
-        pty = None
-        io = _PlainIo(session_id)     # 開執行緒是唯一可能要等的一步，等的時候還不能有程式
+        pty = PtyProcess.spawn(command, cwd=cwd, env=env)
         try:
-            pty = PtyProcess.spawn(command, cwd=cwd, env=env)
-            io.open(pty.fd)
-        except BaseException:
-            io.retire()
-            if pty is not None:
-                try:
-                    pty.close(force=True)
-                except Exception:
-                    logger.exception("session %s 建立失敗後沒有收乾淨", session_id)
+            io = _PlainIo(session_id, pty.fd)
+        except BaseException:        # 還沒登記，沒有別人會收
+            try:
+                pty.close(force=True)
+            except Exception:
+                logger.exception("session %s 建立失敗後沒有收乾淨", session_id)
             raise
         session = Session(
             session_id=session_id,
@@ -529,7 +533,18 @@ class PtyBridge:
             _io=io,
         )
         with self._lock:
+            replaced = self.sessions.get(session_id)
             self.sessions[session_id] = session
+        if replaced is not None and replaced._io is not None:
+            replaced._io.retire()    # 它沒有人會來關了：程式物件釋放時編號會空出來，不能還有人在寫
+        try:
+            # 登記之後才開：這一步可能要等，等的時候 close_all 要找得到這個程式。先退休的話，開了就會離開
+            io.start()
+        except BaseException:
+            # 移出登記的那一方才關，close_all 已經取走就不碰。關不掉會放回登記，等關閉 app 時再收
+            if self._get(session_id) is session:
+                self.close_session(session_id)
+            raise
         return session
 
     def _create_tracked(
