@@ -1564,31 +1564,49 @@ def test_plain_start_failure_never_touches_bridge_lock(tracked, monkeypatch):
     assert tracked.events("s1") == ["open", "close"]
 
 
-@pytest.mark.parametrize("broken", ["writer_thread", "set_blocking"])
-def test_plain_tab_that_cannot_be_prepared_is_an_error_with_its_activity_closed(tracked, monkeypatch, broken):
-    """開寫入執行緒、設非阻塞失敗，前端看到的都和開不起終端機程序一樣：500、活動恰好補記一次結束、不留登記。"""
-    real_start, hits = threading.Thread.start, []
+def test_plain_tab_that_cannot_be_prepared_is_an_error_with_its_activity_closed(tracked, monkeypatch):
+    """設非阻塞失敗，前端看到的和開不起終端機程序一樣：500、活動恰好補記一次結束、不留登記。"""
+    hits = []
+
+    def set_blocking(fd: int, _blocking: bool) -> None:
+        hits.append(fd)
+        raise OSError("人工注入")
+    monkeypatch.setenv("FLEDGE_TEST_COMMAND", "cat")
+    with tracked.serve() as client:
+        with monkeypatch.context() as m:
+            m.setattr(os, "set_blocking", set_blocking)
+            resp = client.post("/api/sessions", json={"path": str(tracked.tmp_path), "account": "work"})
+        # 要在這裡看：離開 serve 時會把還留著的都收掉
+        assert resp.status_code == 500 and len(hits) == 1
+        assert tracked.bridge.live_ids() == set()
+        rows = [json.loads(line) for line in tracked.activity.read_text(encoding="utf-8").splitlines()]
+        assert [row["event"] for row in rows] == ["open", "close"] and rows[0]["session"] == rows[1]["session"]
+
+
+def test_plain_tab_opens_even_when_no_thread_can_be_started_for_it(tracked, monkeypatch):
+    """寫入執行緒一時開不起來：分頁照常開、活動照常記，打的字先排著，開得起來就送到。"""
+    real_start, tries, is_broken = threading.Thread.start, [], True
 
     def start(self) -> None:
         if self.name.startswith("session-input"):
-            hits.append(broken)
-            raise RuntimeError("can't start new thread")
+            tries.append(self.name)
+            if is_broken:
+                raise RuntimeError("can't start new thread")
         real_start(self)
-
-    def set_blocking(_fd: int, _blocking: bool) -> None:
-        hits.append(broken)
-        raise OSError("人工注入")
-    monkeypatch.setenv("FLEDGE_TEST_COMMAND", "cat")
-    with tracked.serve() as client, monkeypatch.context() as m:
-        if broken == "writer_thread":
-            m.setattr(threading.Thread, "start", start)
-        else:
-            m.setattr(os, "set_blocking", set_blocking)
+    monkeypatch.setenv("FLEDGE_TEST_COMMAND", tracked.script("talker", _TALKER))
+    monkeypatch.setattr(threading.Thread, "start", start)
+    with tracked.serve() as client:
         resp = client.post("/api/sessions", json={"path": str(tracked.tmp_path), "account": "work"})
-        assert resp.status_code == 500 and hits == [broken]
-    assert tracked.bridge.live_ids() == set()
-    [opened, closed] = map(json.loads, tracked.activity.read_text(encoding="utf-8").splitlines())
-    assert (opened["event"], closed["event"]) == ("open", "close") and opened["session"] == closed["session"]
+        assert resp.status_code == 200
+        sid = resp.json()["session_id"]
+        with client.websocket_connect(f"/ws/{sid}") as ws:
+            ws.send_bytes(b"hello\n")
+            _until(lambda: len(tries) >= 2, what="有在再試")
+            assert tracked.bridge.live_ids() == {sid} and tracked.events(sid) == ["open"]
+            is_broken = False
+            _collect(ws, b"got:hello")
+        assert client.delete(f"/api/sessions/{sid}").status_code == 200
+        assert tracked.events(sid) == ["open", "close"]
 
 
 def test_activity_is_closed_exactly_once(tracked, monkeypatch):

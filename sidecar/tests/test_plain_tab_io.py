@@ -12,7 +12,6 @@ import signal
 import sys
 import threading
 import time
-import types
 import weakref
 from pathlib import Path
 
@@ -63,7 +62,7 @@ if mode in ("gone", "reopen"): shut(); mark("closed")
 if mode == "reopen":
     wait("reopen")
     for _ in range(3): os.open(name, os.O_RDWR)
-    tty.setraw(0); mark("open"); hear(float(sys.argv[3])); shut(); mark("shut")
+    tty.setraw(0, termios.TCSANOW); mark("open"); hear(float(sys.argv[3])); shut(); mark("shut")
 time.sleep(60)
 """
 
@@ -156,6 +155,14 @@ def _waiting_on(monkeypatch, tab: _Tab) -> threading.Event:
         return real(fd, *args)
     monkeypatch.setattr(pty_bridge, "_wait_ready", wait_ready)
     return waiting
+
+
+def _heard_by(pty: PtyProcess, where: Path) -> bytes:
+    """這個 `cat >heard` 收到了什麼。先送一個結尾記號、等它出現再看：錯寫進去的一定排在記號前面。"""
+    os.write(pty.fd, b"<end>")
+    heard = where / "heard"
+    _until(lambda: heard.exists() and heard.read_bytes().endswith(b"<end>"), what="收到結尾記號")
+    return heard.read_bytes().removesuffix(b"<end>")
 
 
 def _flush_after_select(monkeypatch, flusher: _Tab) -> list[bool]:
@@ -455,7 +462,7 @@ def test_reused_terminal_number_belongs_to_the_new_tab(tab, monkeypatch, request
             reader.join(2)
             assert box["value"] == b""
         _until(lambda: not _writers(), 2, "寫入執行緒離開")
-        assert old.heard() == b""
+        assert _heard_by(new, old.where) == b""
         assert _within(2, os.read, new.fd, 100) == b"hello"
     finally:
         new.close(force=True)
@@ -478,9 +485,8 @@ def test_put_back_tab_stays_retired(tab, monkeypatch):
         _until(lambda: not _writers(), 1, "寫入執行緒離開")
         assert old.session._io._inbox.empty(), "已退休的分頁還在收輸入"
         assert _within(3, old.close) is True
-        time.sleep(0.1)
-        assert old.heard() == b""
-        assert os.read(new.fd, 100) == b"hello"
+        assert _heard_by(new, old.where) == b""
+        assert _within(2, os.read, new.fd, 100) == b"hello"
     finally:
         new.close(force=True)
 
@@ -642,14 +648,18 @@ def test_each_tab_has_its_own_writer_until_it_closes(tab):
         _until(lambda: {t.name for t in _writers()} == names, 1, "只有它的執行緒結束")
 
 
-def test_replaced_tab_stops_writing_before_its_terminal_is_released(tab, rig):  # noqa: F811
+@pytest.mark.parametrize("is_tracked", [False, True], ids=["by_plain", "by_tracked"])
+def test_replaced_tab_stops_writing_before_its_terminal_is_released(tab, rig, is_tracked):  # noqa: F811
     """同一個 id 蓋掉還活著的分頁（正常不會，id 都是新產生的）：舊的沒有人會來關，程式物件一釋放，編號就空出來。
-    它還排著的輸入不能寫進新分頁，也不能寫進拿到那個編號的人。"""
+    它還排著的輸入不能寫進拿到那個編號的人。"""
     old = tab("deaf", session_id="same")
     old.wedge()
     old.send(b"OLD").join(1)
     fd, where = old.fd, old.where
-    new = tab("deaf", session_id="same")
+    new = rig.bridge.create_session(command=["/bin/sh", "-c", "stty raw -echo; echo READY; exec cat"], cwd=str(where),
+                                    env_overrides={}, session_id="same", tracked=is_tracked)
+    rig.sessions.append(new)
+    _read_until(rig.bridge, new, b"READY")
     rig.sessions.remove(old.session)
     old.session = None                        # 最後一份參照：釋放時關掉終端機
     gc.collect()
@@ -657,13 +667,47 @@ def test_replaced_tab_stops_writing_before_its_terminal_is_released(tab, rig):  
     try:
         assert third.fd == fd, "編號沒有被重用，這條測不到東西"
         assert pty_bridge._wait_ready(third.fd, False, 5)
-        _until(lambda: [t.name for t in _writers()] == ["session-input-same"], 2, "舊的寫入執行緒離開")
-        new.mark("listen")
-        new.send(b"NEW")
-        _until(lambda: new.heard() == b"NEW", what="新分頁只收到自己的")
-        assert (where / "heard").read_bytes() == b""
+        _until(lambda: len(_writers()) == (0 if is_tracked else 1), 2, "舊的寫入執行緒離開")
+        rig.bridge.write("same", b"NEW")
+        assert _read_until(rig.bridge, new, b"NEW") == b"NEW"
+        assert _heard_by(third, where) == b""
     finally:
         third.close(force=True)
+
+
+def test_writer_keeps_its_own_target_while_the_id_changes_hands(tab, monkeypatch):
+    """舊分頁正要寫、同一個 id 剛好給了新分頁、還沒退休：寫的仍是自己的終端機，不是用 id 找到的那一個。"""
+    old = tab("deaf", session_id="same")
+    old_fd, targets, real_write, real_wait = old.fd, [], os.write, pty_bridge._wait_ready
+    waiting, go, tried = threading.Event(), threading.Event(), threading.Event()
+
+    def wait_ready(fd, for_write, timeout):
+        if for_write and not go.is_set():
+            waiting.set()
+            go.wait(5)
+            return True
+        return real_wait(fd, for_write, timeout)
+
+    def write(fd, data):
+        if go.is_set() and bytes(data[:1]) == b"x":
+            targets.append(fd)
+            tried.set()
+        return real_write(fd, data)
+    monkeypatch.setattr(pty_bridge, "_wait_ready", wait_ready)
+    monkeypatch.setattr(os, "write", write)
+    old.send(_WEDGE)
+    assert waiting.wait(5)
+    real_retire = old.session._io.retire
+
+    def retire():                 # 新分頁已經登記，舊的還沒退休：讓舊的在這時寫
+        go.set()
+        assert tried.wait(5)
+        real_retire()
+    monkeypatch.setattr(old.session._io, "retire", retire)
+    new = tab("deaf", session_id="same")
+    assert new.fd != old_fd and set(targets) == {old_fd}
+    monkeypatch.undo()
+    old.session.pty.close(force=True)          # 登記裡已經沒有它，只能直接關
 
 
 # --- 建立 ---
@@ -680,100 +724,137 @@ class _Spawns:
         monkeypatch.setattr(PtyProcess, "spawn", classmethod(spawn))
 
 
+class _WriterStarts:
+    """接管「開寫入執行緒」那一步。`stuck` 的停住到放行；`broken` 的每次都失敗。用分頁 id 指定。"""
+
+    def __init__(self, monkeypatch):
+        self.stuck, self.broken, self.tries, self.go = set(), set(), [], threading.Event()
+        real, prefix = threading.Thread.start, "session-input-"
+
+        def start(thread):
+            sid = thread.name.removeprefix(prefix)
+            if thread.name.startswith(prefix):
+                self.tries.append(sid)
+                if sid in self.stuck:
+                    self.go.wait(20)
+                if sid in self.broken:
+                    raise RuntimeError("can't start new thread")
+            return real(thread)
+        monkeypatch.setattr(threading.Thread, "start", start)
+
+
 @pytest.fixture
-def no_writer(monkeypatch):
-    """開寫入執行緒那一步：先停住，放行之後失敗。"""
-    real_start = threading.Thread.start
-    gate = types.SimpleNamespace(entered=threading.Event(), go=threading.Event())
+def starts(monkeypatch):
+    starts = _WriterStarts(monkeypatch)
+    yield starts
+    starts.broken.clear()
+    starts.go.set()                     # 常駐的那條是整個程序共用的，不能留著卡住
 
-    def start(self):
-        if self.name.startswith("session-input"):
-            gate.entered.set()
-            gate.go.wait(5)
-            raise RuntimeError("can't start new thread")
-        return real_start(self)
+
+def _hears(tab: _Tab, data: bytes) -> bool:
+    tab.mark("listen")
+    tab.send(data)
+    _until(lambda: tab.heard().endswith(data), what=f"收到 {data!r}")
+    return True
+
+
+def test_opening_a_tab_never_waits_for_a_thread(starts, tab):
+    """開執行緒卡住：建立照樣立刻返回、登記好，輸出看得到；已經開好的分頁照常。新分頁打的字先排著，開好後依序送到。"""
+    running = tab("deaf")
+    assert _hears(running, b"before")
+    starts.stuck.add("late")
+    late = _within(2, lambda: tab("deaf", session_id="late"))
+    assert late.bridge.live_ids() == {running.id, late.id}
+    _within(1, late.bridge.write, late.id, "一".encode())
+    late.bridge.write(late.id, b"two")
+    late.mark("listen")
+    assert _hears(running, b"after")
+    assert late.heard() == b""
+    starts.go.set()
+    _until(lambda: late.heard() == "一two".encode(), what="先排著的依序送到")
+
+
+@pytest.mark.parametrize("how", ["close_session", "close_all", "ends_itself"])
+def test_tab_closed_before_its_writer_exists(starts, rig, tab, how):  # noqa: F811
+    starts.stuck.add("late")
+    late = tab("exit" if how == "ends_itself" else "deaf", session_id="late")
+    late.send(b"never")
+    _until(lambda: starts.tries == ["late"], what="正在開它的執行緒")
+    if how == "ends_itself":
+        late.mark("go")
+        _until(lambda: not late.bridge.is_alive(late.id), what="發現程式結束")
+    _within(2, late.bridge.close_all if how == "close_all" else late.close)
+    assert _gone(late.pid) and rig.closed == ["late"]
+    starts.go.set()
+    _until(lambda: not _writers(), 2, "後來才開的執行緒自己離開")
+
+
+def test_tab_whose_writer_keeps_failing_does_not_block_others(starts, tab, caplog):
+    """一條一直開不起來：後面的分頁照樣輪得到；它自己照常開著、輸入排著，開得起來就送到。"""
+    starts.broken.add("broken")
+    broken = tab("deaf", session_id="broken")
+    broken.mark("listen")
+    broken.bridge.write(broken.id, b"kept")
+    _until(lambda: starts.tries.count("broken") >= 2, what="有在再試")
+    assert _hears(tab("deaf"), b"others")
+    assert _hears(tab("deaf"), b"others too")
+    assert broken.heard() == b"" and broken.bridge.is_alive(broken.id)
+    starts.broken.clear()
+    _until(lambda: broken.heard() == b"kept", what="開起來之後送到")
+    assert "稍後再試" in caplog.text
+
+
+def test_opener_survives_an_error_of_its_own(tab, monkeypatch):
+    """它一停，之後新開的分頁全都打不了字。出錯那一輪拿到的分頁也不能漏掉。"""
+    real, hits = pty_bridge._WriterOpener._is_settled, []
+
+    def is_settled(io):
+        if len(hits) < 2:
+            hits.append(io)
+            raise MemoryError("人工注入")
+        return real(io)
+    monkeypatch.setattr(pty_bridge._WriterOpener, "_is_settled", staticmethod(is_settled))
+    first = tab("deaf")
+    _until(lambda: len(hits) == 2, what="出錯兩次")
+    assert _hears(first, b"first")
+    assert _hears(tab("deaf"), b"next")
+
+
+def test_retry_never_leaves_two_writers(tab, monkeypatch):
+    """執行緒開成了，`start()` 卻在最後出錯：會再試一次，但只能有一條在寫，不然順序會亂。"""
+    real, tries = threading.Thread.start, []
+
+    def start(thread):
+        real(thread)
+        if thread.name.startswith("session-input-"):
+            tries.append(thread)
+            if len(tries) == 1:
+                raise MemoryError("人工注入")
     monkeypatch.setattr(threading.Thread, "start", start)
-    return gate
+    one = tab("deaf")
+    _until(lambda: len(tries) == 2, what="再試一次")
+    _until(lambda: [t.is_alive() for t in tries].count(True) == 1, 2, "多的那條離開")
+    assert _hears(one, b"abc")
 
 
-_IGNORES_HUP = "trap '' HUP; echo >up; while :; do sleep 0.1; done"      # `up` 出現之後才真的不理
-
-
-def _count_closes(monkeypatch) -> list[int]:
-    closes, real = [], PtyProcess.close
-
-    def close(self, force=True):
-        if not self.closed:
-            closes.append(self.pid)
-        return real(self, force)
-    monkeypatch.setattr(PtyProcess, "close", close)
-    return closes
-
-
-def test_tab_is_closed_when_its_writer_cannot_start(rig, monkeypatch, no_writer):  # noqa: F811
-    spawns, closes = _Spawns(monkeypatch), _count_closes(monkeypatch)
-    no_writer.go.set()
-    with pytest.raises(RuntimeError, match="can't start new thread"):
-        rig.start("sleep 60", ready=False, tracked=False)
-    [pty] = spawns.made
-    assert closes == [pty.pid] and _gone(pty.pid) and pty.fd == -1
-    assert rig.bridge.sessions == {} and len(rig.closed) == 1
-
-
-def test_tab_that_cannot_be_closed_either_waits_for_close_all(rig, tmp_path, monkeypatch, no_writer):  # noqa: F811
-    """寫入執行緒開不起來、第一次又關不掉：前端沒有這個分頁，留在登記裡，關閉 Fledge 時才收得到。"""
-    monkeypatch.setattr(pty_bridge, "_CLOSE_GRACE_SECONDS", 0.05)
-    spawns = _Spawns(monkeypatch)
-    with monkeypatch.context() as m:
-        m.setattr(PtyProcess, "terminate", lambda self, force=False: False)
-        creator, box = _spawned_thread(lambda: rig.start(_IGNORES_HUP, ready=False, tracked=False))
-        _until((tmp_path / "up").exists, what="程式開始不理斷線")
-        no_writer.go.set()
-        creator.join(3)
-    assert isinstance(box["error"], RuntimeError)
-    [pty] = spawns.made
-    assert len(rig.bridge.sessions) == 1 and not _gone(pty.pid) and rig.closed == []
-    _within(3, rig.bridge.close_all)
-    assert _gone(pty.pid) and len(rig.closed) == 1
-
-
-@pytest.mark.parametrize("first", ["close_all", "creator"])
-def test_only_one_side_closes_when_the_writer_fails_during_close_all(rig, monkeypatch, no_writer, first):  # noqa: F811
-    spawns, closes, real_close = _Spawns(monkeypatch), _count_closes(monkeypatch), PtyProcess.close
-    closing, go = threading.Event(), threading.Event()
-
-    def slow_close(self, force=True):
-        if not self.closed:
-            closing.set()
-            go.wait(5)
-        return real_close(self, force)
-    monkeypatch.setattr(PtyProcess, "close", slow_close)
-    creator, box = _spawned_thread(lambda: rig.start("sleep 60", ready=False, tracked=False))
-    assert no_writer.entered.wait(5)
-    if first == "close_all":              # 清單取走了、正在關，建立者這時才發現開不起來
-        ender, _ = _spawned_thread(rig.bridge.close_all)
-        assert closing.wait(5)
-        no_writer.go.set()
-        creator.join(2)
-    else:                                 # 建立者先移出登記、正在關，這時關閉 Fledge
-        no_writer.go.set()
-        assert closing.wait(5)
-        ender, _ = _spawned_thread(rig.bridge.close_all)
-        ender.join(2)
-        assert not ender.is_alive(), "已經有人在關，close_all 不必等"
-    go.set()
-    creator.join(3)
-    ender.join(3)
-    [pty] = spawns.made
-    assert isinstance(box["error"], RuntimeError)
-    assert closes == [pty.pid] and _gone(pty.pid)
-    assert rig.bridge.sessions == {} and len(rig.closed) == 1
+def test_opener_gives_up_on_a_closed_tab(starts, tab):
+    starts.broken.add("broken")
+    broken = tab("deaf", session_id="broken")
+    _until(lambda: starts.tries, what="試過")
+    _within(2, broken.close)
+    time.sleep(pty_bridge._WRITE_WAIT_SECONDS * 1.5)      # 最後一輪可能正要開始
+    count = len(starts.tries)
+    time.sleep(pty_bridge._WRITE_WAIT_SECONDS * 3)        # 「不再試」只能看一段時間
+    assert len(starts.tries) == count
 
 
 def test_nothing_is_started_when_the_program_cannot_start(rig):  # noqa: F811
     with pytest.raises(FileNotFoundError):
         rig.start(command=["/沒有這個程式"], ready=False, tracked=False)
     assert rig.bridge.sessions == {} and _writers() == []
+
+
+_IGNORES_HUP = "trap '' HUP; echo >up; while :; do sleep 0.1; done"      # `up` 出現之後才真的不理
 
 
 @pytest.mark.parametrize("close_fails_at", [None, "terminal", "signal", "reap"])
@@ -802,10 +883,18 @@ def test_program_is_closed_when_nonblocking_cannot_be_set(rig, tmp_path, monkeyp
             m.setattr(PtyProcess, "flush", fail_once("terminal", PtyProcess.flush))
         elif close_fails_at == "signal":         # 主控端關了，程式還在
             m.setattr(PtyProcess, "kill", fail_once("signal", PtyProcess.kill))
-        elif close_fails_at == "reap":           # 還沒回收結束狀態
-            m.setattr(PtyProcess, "isalive", fail_once("reap", PtyProcess.isalive))
+        elif close_fails_at == "reap":           # 程式已經結束，拿結束狀態時失敗
+            real_waitpid = os.waitpid
+
+            def waitpid(pid, options):
+                if spawns.made and pid == spawns.made[0].pid and "reap" not in hits:
+                    _until(lambda: "Z" in _children().get(pid, "").split(" ")[0], what="程式結束、等著回收")
+                    hits.append("reap")
+                    raise OSError(errno.EIO, "人工注入：reap")
+                return real_waitpid(pid, options)
+            m.setattr(pp.os, "waitpid", waitpid)
         with pytest.raises(OSError, match="設不了"):
-            rig.start(_IGNORES_HUP, ready=False, tracked=False)
+            rig.start("echo >up; exec sleep 60" if close_fails_at == "reap" else _IGNORES_HUP, ready=False, tracked=False)
         assert hits[1:] == ([close_fails_at, "logged"] if close_fails_at else [])
         assert rig.bridge.sessions == {} and _writers() == []
         pid = spawns.made[0].pid
@@ -818,34 +907,16 @@ def test_program_is_closed_when_nonblocking_cannot_be_set(rig, tmp_path, monkeyp
         os.fstat(hits[0])
 
 
-def test_program_is_registered_before_anything_can_wait(rig, monkeypatch):  # noqa: F811
-    """開執行緒是唯一可能要等的一步：等的時候程式已經在登記裡，關閉 Fledge 找得到；執行緒後來才開，看到退休就離開。"""
-    spawns, real_start, entered, release = _Spawns(monkeypatch), threading.Thread.start, threading.Event(), threading.Event()
-
-    def slow_start(self):
-        if self.name.startswith("session-input"):
-            entered.set()
-            release.wait(5)
-        return real_start(self)
-    monkeypatch.setattr(threading.Thread, "start", slow_start)
-    creator, box = _spawned_thread(lambda: rig.start("sleep 60", ready=False, tracked=False))
-    assert entered.wait(5)
-    [pty] = spawns.made
-    assert [s.pty for s in rig.bridge.sessions.values()] == [pty]
-    rig.bridge.write(next(iter(rig.bridge.sessions)), b"early")          # 還沒有人寫，先排著
-    _within(3, rig.bridge.close_all)
-    assert _gone(pty.pid) and len(rig.closed) == 1
-    release.set()
-    creator.join(5)
-    assert box["value"].pty is pty
-    _until(lambda: not _writers(), 1, "寫入執行緒離開")
-
-
 # --- 關閉 Fledge：流程和以前一樣 ---
 
-def test_first_close_failing_is_still_finished_by_the_released_program(rig, tmp_path, monkeypatch):  # noqa: F811
-    """`close_all` 第一次沒關成的，靠程式物件釋放時再關一次。寫入執行緒不能多抓著它，否則背景服務先結束就留下程式。"""
-    tab = _Tab(rig, tmp_path / "tab", "stubborn")
+@pytest.mark.parametrize("writer", ["running", "still_opening"])
+def test_first_close_failing_is_still_finished_by_the_released_program(rig, tmp_path, monkeypatch, starts, writer):  # noqa: F811
+    """`close_all` 第一次沒關成的，靠程式物件釋放時再關一次。寫入執行緒、還在開它的人都不能多抓著它，
+    否則背景服務先結束就留下程式。"""
+    if writer == "still_opening":
+        starts.stuck.add("tab")
+    tab = _Tab(rig, tmp_path / "tab", "stubborn", session_id="tab")
+    _until(lambda: starts.tries == ["tab"], what="開它的執行緒")
     pid, bridge, real_kill, hits = tab.pid, tab.bridge, PtyProcess.kill, []
 
     def kill(self, sig):

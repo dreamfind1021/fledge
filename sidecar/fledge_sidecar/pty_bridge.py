@@ -99,6 +99,7 @@ class _PlainIo:
         self._inbox_lock = threading.Lock()
         self._inbox: queue.SimpleQueue[bytes | None] = queue.SimpleQueue()    # None＝結束記號
         self._nudge = threading.Event()      # 有新輸入或退休：不必等滿就再試
+        self._only_writer = threading.Lock()     # 第一條寫入執行緒拿走，不還
 
     def start(self) -> None:
         threading.Thread(target=self._write_out, name=f"session-input-{self._session_id}", daemon=True).start()
@@ -135,6 +136,9 @@ class _PlainIo:
         return data
 
     def _write_out(self) -> None:
+        # 「開不起來」可能是開成之後才出錯，重試就多一條；兩條一起寫，順序會亂
+        if not self._only_writer.acquire(blocking=False):
+            return
         while (data := self._inbox.get()) is not None and not self._is_retired:
             try:
                 self._write(data)
@@ -161,6 +165,49 @@ class _PlainIo:
                 _wait_ready(self._fd, True, _WRITE_WAIT_SECONDS)
             else:
                 self._nudge.wait(_WRITE_WAIT_SECONDS)
+
+
+class _WriterOpener:
+    """替一般分頁開寫入執行緒的常駐執行緒，整個程序一條。
+
+    開執行緒可能要等，也可能失敗。放在建立分頁的請求裡，會拖長關閉 app 的時間、讓關閉的清單少一頁，
+    或占住請求的名額；放在這裡，建立分頁就沒有新的步驟要等或會失敗。
+    它卡住或停掉時，只有還沒開好的分頁打不了字（輸入先排著），已經開好的不受影響。
+    """
+
+    def __init__(self) -> None:
+        self._queue: queue.SimpleQueue[_PlainIo] = queue.SimpleQueue()
+        threading.Thread(target=self._run, name="plain-writer-opener", daemon=True).start()
+
+    def open(self, io: _PlainIo) -> None:
+        self._queue.put(io)
+
+    def _run(self) -> None:
+        waiting: list[_PlainIo] = []      # 還沒開成的。每輪全部試一次，一直失敗的不會擋住別的
+        while True:
+            try:
+                with contextlib.suppress(queue.Empty):
+                    waiting.append(self._queue.get(timeout=_WRITE_WAIT_SECONDS if waiting else None))
+                waiting = [io for io in waiting if not self._is_settled(io)]
+            except Exception:      # 這條一停，之後新開的分頁全都打不了字
+                logger.exception("代開寫入執行緒時出錯，稍後再試")
+                time.sleep(_WRITE_WAIT_SECONDS)
+
+    @staticmethod
+    def _is_settled(io: _PlainIo) -> bool:
+        """開好了，或分頁已經退休、不必開。"""
+        if io._is_retired:
+            return True
+        try:
+            io.start()
+            return True
+        except Exception as e:
+            logger.warning("session %s 的寫入執行緒開不起來，稍後再試：%s", io._session_id, e)
+            return False
+
+
+# 載入時就開：那時還沒有分頁，也還沒開始收請求。開不起來就讓 sidecar 起不來，之後也不會有執行緒可用
+_writer_opener = _WriterOpener()
 
 
 class _TrackedPty(PtyProcess):
@@ -532,20 +579,23 @@ class PtyBridge:
             account=account,
             _io=io,
         )
-        with self._lock:
-            replaced = self.sessions.get(session_id)
-            self.sessions[session_id] = session
-        if replaced is not None and replaced._io is not None:
-            replaced._io.retire()    # 它沒有人會來關了：程式物件釋放時編號會空出來，不能還有人在寫
-        try:
-            # 登記之後才開：這一步可能要等，等的時候 close_all 要找得到這個程式。先退休的話，開了就會離開
-            io.start()
-        except BaseException:
-            # 移出登記的那一方才關，close_all 已經取走就不碰。關不掉會放回登記，等關閉 app 時再收
-            if self._get(session_id) is session:
-                self.close_session(session_id)
-            raise
+        self._register(session)
+        _writer_opener.open(io)
         return session
+
+    def _register(self, session: Session) -> bool:
+        """登記；回傳 app 是否已經開始關閉。
+
+        同一個 id 蓋掉還活著的一般分頁時（正常不會，id 都是新產生的）讓它退休：沒有人會來關它了，
+        程式物件釋放時編號會空出來，不能還有人在寫。
+        """
+        with self._lock:
+            replaced = self.sessions.get(session.session_id)
+            self.sessions[session.session_id] = session
+            is_shut_down = self._is_shut_down
+        if replaced is not None and replaced._io is not None:
+            replaced._io.retire()
+        return is_shut_down
 
     def _create_tracked(
         self, command: list[str], cwd: str, env: dict[str, str],
@@ -561,11 +611,8 @@ class PtyBridge:
             session = Session(session_id=session_id, pty=control.pty, project_path=project_path,
                               account=account, tracked=True, _control=control)
             control._unattended_since = time.monotonic()   # 建立得慢也不能先用掉前端掛上的時間
-            with self._lock:
-                # 晚於 close_all 也照常登記：關不掉時才不會失聯
-                self.sessions[session_id] = session
-                is_late = self._is_shut_down
-            if is_late:
+            # 晚於 close_all 也照常登記：關不掉時才不會失聯
+            if self._register(session):
                 # close_all 的清單裡沒有它，不會有別人來關。不先送 SIGHUP 等它：sidecar 正在結束，
                 # 等待期間可能先消失，不理 SIGHUP 的程序就變成孤兒；剛建立的也沒有東西要保存
                 self._close_tracked(session, (_TRACKED_KILL_STEP,))
