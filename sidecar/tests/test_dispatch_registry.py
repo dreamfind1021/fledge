@@ -1413,7 +1413,7 @@ def test_inbox_newness_needs_complete_baseline(rig):
     assert registry.is_new_inbox("i2", None) is False
 
 
-def test_unlisted_requests_give_back_their_numbers(rig):
+def test_vanished_requests_give_back_their_numbers(rig):
     """只看過、沒開工的請求消失之後，預先配的編號要收回，不然記憶體只增不減。"""
     registry, run_id = rig.registry, rig.open_run().run_id
     numbers = {("inbox", "i1"): registry.run_id_for("inbox", "i1"),
@@ -1422,8 +1422,10 @@ def test_unlisted_requests_give_back_their_numbers(rig):
     for i in range(200):
         registry.run_id_for("inbox", f"x{i}")
         registry.ws_for(run_id, f"x{i}")
-        registry.forget_unlisted("inbox", "", frozenset({"i1"}))
-        registry.forget_unlisted("proposal", run_id, frozenset({"p1"}))
+        assert registry.numbered("inbox", "") == {"i1", f"x{i}"}
+        assert registry.numbered("proposal", run_id) == {"p1", f"x{i}"}
+        registry.forget_vanished("inbox", "", {f"x{i}"})
+        registry.forget_vanished("proposal", run_id, {f"x{i}", "p2"})
     assert registry._run_ids == numbers          # 還在確認的手動草稿沒有檔案，不能當成消失了
     assert registry._ws == ws                    # 別輪的不歸這個資料夾管
 
@@ -1438,12 +1440,29 @@ def test_forgetting_never_touches_what_was_handled(rig):
     assert _answer(lost) == ("failed", "start_lost")
     before = registry.view(), dict(registry._ws)
 
-    registry.forget_unlisted("inbox", "", frozenset())
-    registry.forget_unlisted("proposal", run_id, frozenset())
+    registry.forget_vanished("inbox", "", {"i1"})
+    registry.forget_vanished("proposal", run_id, {"p1", "p2"})
 
     assert (registry.view(), registry._ws) == before
     assert (registry.settle("a1"), registry.settle("a2")) == (created, lost)
     assert _answer(rig.launch(run_id, "p1")) == ("rejected", "already_handled")
+
+
+def test_attempt_of_another_card_is_not_answered_with_its_result(rig):
+    """同一個嘗試編號用在別張卡片：不能說那一張也開成了，也不能照開。原本那一張的答案不變。"""
+    registry, run_id = rig.registry, rig.open_run().run_id
+    created = rig.launch(run_id, "p1", attempt_id="a1")
+    refused = registry.reject(("proposal", run_id, "p2"), "a2", "t", "stale")
+    before = len(rig.created)
+    for attempt_id in ("a1", "a2"):
+        other = rig.launch(run_id, "p3", attempt_id=attempt_id)
+        assert _answer(other) == ("rejected", "attempt_cancelled") and other.session_id is None
+        assert _answer(registry.reject(("inbox", "", "i9"), attempt_id, "t", "gone")) == ("rejected", "attempt_cancelled")
+    assert len(rig.created) == before
+    assert (registry.settle("a1"), registry.settle("a2")) == (created, refused)
+    assert rig.launch(run_id, "p1", attempt_id="a1") == created          # 同一張重送照舊
+    assert registry.reject(("proposal", run_id, "p2"), "a2", "t", "gone") == refused
+    assert _answer(rig.launch(run_id, "p3", attempt_id="a3")) == ("created", None)
 
 
 # ---- 模組層單例 ----

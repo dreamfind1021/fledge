@@ -123,8 +123,14 @@ bridge.create_session, bridge._register, bridge.close_all = create_session, regi
 pty_bridge._TrackedPty.__init__, os.execvpe = init, execvpe
 real_app = entry.create_app
 
+def tab():
+    # 一般分頁：收到結束訊號就記下來
+    real_create(["/bin/sh", "-c", 'trap \'echo "tab told" >> "$1"; exit\' HUP; echo "tab ready" >> "$1"; while :; do sleep 0.05; done',
+                 "sh", where + "/log"], where, {})
+
 def create_app():
     app = real_app()
+    app.add_api_route("/test/tab", tab)
     app.add_api_route("/test/launch", launch)       # 同步端點：uvicorn 只替進行中的請求等
     return app
 
@@ -279,11 +285,15 @@ def test_quit_right_after_ending_a_run_waits_for_it(tmp_path):
     不等的話，其他分頁會比現在早收到結束訊號，來不及存東西。"""
     with _sidecar(tmp_path / "quit", "no-stop") as sidecar:
         assert sidecar.ask("/test/launch", 10) == "created"
-        _until(lambda: any(line.startswith("claude ") for line in sidecar.lines()), 5, "假 claude 就緒")
+        sidecar.ask("/test/tab", 10)
+        _until(lambda: any(line.startswith("claude ") for line in sidecar.lines()) and "tab ready" in sidecar.lines(),
+               5, "假 claude 與一般分頁就緒")
         boot_id = sidecar.ask("/api/dispatch/state?lang=en", 5)["boot_id"]
         assert sidecar.ask("/api/dispatch/runs/run1/end", 5, {"boot_id": boot_id})["ended"] is True
         assert sidecar.running()                       # 真的還在關
         result = sidecar.quit()
     assert "close_all" in result.log and "closed" in result.log, result.error
     assert "still running at close_all" not in result.log
+    assert result.log.index("tab told") > result.log.index("close_all")
+    assert result.seconds > 1                          # 總調度要約 1.5 秒才會被強制結束，一般分頁排在它後面
     assert result.left == [] and not result.is_forced

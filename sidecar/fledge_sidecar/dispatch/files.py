@@ -57,10 +57,9 @@ class Listing:
 def dispatch_root() -> Path:
     # 呼叫時才算，測試改環境變數就跟著變
     override = os.environ.get("FLEDGE_DISPATCH_DIR")
-    if override:
-        # 一律絕對路徑：這個位置會寫進總調度的前言，它在別的資料夾裡跑，相對的會指到別處
-        return Path(override).absolute()
-    return default_config_path().with_name("dispatch")
+    root = Path(override) if override else default_config_path().with_name("dispatch")
+    # 一律絕對路徑：這個位置會寫進總調度的前言，它在別的資料夾裡跑，相對的會指到別處
+    return root.absolute()
 
 
 def new_id(prefix: str = "", length: int = 12) -> str:

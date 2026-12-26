@@ -275,6 +275,28 @@ def test_request_that_vanished_and_came_back_needs_a_new_look(rig, kind):
     assert _answer(rig.launch(rig.card(kind, run_id=run_id))[0]) == ("created", None)
 
 
+def test_worker_keeps_its_number_when_the_file_flickers_during_launch(rig, monkeypatch):
+    """重算完、還沒登記時，剛好有一次讀狀態沒看到檔案而收回編號。開出來的不變，之後重送也要說「處理過了」。"""
+    run_id = rig.real_run()
+    path = rig.write("x1", run_id)
+    card, body, real = rig.card("proposal", run_id=run_id), path.read_bytes(), registry.launch
+
+    def flicker(*args):
+        path.unlink()
+        folder = view._Reading(ZH, view._read_config()[0], registry.view()).folder("proposal", run_id)
+        assert folder["items"] == [] and (run_id, "x1") not in registry._ws
+        path.write_bytes(body)
+        return real(*args)
+
+    monkeypatch.setattr(registry, "launch", flicker)
+    [created] = rig.launch(card)
+    monkeypatch.setattr(registry, "launch", real)
+    assert (created["outcome"], created["ws"]) == ("created", card["snapshot"]["ws"])
+    assert _answer(rig.launch(card)[0]) == ("rejected", "already_handled")
+    assert rig.run(run_id)["workers"][0]["ws"] == created["ws"]
+    rig.program(2)
+
+
 # --- 設定與開工的先後 ---
 
 @contextlib.contextmanager
@@ -545,7 +567,7 @@ def test_boot_id_mismatch_runs_nothing(rig):
 BAD = {"kind": "other", "id": "../x", "run_id": "A", "attempt_id": "a b", "fingerprint": "x" * 200}
 
 
-@pytest.mark.parametrize("field", [*BAD, "newline", "extra", "none", "seven", "lang"])
+@pytest.mark.parametrize("field", [*BAD, "newline", "extra", "none", "seven", "same-attempt", "lang"])
 def test_invalid_launch_is_refused_whole(rig, field):
     card = rig.draft()
     item = {"kind": "manual", "run_id": card["run_id"], "id": card["id"], "fingerprint": card["fingerprint"], "attempt_id": "a1"}
@@ -560,6 +582,9 @@ def test_invalid_launch_is_refused_whole(rig, field):
         items = []
     elif field == "seven":
         items = [item | {"attempt_id": f"a{n}"} for n in range(limits.LAUNCH_BATCH_MAX + 1)]
+    elif field == "same-attempt":                    # 每一筆各有結果，要分得出是誰的
+        other = rig.draft()
+        items = [item, item | {name: other[name] for name in ("run_id", "id", "fingerprint")}]
     else:
         lang = "fr"
     response = rig.client.post("/api/dispatch/launch", json={"boot_id": registry.boot_id, "lang": lang, "items": items})

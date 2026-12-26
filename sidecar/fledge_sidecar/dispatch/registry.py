@@ -175,7 +175,8 @@ class DispatchRegistry:
         self._is_shutting_down = False
 
         self._lock = threading.Lock()
-        self._attempts: dict[str, Outcome] = {}           # 這兩個只管還沒永久處理的
+        # 這兩個只管還沒永久處理的。每次嘗試連同它是哪一筆的；還沒執行就被問起的不知道，是 None
+        self._attempts: dict[str, tuple[RequestKey | None, Outcome]] = {}
         self._outcomes: dict[RequestKey, Outcome] = {}
         self._settled: dict[RequestKey, _Settled] = {}
         self._ws: dict[tuple[str, str], str] = {}
@@ -212,22 +213,28 @@ class DispatchRegistry:
             return (self._inbox_baseline is not None and request_id not in self._inbox_baseline
                     and mtime_ns is not None and mtime_ns >= self._started_ns)
 
-    def forget_unlisted(self, kind: Literal["inbox", "proposal"], run_id: str, names: frozenset[str]) -> None:
-        """`names` 是那個資料夾現在完整的清單：不在裡面、也沒處理過的，收回預先配的編號。
+    def _numbers(self, kind: Literal["inbox", "proposal"], run_id: str) -> tuple[dict[tuple[str, str], str], str]:
+        """預先配的編號放在哪裡、第一格是什麼。"""
+        return (self._run_ids, "inbox") if kind == "inbox" else (self._ws, run_id)
+
+    def numbered(self, kind: Literal["inbox", "proposal"], run_id: str) -> frozenset[str]:
+        """這個資料夾裡，已經預先配了編號、還沒處理過的請求。"""
+        with self._lock:
+            numbers, group = self._numbers(kind, run_id)
+            return frozenset(request_id for first, request_id in numbers
+                             if first == group and (kind, run_id, request_id) not in self._settled)
+
+    def forget_vanished(self, kind: Literal["inbox", "proposal"], run_id: str, gone: frozenset[str]) -> None:
+        """`gone` 是確定檔案已經不見的請求：收回預先配的編號。
 
         編號是看到請求就配的，不收的話，只看不開也會一直增加。永久紀錄與手動草稿不動。
         收回之後檔案又出現，會配新的編號，等於換一張新卡片。"""
         with self._lock:
-            if kind == "inbox":        # 失聯的檔案不在了也還要列出，收回的話它的編號每次都不一樣
-                gone = [key for key in self._run_ids if key[0] == "inbox" and key[1] not in names
-                        and ("inbox", "", key[1]) not in self._settled]
-                for key in gone:
-                    del self._run_ids[key]
-            else:
-                gone = [key for key in self._ws if key[0] == run_id and key[1] not in names
-                        and ("proposal", *key) not in self._settled]
-                for key in gone:
-                    del self._ws[key]
+            numbers, group = self._numbers(kind, run_id)
+            for request_id in gone:
+                # 列檔的途中可能剛好開工了。失聯的檔案不在了也還要列出，收回的話它的編號每次都不一樣
+                if (kind, run_id, request_id) not in self._settled:
+                    numbers.pop((group, request_id), None)
 
     def settled(self, kind: RequestKind, run_id: str) -> Mapping[str, FileStamp]:
         with self._lock:
@@ -418,7 +425,7 @@ class DispatchRegistry:
 
     def _remember(self, key: RequestKey, outcome: Outcome) -> Outcome:
         """記下拒絕或可以重試的失敗。要握著登記表的鎖。"""
-        self._attempts.setdefault(outcome.attempt_id, outcome)
+        self._attempts.setdefault(outcome.attempt_id, (key, outcome))
         self._outcomes[key] = outcome
         if outcome.outcome == "failed":
             self._forget_run_id(key)
@@ -427,17 +434,22 @@ class DispatchRegistry:
     def _forget_run_id(self, key: RequestKey) -> None:
         self._run_ids.pop((key[0], key[2]), None)
 
-    def _find_attempt(self, attempt_id: str) -> Outcome | None:
-        for record in self._settled.values():
+    def _find_attempt(self, attempt_id: str) -> tuple[RequestKey | None, Outcome] | None:
+        for key, record in self._settled.items():
             if record.outcome.attempt_id == attempt_id:
-                return record.outcome
+                return key, record.outcome
         return self._attempts.get(attempt_id)
 
     def _known_attempt(self, key: RequestKey, attempt_id: str, title: str,
                        snap: LaunchSnapshot | None = None) -> Outcome | None:
-        """這個 attempt 已有的答案。已經回答過「沒有執行過」的，晚到的也不能執行。"""
-        known = self._find_attempt(attempt_id)
-        if known is not None and known.outcome == "never_ran":
+        """這個 attempt 已有的答案。已經回答過「沒有執行過」的，晚到的也不能執行。
+
+        編號被拿去用在別的請求上，也不執行：回那一筆的結果，等於說這一筆也開好了。"""
+        found = self._find_attempt(attempt_id)
+        if found is None:
+            return None
+        owner, known = found
+        if owner != key or known.outcome == "never_ran":
             return _outcome("rejected", "attempt_cancelled", key, attempt_id, title, snap)
         return known
 
@@ -452,9 +464,10 @@ class DispatchRegistry:
     def settle(self, attempt_id: str) -> Outcome:
         """這次請求的最後結果；正在執行就等它。沒見過的記成 never_ran，之後才到的不會執行。"""
         with self._lock:
-            return self._find_attempt(attempt_id) or self._attempts.setdefault(attempt_id, Outcome(
+            found = self._find_attempt(attempt_id) or self._attempts.setdefault(attempt_id, (None, Outcome(
                 attempt_id=attempt_id, outcome="never_ran", code=None, role=None, run_id=None,
-                ws=None, session_id=None, title="", project_path="", account=""))
+                ws=None, session_id=None, title="", project_path="", account="")))
+            return found[1]
 
     # ---- 結束一輪 ----
 

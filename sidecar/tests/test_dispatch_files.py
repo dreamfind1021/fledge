@@ -521,8 +521,11 @@ def test_dispatch_root_defaults_next_to_config(tmp_path, monkeypatch):
     assert files.dispatch_root() == tmp_path / "cfg" / "dispatch"
     monkeypatch.setenv("FLEDGE_DISPATCH_DIR", str(tmp_path / "other"))
     assert files.dispatch_root() == tmp_path / "other"
-    # 相對路徑：總調度在別的資料夾裡跑，寫進前言的要是同一個地方
+    # 相對路徑：總調度在別的資料夾裡跑，寫進前言的要是同一個地方。兩個來源都一樣
     monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("FLEDGE_DISPATCH_DIR")
+    monkeypatch.setenv("FLEDGE_CONFIG_PATH", "local/config.json")
+    assert files.dispatch_root() == Path.cwd() / "local" / "dispatch" and files.dispatch_root().is_absolute()
     monkeypatch.setenv("FLEDGE_DISPATCH_DIR", "nearby/dispatch")
     assert files.dispatch_root() == Path.cwd() / "nearby" / "dispatch" and files.dispatch_root().is_absolute()
 

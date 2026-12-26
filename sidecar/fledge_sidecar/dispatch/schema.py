@@ -142,10 +142,12 @@ def _usable_project(value: object) -> bool:
             and not any(char == "\0" or unicodedata.category(char) == "Cs" for char in value))
 
 
-def parse_request(file_id: str, data: bytes, *, needs_project: bool) -> Request:
+def parse_request(file_id: str, data: bytes, *, needs_project: bool, checks_body: bool = True) -> Request:
     """解析一個請求檔。多個問題並存時回第一個：編號、標題、交接內容、專案。
 
-    inbox 的請求沒有專案（`needs_project=False`），寫了也忽略。"""
+    inbox 的請求沒有專案（`needs_project=False`），寫了也忽略。
+    `checks_body=False`：不檢查交接內容與專案，給確定不能開工、只要顯示標題的用。它們可以很長，
+    逐字檢查要好幾毫秒。這時 `problem` 是 None 不代表合格。"""
     unreadable = Request(file_id, "", "", "", "unreadable")
     try:
         # 自己解碼：直接把 bytes 交給 json.loads 會自動接受 UTF-16／32
@@ -164,7 +166,7 @@ def parse_request(file_id: str, data: bytes, *, needs_project: bool) -> Request:
 
     project = ""
     project_problem = None
-    if needs_project:
+    if needs_project and checks_body:
         if _usable_project(body.get("project")):
             project = body["project"]
         else:
@@ -175,5 +177,5 @@ def parse_request(file_id: str, data: bytes, *, needs_project: bool) -> Request:
     elif title_problem is not None:
         problem = "title_invalid"
     else:
-        problem = _brief_problem(brief) or project_problem
+        problem = (_brief_problem(brief) or project_problem) if checks_body else None
     return Request(file_id, project, title, brief, problem)

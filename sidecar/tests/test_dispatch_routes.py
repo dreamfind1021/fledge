@@ -29,7 +29,7 @@ from fastapi.testclient import TestClient
 from fledge_sidecar import project_scanner, pty_bridge
 from fledge_sidecar.app import create_app
 from fledge_sidecar.app_config import AppConfig
-from fledge_sidecar.dispatch import files, limits, view
+from fledge_sidecar.dispatch import files, limits, schema, view
 from fledge_sidecar.dispatch.compose import fingerprint
 from fledge_sidecar.dispatch.registry import Outcome, registry
 from fledge_sidecar.paths import dir_identity
@@ -640,6 +640,45 @@ def test_deleted_proposal_stays_gone_in_a_huge_folder(rig, others):
     assert set(created) == {"p2"}
 
 
+PROBLEMS = {
+    "fine": {}, "hidden": {"brief": "a\u202eb"}, "empty": {"brief": " \n"}, "long": {"brief": "字" * 8_001},
+    "no-brief": {"brief": 5}, "no-project": {"project": ""}, "unknown": {"project": "/nowhere"},
+    "bad-path": {"project": "/a\0b"}, "title": {"title": "a\nb\u200bc"}, "wrong-id": {"id": "zz"}, "surrogate": {"brief": "壞\ud800字"},
+}
+
+
+def test_ended_run_looks_the_same_without_checking_the_bodies(rig, monkeypatch):
+    """已結束的一輪不能再開工，每次輪詢不必再逐字檢查交接內容。看到的要和完整檢查時一模一樣。"""
+    run = rig.open_run()
+    for name, fields in PROBLEMS.items():
+        rig.write(name, run.run_id, **fields)
+    (rig.folder(run.run_id) / "broken.json").write_text("{", encoding="utf-8")
+    for name in ("done", "reused"):
+        rig.write(name, run.run_id)
+        rig.agree("proposal", name, run.run_id)
+    rig.write("lost", run.run_id)
+    rig.lose("proposal", "lost", run.run_id)
+    rig.write("reused", run.run_id, brief="換了內容")
+    checked: list[str] = []
+    for name in ("_brief_problem", "_usable_project"):
+        monkeypatch.setattr(schema, name, lambda value, real=getattr(schema, name): checked.append(value) or real(value))
+    active = rig.proposals(run.run_id)
+    assert len(checked) >= len(PROBLEMS) and active["hidden"]["blocked"] == "brief_has_control"
+    rig.end(run.run_id)
+
+    checked.clear()
+    seen = rig.run(run.run_id)
+    assert checked == [rig.path("app-a"), "換了內容"]                         # 處理過的編號仍要比對是不是同一份
+    with monkeypatch.context() as full:
+        full.setattr(view, "parse_request", lambda *args, needs_project, checks_body=True: schema.parse_request(
+            *args, needs_project=needs_project))
+        assert rig.run(run.run_id) == seen
+    cards = {i["id"]: i for i in seen["proposals"]["items"]}
+    assert {name: cards[name]["blocked"] for name in [*PROBLEMS, "broken"]} == dict.fromkeys([*PROBLEMS, "broken"], "run_ended")
+    assert (cards["title"]["title"], cards["reused"]["blocked"], cards["lost"]["blocked"]) == ("abc", "id_reused", "start_lost")
+    assert (cards["done"]["state"], cards["done"]["blocked"]) == ("created", None)
+
+
 def test_ended_runs_do_not_pile_up_candidates(rig, monkeypatch):
     """結束的輪次每次也都要列：每一輪各自只留最新的幾筆，不是全部輪次的檔案一起留著。"""
     for number in range(4):
@@ -687,6 +726,43 @@ def test_numbers_of_vanished_requests_are_given_back(rig):
     assert rig.proposals(run.run_id)["done"]["result"] == asdict(created)
     lost = rig.inbox()["gone"]
     assert lost["blocked"] == "start_lost" and rig.inbox()["gone"] == lost      # 每次讀都是同一張卡片
+
+
+def test_numbers_are_given_back_even_in_a_huge_folder(rig, monkeypatch):
+    """檔案多到沒有完整清單時，也只收回確定不見的。"""
+    monkeypatch.setattr(limits, "NAMES_MAX", 30)
+    run = rig.open_run()
+    for i in range(31):
+        rig.write(f"old{i}", mtime=1_000_000 + i)
+        rig.write(f"old{i}", run.run_id, mtime=1_000_000 + i)
+    kept = rig.write("kept"), rig.write("kept", run.run_id)
+    first = rig.inbox()["kept"]["run_id"], rig.proposals(run.run_id)["kept"]["snapshot"]["ws"]
+    for i in range(50):
+        paths = rig.write(f"new{i}"), rig.write(f"new{i}", run.run_id)
+        rig.state()
+        for path in paths:
+            path.unlink()
+    rig.state()
+    assert kept[0].exists() and (rig.inbox()["kept"]["run_id"], rig.proposals(run.run_id)["kept"]["snapshot"]["ws"]) == first
+    assert not [key for key in [*registry._run_ids, *registry._ws] if key[1].startswith("new")]
+
+
+def test_unreadable_folder_does_not_give_numbers_back(rig):
+    """一時讀不到不等於檔案不見了：編號換掉的話，使用者手上的卡片會說內容變了。"""
+    run = rig.open_run()
+    rig.write("x1")
+    rig.write("x1", run.run_id)
+    before = rig.inbox()["x1"], rig.proposals(run.run_id)["x1"]
+    folders = rig.folder(), rig.folder(run.run_id)
+    for folder in folders:
+        folder.chmod(0o000)
+    try:
+        seen = rig.state()
+        assert (seen["inbox"]["status"], seen["runs"][0]["proposals"]["status"]) == ("unreadable", "unreadable")
+    finally:
+        for folder in folders:
+            folder.chmod(0o700)
+    assert (rig.inbox()["x1"], rig.proposals(run.run_id)["x1"]) == before
 
 
 def test_relative_dispatch_folder_is_the_same_place_for_everyone(rig, monkeypatch):
@@ -1387,6 +1463,66 @@ def test_end_works_again_after_no_thread_could_be_started(rig, monkeypatch):
         assert _ask_end(client, run.run_id).result(5).json()["ended"] is True
     assert asked == [run.session_id]
     assert registry._runs[run.run_id].ended_reason == "closed"
+
+
+def test_cancelled_while_waiting_to_close_gives_its_place_back(rig):
+    """關閉 app 等太久時，uvicorn 會取消還在做的請求。角色已經撤銷；程序還在的，要能再關一次。"""
+    run = rig.open_run(spawn=rig.start("cat\n"))
+    turns = dispatch_routes._CLOSE_TURNS
+    body = json.dumps({"boot_id": registry.boot_id}).encode()
+    path = f"/api/dispatch/runs/{run.run_id}/end"
+    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST", "scheme": "http",
+             "path": path, "raw_path": path.encode(), "query_string": b"", "server": ("test", 80), "client": ("test", 1),
+             "headers": [(b"host", b"test"), (b"content-type", b"application/json")]}
+
+    async def cancel_midway() -> None:
+        others = [object() for _ in range(40)]
+        for other in others:
+            turns.acquire_on_behalf_of_nowait(other)          # 名額都有人用，這一個只能排隊
+        sent, asked = [], asyncio.Queue()
+        asked.put_nowait({"type": "http.request", "body": body, "more_body": False})
+
+        async def send(message) -> None:
+            sent.append(message)
+        request = asyncio.create_task(rig.app(scope, asked.get, send))
+        for _ in range(500):
+            if turns.statistics().tasks_waiting == 1:
+                break
+            await asyncio.sleep(0.01)
+        assert turns.statistics().tasks_waiting == 1 and sent[0]["status"] == 200
+        request.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await request
+        assert (turns.statistics().tasks_waiting, turns.borrowed_tokens) == (0, 40)
+        for other in others:
+            turns.release_on_behalf_of(other)
+
+    asyncio.run(cancel_midway())
+    assert turns.borrowed_tokens == dispatch_routes._END_TURNS.borrowed_tokens == 0
+    seen = rig.run(run.run_id)
+    assert (seen["active"], seen["dispatcher"]["alive"]) == (False, True)
+    assert rig.end(run.run_id).json()["ended"] is True
+    assert not rig.real[0].alive() and rig.events(run.session_id) == ["open", "close"]
+
+
+def test_no_thread_to_close_with_leaves_it_manageable(rig, monkeypatch):
+    """回答之後才發現開不出執行緒：角色已經撤銷、程序還在，面板看得到，再送一次就關掉。"""
+    run = rig.open_run(spawn=rig.start("cat\n"))
+    real, refused = anyio.to_thread.run_sync, []
+
+    async def run_sync(fn, *args, **kwargs):
+        if fn is dispatch_routes._close_dispatcher and not refused:
+            refused.append(args)
+            raise RuntimeError("can't start new thread")
+        return await real(fn, *args, **kwargs)
+
+    monkeypatch.setattr(anyio.to_thread, "run_sync", run_sync)
+    with contextlib.suppress(RuntimeError):                    # 回應已經送出，錯誤只會進伺服器的 log
+        rig.end(run.run_id)
+    assert refused == [(run.run_id, run.session_id)]
+    seen = rig.run(run.run_id)
+    assert (seen["active"], seen["dispatcher"]["alive"]) == (False, True)
+    assert rig.end(run.run_id).json()["ended"] is True and not rig.real[0].alive()
 
 
 @contextlib.contextmanager

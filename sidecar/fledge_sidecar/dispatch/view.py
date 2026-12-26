@@ -176,6 +176,13 @@ class _Reading:
             return outcome.run_id
         return registry.run_id_for(kind, request_id)
 
+    def _ws_of(self, key: RequestKey) -> str:
+        """工作編號。開好的沿用當時的：登記表可能正好在開工途中收回了預先配的。"""
+        outcome = self._known.outcomes.get(key)
+        if outcome is not None and outcome.outcome == "created":
+            return outcome.ws
+        return registry.ws_for(key[1], key[2])
+
     def _reuse_problem(self, key: RequestKey, request: Request) -> str | None:
         """處理過的編號：None＝檔案還是當時同意的那一份。"""
         if request.problem == "unreadable":     # 可能正在重寫，還看不出是不是同一份
@@ -193,11 +200,14 @@ class _Reading:
                 return problem
             if self._known.outcomes[key].code == "start_lost":
                 return "start_lost"
-        if key[0] == "proposal":
-            run = self._runs.get(key[1])
-            if run is None or not run.active:
-                return "run_ended"
-        return request.problem
+        return "run_ended" if self._is_over(key) else request.problem
+
+    def _is_over(self, key: RequestKey) -> bool:
+        """提案所屬的那一輪已經結束，不能再開工。"""
+        if key[0] != "proposal":
+            return False
+        run = self._runs.get(key[1])
+        return run is None or not run.active
 
     def _snapshot(self, key: RequestKey, request: Request) -> LaunchSnapshot | str:
         """啟動快照；不能開就回代碼。"""
@@ -215,7 +225,7 @@ class _Reading:
         run_id = self._run_id_of(key)
         brief = neutralize_at(request.brief)
         if is_worker:
-            role, ws = "worker", registry.ws_for(run_id, request.id)
+            role, ws = "worker", self._ws_of(key)
             preamble = worker_preamble(self._lang, ws=ws, run_id=run_id,
                                        dispatcher_name=self._runs[run_id].snapshot.session_name)
         else:
@@ -263,17 +273,19 @@ class _Reading:
         handled = {key[2] for key in self._known.settled_digests if key[:2] == (kind, run_id)}
         # 只略過手上查得到紀錄的：剛剛才開好的還不在這份紀錄裡，略過的話這次就兩邊都沒有它
         stamps = {i: stamp for i, stamp in registry.settled(kind, run_id).items() if i in handled}
-        listing = files.list_requests(
-            "inbox" if kind == "inbox" else "proposals", run_id or None, settled=stamps, watched=handled)
+        numbered = registry.numbered(kind, run_id)
+        listing = files.list_requests("inbox" if kind == "inbox" else "proposals", run_id or None,
+                                      settled=stamps, watched=handled | numbered)
         if kind == "inbox":
             registry.note_inbox(listing.names)          # 要在問 `is_new_inbox` 之前
-        if listing.names is not None:
-            registry.forget_unlisted(kind, run_id, listing.names)
+        if listing.seen is not None:                    # None＝資料夾讀不到，不知道還在不在
+            registry.forget_vanished(kind, run_id, numbered - listing.seen)
 
         found: list[LoadedLaunch] = []
         for raw in listing.files:
             key = (kind, run_id, raw.id)
-            request = _parse(key, raw)
+            # 已結束的輪會一直累積，每次輪詢又都要重讀：反正不能開工，就不檢查內容。處理過的要比對，照查
+            request = _parse(key, raw, checks_body=raw.id in handled or not self._is_over(key))
             if raw.id in handled and self._reuse_problem(key, request) is None:
                 # 記下這次驗過的戳記，下次就不再讀它；不記的話，重寫過的舊檔案會一直占著名額
                 registry.refresh_stamp(key, raw.stamp)
@@ -324,9 +336,9 @@ class _Reading:
 _SNAPSHOT_SHOWN = ("project_path", "account", "config_dir", "ws", "session_name", "preamble", "brief")
 
 
-def _parse(key: RequestKey, raw: RawFile) -> Request:
+def _parse(key: RequestKey, raw: RawFile, *, checks_body: bool = True) -> Request:
     # 讀不到的檔案內容是空的，解析的結果同樣是 unreadable
-    return parse_request(raw.id, raw.data, needs_project=key[0] == "proposal")
+    return parse_request(raw.id, raw.data, needs_project=key[0] == "proposal", checks_body=checks_body)
 
 
 # ---- 對外 ----

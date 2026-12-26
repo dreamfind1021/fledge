@@ -21,7 +21,7 @@ from fastapi import APIRouter, BackgroundTasks, Path, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
 from fledge_sidecar.dispatch import launcher, limits, view
 from fledge_sidecar.dispatch.compose import Lang
@@ -100,6 +100,13 @@ class LaunchItem(BaseModel):
 class LaunchBody(BootBody):
     lang: Lang
     items: list[LaunchItem] = Field(min_length=1, max_length=limits.LAUNCH_BATCH_MAX)
+
+    @field_validator("items")
+    @classmethod
+    def _has_own_attempts(cls, items: list[LaunchItem]) -> list[LaunchItem]:
+        if len({item.attempt_id for item in items}) != len(items):
+            raise ValueError("attempt_id must be unique within a batch")
+        return items
 
 
 class RedrawBody(BootBody):
