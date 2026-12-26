@@ -1130,7 +1130,7 @@ def test_init_failure_is_cleaned_up(rig, monkeypatch, stage):
             assert _same_open_file(master, other)   # 而且只關一次
             real_close(reused.pop())
         assert len(os.listdir("/dev/fd")) == fds
-    assert rig.bridge._unreaped == [] and rig.closed == []
+    assert rig.bridge._unreaped == [] and rig.bridge._creating == [] and rig.closed == []
     if stage in ("register", "registered"):
         assert rig.bridge.sessions == {}
 
@@ -1418,16 +1418,121 @@ def test_create_after_close_all_snapshot(rig, monkeypatch):
     monkeypatch.setattr(os, "kill", lambda pid, sig: (sent.append(sig), real_kill(pid, sig))[1])
     creator, box = _spawned_thread(lambda: rig.start(_BEHAVIOURS["ignores_hup"], ready=False))
     assert spawned.wait(5)
-    _within(2, rig.bridge.close_all)     # 清單裡沒有它
+    _within(2, rig.bridge.close_all)     # 還沒登記，在建立中的名單裡
+    assert sent.count(signal.SIGKILL) == 1        # 不等建立它的那條執行緒：sidecar 可能先結束
     release.set()
     creator.join(4)
     assert not creator.is_alive() and "error" not in box
     session = box["value"]
-    # 不先請它自己結束：等待期間 sidecar 可能先消失，不理 SIGHUP 的程序就變成孤兒
-    assert [sig for sig in sent if sig] == [signal.SIGKILL]
-    assert _gone(session.pty.pid)
-    assert rig.bridge.live_ids() == set()
+    # 不先請它自己結束：等待期間 sidecar 可能先消失，不理 SIGHUP 的程序就變成孤兒。
+    # 建立者收尾時它剛好還沒消失的話，會再送一次
+    assert [sig for sig in sent if sig] in ([signal.SIGKILL], [signal.SIGKILL] * 2)
+    assert _gone(session.pty.pid) and session.pty.closed
+    assert rig.bridge.live_ids() == set() and rig.bridge._creating == []
     assert rig.closed == [session.session_id]
+
+
+def test_nothing_is_started_after_shutdown(rig, monkeypatch):
+    made = _record_fork(monkeypatch)
+    rig.bridge.close_all()
+    with pytest.raises(RuntimeError, match="shut down"):
+        _within(2, lambda: rig.start(_BEHAVIOURS["ignores_hup"], ready=False))
+    assert made == [] and rig.closed == []
+    assert rig.bridge._creating == [] and rig.bridge.sessions == {}
+
+
+class _LockThen:
+    """第一次放開之後，馬上在同一條執行緒做一件事。"""
+
+    def __init__(self, then):
+        self._real, self._then = threading.Lock(), [then]
+
+    def __enter__(self):
+        self._real.acquire()
+
+    def __exit__(self, *_exc):
+        self._real.release()
+        if self._then:
+            self._then.pop()()
+
+
+def _record_kill(monkeypatch) -> list[tuple[int, int]]:
+    """記下送出的每個訊號 (pid, 訊號)；不含只查存活的 0。"""
+    sent, real = [], os.kill
+
+    def kill(pid, sig):
+        if sig:
+            sent.append((pid, sig))
+        real(pid, sig)
+    monkeypatch.setattr(os, "kill", kill)
+    return sent
+
+
+def test_shutdown_just_before_fork_kills_the_program_at_birth(rig, monkeypatch):
+    """檢查過「還沒開始關閉」之後、開程式之前，app 開始關閉：程式一開出來就要結束，不能等到登記。"""
+    made, sent = _record_fork(monkeypatch), _record_kill(monkeypatch)
+    rig.bridge._lock = _LockThen(rig.bridge.close_all)       # 檢查與放進名單分兩次拿鎖的話，這裡就看不到它
+    before_register, real = [], rig.bridge._register
+
+    def register(session):
+        before_register.extend(sent)
+        return real(session)
+    monkeypatch.setattr(rig.bridge, "_register", register)
+
+    session = _within(4, lambda: rig.start(_BEHAVIOURS["ignores_hup"], ready=False))
+
+    pid, _master = made[0]
+    assert len(made) == 1 and before_register == [(pid, signal.SIGKILL)]
+    assert _gone(pid) and session.pty.closed
+    assert rig.bridge._creating == [] and rig.bridge.live_ids() == set()
+    assert rig.closed == [session.session_id]
+
+
+def test_shutdown_right_after_register_still_asks_first(rig, monkeypatch):
+    """剛登記完、還沒移出建立中的名單：照已登記的關，先請它自己結束。"""
+    sent, real = _record_kill(monkeypatch), rig.bridge._register
+
+    def register(session):
+        is_shut_down = real(session)
+        _within(3, rig.bridge.close_all)
+        return is_shut_down
+    monkeypatch.setattr(rig.bridge, "_register", register)
+
+    session = _within(5, lambda: rig.start(_BEHAVIOURS["plain"], ready=False))
+
+    assert sent[0] == (session.pty.pid, signal.SIGHUP)
+    assert _gone(session.pty.pid) and rig.closed == [session.session_id]
+    assert rig.bridge._creating == [] and rig.bridge.live_ids() == set()
+
+
+def test_program_is_killed_even_when_it_cannot_be_put_aside(rig, monkeypatch):
+    """建立失敗、收拾時又失敗（例如記憶體不足）：之後沒有人找得到它，所以要先送過強制結束。"""
+    class _Full(list):
+        def append(self, _control):
+            raise MemoryError("記不下來")
+
+    made = _record_fork(monkeypatch)
+
+    def broken(*_a):
+        raise OSError(errno.EIO, "設不了非阻塞")
+    monkeypatch.setattr(os, "set_blocking", broken)
+    rig.bridge._unreaped = _Full()
+
+    with pytest.raises(MemoryError):
+        _within(4, lambda: rig.start(_BEHAVIOURS["ignores_hup"], ready=False))
+
+    pid, master = made[0]
+    ended = []
+
+    def is_ended():
+        with contextlib.suppress(OSError):       # 沒有人讀輸出，程式可能卡在那裡結束不了
+            os.read(master, 65536) if select.select([master], [], [], 0)[0] else None
+        done, status = os.waitpid(pid, os.WNOHANG)
+        ended.append(status)
+        return done
+    _until(is_ended, 2, "程式結束")
+    assert os.WTERMSIG(ended[-1]) == signal.SIGKILL
+    assert rig.bridge._creating == []
 
 
 def test_resize_with_version_yields_to_newer_size(rig):

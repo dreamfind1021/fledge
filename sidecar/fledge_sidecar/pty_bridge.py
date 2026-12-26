@@ -224,6 +224,8 @@ class _TrackedPty(PtyProcess):
     def __init__(self, pid: int, fd: int) -> None:
         self.pid, self.fd, self.closed = pid, fd, False
         self.control.pty = self   # 立刻交接；之前出錯的話，子程序沒有人管
+        if self.control.is_doomed:       # 先交接再看：doom() 是先設記號再看有沒有程式，至少有一邊看得到對方
+            self.control.signal(signal.SIGKILL)
 
     def close(self, force: bool = True) -> None:
         """關主控端，恰好一次；不等待、不送訊號、不回收。"""
@@ -245,6 +247,7 @@ class _TrackedControl:
 
     def __init__(self) -> None:
         self.pty: _TrackedPty | None = None   # fork 之後才有
+        self.is_doomed = False                # 一開出來就要結束；只會從 False 變 True
         self._state_lock = threading.Lock()
         self._read_right = threading.Lock()
         self._write_turn = threading.Lock()
@@ -292,6 +295,16 @@ class _TrackedControl:
             if self._alive_locked():
                 with contextlib.suppress(OSError):
                     os.kill(self.pty.pid, sig)
+
+    def doom(self) -> None:
+        """app 正在關閉、這個還在建立：已經開出來的立刻強制結束，還沒的一開出來就結束。不等待。
+
+        只送訊號、不收尾，也不拿關閉權：收尾由建立它的那條執行緒做，才不會收兩次。
+        不先請它自己結束：剛建立的沒有東西要保存，sidecar 又隨時會先結束。
+        """
+        self.is_doomed = True
+        if self.pty is not None:
+            self.signal(signal.SIGKILL)
 
     # --- 終端機 fd 的使用與關閉 ---
 
@@ -526,7 +539,8 @@ class PtyBridge:
     sessions: dict[str, Session] = field(default_factory=dict)
     _lock: threading.Lock = field(default_factory=threading.Lock)
     on_close: "Callable[[Session], None] | None" = None
-    _is_shut_down: bool = False                                # close_all 之後建立的 tracked 由建立者自己關
+    _is_shut_down: bool = False                                # close_all 之後不再開新的 tracked
+    _creating: list[_TrackedControl] = field(default_factory=list)   # 正在建立、還沒登記完的 tracked
     _unreaped: list[_TrackedControl] = field(default_factory=list)   # 建立失敗、還沒回收完的
 
     def create_session(
@@ -601,8 +615,15 @@ class PtyBridge:
         self, command: list[str], cwd: str, env: dict[str, str],
         session_id: str, project_path: str, account: str,
     ) -> Session:
-        """拿得到控制物件就返回（程序可能已經結束）；拿不到才拋錯，而且不留下子程序。"""
+        """拿得到控制物件就返回（程序可能已經結束）；拿不到才拋錯，而且不留下子程序。
+
+        app 已經開始關閉就不開程式。開到一半才開始關閉的，在 `_creating` 裡，`close_all` 會要它結束。
+        """
         control = _TrackedControl()
+        with self._lock:         # 檢查與放進名單要在同一次：不是在這裡被擋下，就是 close_all 看得到它
+            if self._is_shut_down:
+                raise RuntimeError("bridge is shut down")
+            self._creating.append(control)
         try:
             _spawn_tracked(control, command, cwd, env)
             # 只有一個讀取者也不夠：select 說可讀之後，程序仍可以把輸出清掉（tcflush），
@@ -613,19 +634,23 @@ class PtyBridge:
             control._unattended_since = time.monotonic()   # 建立得慢也不能先用掉前端掛上的時間
             # 晚於 close_all 也照常登記：關不掉時才不會失聯
             if self._register(session):
-                # close_all 的清單裡沒有它，不會有別人來關。不先送 SIGHUP 等它：sidecar 正在結束，
+                # close_all 只替它送過強制結束，收尾要自己做。不先送 SIGHUP 等它：sidecar 正在結束，
                 # 等待期間可能先消失，不理 SIGHUP 的程序就變成孤兒；剛建立的也沒有東西要保存
                 self._close_tracked(session, (_TRACKED_KILL_STEP,))
         except BaseException:
             if control.pty is not None:
                 self._discard(session_id, control)
             raise
+        finally:
+            with self._lock:
+                self._creating.remove(control)
         return session
 
     def _discard(self, session_id: str, control: _TrackedControl) -> None:
         """建立途中出錯：移出登記、關終端機、強制結束並回收；時限內收不掉的之後再試。"""
         if not control.claim_close():
             return   # 已登記而且有別人在關（或關完了）：由那邊收尾，不能兩邊都收
+        control.signal(signal.SIGKILL)       # 先送：下面就出錯（例如記憶體不足）的話，再也沒有人找得到它
         with self._lock:
             self._unreaped.append(control)   # 先記下再動手，這之後再出錯也不會失聯
             session = self.sessions.get(session_id)
@@ -858,13 +883,18 @@ class PtyBridge:
         app shutdown 時呼叫，避免 PTY 子進程（claude）orphan。
         單一 session close 失敗不阻斷其餘。
         tracked 的先一起送 SIGHUP，等其他的都關完，再合計最多 1 秒強制結束；
-        取清單與「之後建立的由建立者自己關」在同一把鎖內，才不會兩邊都以為對方會處理。"""
+        還在建立中的只送強制結束、不等它：sidecar 可能比建立它的那條執行緒先結束，不送就會留下來。
+        取清單與「之後不再開新的調度分頁」在同一把鎖內，才不會兩邊都以為對方會處理。"""
         with self._lock:
             self._is_shut_down = True
             tracked = [s for s in self.sessions.values() if s.tracked]
             sessions = [s for s in self.sessions.values() if not s.tracked]
             self.sessions.clear()
             self.sessions.update((s.session_id, s) for s in tracked)   # 確認結束才移出
+            # 剛登記完、還沒移出名單的不算：照已登記的關，先請它自己結束
+            creating = [c for c in self._creating if all(c is not s._control for s in tracked)]
+        for control in creating:
+            control.doom()
         for session in tracked:
             session._control.signal(signal.SIGHUP)
         for session in sessions:

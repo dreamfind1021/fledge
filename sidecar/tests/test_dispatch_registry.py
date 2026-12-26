@@ -1531,9 +1531,28 @@ def test_real_bridge_close_ends_run(real):
     assert closed == [outcome.session_id]
 
 
-def test_real_bridge_already_shut_down_does_not_deadlock(real):
+def test_real_bridge_already_shut_down_starts_nothing(real):
     registry, bridge, start, closed = real
     bridge.close_all()
+
+    outcome = Background(lambda: start("m1")).result()
+
+    assert _answer(outcome) == ("failed", "start_lost")      # 已經保留了位置：之後就當成可能開過
+    assert closed == [] and bridge.live_ids() == set()
+    assert registry.settle("a1") == outcome
+    assert registry.has_live() is False and registry.view().runs == ()
+    assert registry.view().total_active == 1                 # 仍占一個名額
+
+
+def test_real_bridge_shut_down_while_launching_does_not_deadlock(real, monkeypatch):
+    registry, bridge, start, closed = real
+    register = bridge._register
+
+    def shut_down_first(session):
+        assert registry._gate.locked()
+        Background(bridge.close_all).result()
+        return register(session)
+    monkeypatch.setattr(bridge, "_register", shut_down_first)
 
     outcome = Background(lambda: start("m1")).result()
 

@@ -26,7 +26,7 @@ from fledge_sidecar.api.workstation_status import WorkstationStatusError
 from fledge_sidecar.app import create_app
 from fledge_sidecar.app_config import vault_marker_path
 from fledge_sidecar.dispatch.compose import LaunchSnapshot
-from fledge_sidecar.dispatch.registry import Revoked, registry
+from fledge_sidecar.dispatch.registry import Outcome, Revoked, registry
 from fledge_sidecar.pty_bridge import PtyBridge, Session
 from fledge_sidecar.routes import sessions as sr
 from fledge_sidecar.vault.workstation import SHELL_WRAPPER, panel_env, parse_vault, vault_env_remove
@@ -1342,16 +1342,19 @@ class _Tracked:
 
     def dispatcher(self, command: str = "cat") -> tuple[str, Session]:
         """經過登記表開一個總調度，回（run_id, session）。"""
+        result = self.launch_dispatcher(command)
+        assert result.outcome == "created"
+        return result.run_id, self.sessions[-1]
+
+    def launch_dispatcher(self, command: str = "cat") -> Outcome:
         run_id = registry.run_id_for("manual", "m1")
         snap = LaunchSnapshot(
             role="dispatcher", run_id=run_id, ws=None, project_path=str(self.tmp_path),
             project_identity=(1, 1), account="work", config_dir=str(self.tmp_path / "claude"),
             session_name="n", preamble="", brief="")
-        result = registry.launch(
+        return registry.launch(
             ("manual", "", "m1"), "attempt-1", snap, "總調度", "digest", None,
             lambda _snap, session_id, gate: self.start(command, session_id=session_id, gate=gate))
-        assert result.outcome == "created"
-        return run_id, self.sessions[-1]
 
     # --- 連線 ---
 
@@ -1627,9 +1630,25 @@ def test_activity_is_closed_exactly_once(tracked, monkeypatch):
     assert tracked.events("s1") == ["close"]
 
 
-def test_launch_after_bridge_shutdown_does_not_deadlock(tracked):
-    """bridge 已經關閉：新開的會在建立途中當場關掉並回呼，這時登記表的鎖與閘門都還握著。"""
+def test_launch_after_bridge_shutdown_starts_nothing(tracked):
+    """bridge 已經關閉：不開程式。活動紀錄仍然有開始也有結束，不會被當成一直開著。"""
     tracked.bridge.close_all()
+    result = _within(5, tracked.launch_dispatcher)
+    assert (result.outcome, result.code) == ("failed", "start_lost")
+    assert tracked.sessions == [] and tracked.bridge.live_ids() == set()
+    lost, = registry._settled.values()
+    assert tracked.events(lost.session_id) == ["open", "close"]
+
+
+def test_shutdown_during_launch_does_not_deadlock(tracked, monkeypatch):
+    """建立途中 bridge 開始關閉：新開的會當場關掉並回呼，這時登記表的鎖與閘門都還握著。"""
+    real = tracked.bridge._register
+
+    def register(session):
+        assert registry._gate.locked()
+        _within(3, tracked.bridge.close_all)
+        return real(session)
+    monkeypatch.setattr(tracked.bridge, "_register", register)
     _, session = _within(5, tracked.dispatcher)
     assert not session.alive()
     assert tracked.events(session.session_id) == ["open", "close"]
