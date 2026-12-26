@@ -188,20 +188,18 @@ def test_request_cannot_add_flags(rig, kind):
     assert argv[3].endswith("--help\n--model x") and result["account"] == "work"
 
 
-def test_only_the_dispatcher_gets_the_dispatch_vars(rig):
-    """工作分頁和一般分頁的環境一樣：它不該不小心把提案寫進這一輪。"""
+def test_dispatch_tabs_get_the_same_env_as_a_plain_tab(rig):
+    """總調度與工作都不多拿東西：要知道的都寫在前言裡，使用者看得到。"""
     run_id = rig.real_run()
     rig.write("p1", run_id)
     [result] = rig.launch(rig.card("proposal", "p1", run_id))
+    assert result["outcome"] == "created"
     dispatcher, worker = rig.program(1), rig.program(2)
     opened = rig.client.post("/api/sessions", json={"path": rig.path("app-a"), "account": "work"})
     assert opened.status_code == 200
     plain = rig.program(3)
     assert plain["argv"] == []
-    extra = {"FLEDGE_DISPATCH_RUN_ID": run_id, "FLEDGE_DISPATCH_RUN_DIR": str(rig.dispatch / "runs" / run_id)}
-    assert worker["env"] == plain["env"]
-    assert dispatcher["env"] == plain["env"] | extra and not extra.keys() & plain["env"].keys()
-    assert result["outcome"] == "created"
+    assert dispatcher["env"] == plain["env"] and worker["env"] == plain["env"]
 
 
 # --- 使用者看過之後變了，就不能照舊開 ---
