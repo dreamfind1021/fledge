@@ -51,6 +51,10 @@
 .dispatch-facts dt { color: var(--dim); }
 .dispatch-facts dd { margin: 0; white-space: break-spaces; font-family: var(--font-mono); overflow-wrap: anywhere; color: var(--text-2); }
 
+/* 按鈕剛移動過。字一直占著位置，出現和消失都不會再推動按鈕 */
+.dispatch-moved { visibility: hidden; }
+.dispatch-moved.is-on { visibility: visible; }
+
 /* 內容換掉了：說明和「看過了」放在標題下面，離「同意」遠一點，連按兩下不會一路按到同意 */
 .dispatch-renewed { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
 .dispatch-renewed .dispatch-warn { flex: 1 1 160px; }

@@ -1,10 +1,10 @@
 // 調度面板的外殼：標題、收件匣、每一輪一個內層分頁、「等你」與「進行中」兩欄。
 // 這裡只讀輪詢放進 store 的內容，自己不打任何請求；開工的卡片在 DispatchLaunch.tsx，工作清單在 DispatchWork.tsx。
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import type { DispatchState, LaunchItem, ReadStatus, RunView } from "../lib/dispatchApi";
 import { readDispatcherProject } from "../lib/appConfigGuard";
-import { useListMoves } from "../lib/dispatchLaunch";
+import { useSteadyButtons } from "../lib/useSteadyButtons";
 import { useAppStore } from "../store/useAppStore";
 import { MAX_OPERABLE_AGE_MS, READ_FAILED_AFTER, useDispatchStore } from "../store/useDispatchStore";
 import { InboxCards, NewDispatcherButton, ProposalCards } from "./DispatchLaunch";
@@ -85,8 +85,6 @@ function Runs({ data }: { data: DispatchState }) {
   const selected = runs.find((r) => r.run_id === selectedId) ?? runs[0];
   const shownId = selected?.run_id;
 
-  useListMoves(shownId ?? "", [...data.inbox.items, ...(selected?.proposals.items ?? [])]);
-
   // 沒點過時顯示的那一個也記下來，之後排序變了才不會自己跳走
   useEffect(() => {
     if (shownId !== undefined) setSelectedId(shownId);
@@ -148,8 +146,13 @@ export function Dispatch({ isActive }: { isActive: boolean }) {
   const isStale = failures >= READ_FAILED_AFTER || backendStatus === "down" || isOutdated;
   useTicking(isActive && data !== null && (data.enabled || isStale));
 
+  const page = useRef<HTMLDivElement>(null);
+  const hasLoaded = useRef(false);
+  hasLoaded.current ||= data !== null;                       // 之後清空再讀回來，不能當成第一次看到
+  useSteadyButtons(page, isActive, hasLoaded.current);
+
   return (
-    <div className="dispatch-root" data-testid="dispatch-panel">
+    <div ref={page} className="dispatch-root" data-testid="dispatch-panel">
       <div className="dispatch-page">
         <header className="dispatch-head">
           <h1>{t("title")}</h1>

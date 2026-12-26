@@ -4,7 +4,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "re
 import { useTranslation } from "react-i18next";
 import { fetchManualDraft, readDispatcherProject, type DispatchLang, type LaunchItem, type LaunchResult, type RunView } from "../lib/dispatchApi";
 import {
-  canLaunch, cardKey, dismissResult, isArriving, isDone, isManualPending, isOffered, launchItems, LAUNCH_BATCH_MAX, useAttemptStatus,
+  canLaunch, cardKey, dismissResult, isArriving, isDone, isManualPending, isOffered, lastFailure, launchItems, LAUNCH_BATCH_MAX, useAttemptStatus,
   type AttemptStatus,
 } from "../lib/dispatchLaunch";
 import { currentLang } from "../lib/dispatchPoll";
@@ -65,6 +65,13 @@ function useCodeText(): (code: string, isBlocked: boolean) => string {
     ? t(`code.${code}`) : t(isBlocked ? "code_unknown.blocked" : "code_unknown.result", { code }));
 }
 
+/** 沒開成的原因。 */
+function useFailureText(): (result: LaunchResult) => string {
+  const { t } = useTranslation("dispatch");
+  const codeText = useCodeText();
+  return (result) => (result.outcome === "never_ran" ? t("status.never_ran") : codeText(result.code ?? "", false));
+}
+
 /** 已經建立的那個程序現在怎麼樣。 */
 function createdKey(result: LaunchResult, sessions: Set<string>, tabs: Parameters<typeof isDispatchMounted>[0]): string {
   const sessionId = result.session_id ?? "";
@@ -76,6 +83,7 @@ function createdKey(result: LaunchResult, sessions: Set<string>, tabs: Parameter
 function StatusLine({ item, status }: { item: LaunchItem; status: AttemptStatus }) {
   const { t } = useTranslation("dispatch");
   const codeText = useCodeText();
+  const failureText = useFailureText();
   const tabs = useAppStore((s) => s.tabs);
   const data = useDispatchStore((s) => s.data);
   useDispatchStore((s) => s.arrivals);
@@ -91,7 +99,17 @@ function StatusLine({ item, status }: { item: LaunchItem; status: AttemptStatus 
     return say(t(createdKey(status, alive, tabs)), false);
   }
   if (status === "none") return null;
-  return say(status.outcome === "never_ran" ? t("status.never_ran") : codeText(status.code ?? "", false));
+  return say(failureText(status));
+}
+
+/** 給 `useSteadyButtons` 認按鈕用。帶著版本：同一個位置換成下一版的按鈕，也算換了一個。 */
+const guardKey = (what: string, item: LaunchItem) => `${what}:${cardKey(item)}:${item.fingerprint}`;
+
+/** 按鈕的位置剛變過，暫時不能按。字一直占著位置，出現時才不會又推動按鈕。 */
+function MovedNote() {
+  const { t } = useTranslation("dispatch");
+  const isMoving = useDispatchStore((s) => s.isMoving);
+  return <span className={`dispatch-note dispatch-moved${isMoving ? " is-on" : ""}`} aria-hidden={!isMoving}>{t("card.moved")}</span>;
 }
 
 /** 按下時內容已經太舊：說一聲，讀到新的就收掉。 */
@@ -125,14 +143,17 @@ function waitedText(t: (key: string, vars?: Record<string, number>) => string, m
 
 /** 一張卡片。內容太長時只有交接全文那一格會捲，按鈕一直看得到。
  *  要用內容的版本當 `key`：換版就整張重來，捲動位置、焦點、展開與問到一半的確認都不能留給新的一版。 */
-function Card({ item, status, tone, pick, actions, isOutdated, onSeen }: {
+function Card({ item, status, tone, pick, actions, isOutdated, isRenewed, onSeen }: {
   item: LaunchItem; status: AttemptStatus; tone: "proposal" | "inbox" | "manual";
   pick?: ReactNode; actions?: ReactNode; isOutdated?: boolean;
-  /** 給了代表內容換過、使用者還沒說看過。 */
+  /** 內容換過、使用者還沒說看過。 */
+  isRenewed?: boolean;
   onSeen?: () => void;
 }) {
   const { t } = useTranslation("dispatch");
+  const failureText = useFailureText();
   const isMoving = useDispatchStore((s) => s.isMoving);
+  const last = lastFailure(item);
   const isCollapsed = isDone(item);
   const waited = waitedText(t, item.mtime);
   return (
@@ -146,18 +167,22 @@ function Card({ item, status, tone, pick, actions, isOutdated, onSeen }: {
       </div>
       <div className="dispatch-card-body">
         {tone !== "manual" && <h3><bdi>{item.title || t("card.untitled")}</bdi></h3>}
-        {onSeen && (
+        {isRenewed && (
           <div className="dispatch-renewed">
             <p className="dispatch-warn" role="status">{t("card.renewed")}</p>
-            <button type="button" className="dispatch-btn" onClick={onSeen}>{t("card.seen")}</button>
+            {onSeen && (
+              <button type="button" className="dispatch-btn" data-guard={guardKey("seen", item)} data-guard-quiet=""
+                disabled={isMoving} onClick={onSeen}>{t("card.seen")}</button>
+            )}
           </div>
         )}
         {!isCollapsed && item.snapshot !== null && <Details snapshot={item.snapshot} />}
         <StatusLine item={item} status={status} />
+        {last !== null && <p className="dispatch-note" role="status">{t("status.last_time", { reason: failureText(last) })}</p>}
         {isOutdated && <p className="dispatch-warn" role="status">{t("status.outdated")}</p>}
         {actions !== undefined && (
           <div className="dispatch-actions">
-            {isMoving && <span className="dispatch-note">{t("card.moved")}</span>}
+            <MovedNote />
             {actions}
           </div>
         )}
@@ -183,15 +208,16 @@ function ProposalCard({ item, isPicked, canPickMore, onPick }: {
   const isOpen = isOffered(item);
   return (
     <Card
-      key={item.fingerprint} item={item} status={status} tone="proposal" isOutdated={isOutdated} onSeen={isSeen ? undefined : markSeen}
+      key={item.fingerprint} item={item} status={status} tone="proposal" isOutdated={isOutdated} isRenewed={!isSeen} onSeen={markSeen}
       pick={isOpen && (
         <label className="dispatch-pick">
-          <input type="checkbox" checked={isPicked} disabled={!isSeen || !canLaunch(item) || (!isPicked && !canPickMore)} onChange={onPick} />
+          <input type="checkbox" data-guard={guardKey("pick", item)} data-guard-quiet="" checked={isPicked} disabled={!isSeen || !canLaunch(item) || (!isPicked && !canPickMore)} onChange={onPick} />
           {t("card.pick")}
         </label>
       )}
       actions={isOpen ? (
-        <button type="button" className="dispatch-btn dispatch-btn-primary" disabled={!isSeen || !canLaunch(item)}
+        <button type="button" className="dispatch-btn dispatch-btn-primary" data-guard={guardKey("agree", item)}
+          disabled={!isSeen || !canLaunch(item)}
           onClick={() => report(launchItems([item]))}>{t("card.agree")}</button>
       ) : undefined}
     />
@@ -224,7 +250,9 @@ export function ProposalCards({ run }: { run: RunView }) {
       ))}
       {chosen.length > 0 && (
         <div className="dispatch-batch">
-          <button type="button" className="dispatch-btn dispatch-btn-primary" disabled={!chosen.every((i) => canLaunch(i))}
+          <MovedNote />
+          <button type="button" className="dispatch-btn dispatch-btn-primary" data-guard={`batch:${chosen.map((i) => i.fingerprint).join()}`}
+            disabled={!chosen.every((i) => canLaunch(i))}
             onClick={() => {
               const count = launchItems(chosen);
               report(count);
@@ -240,11 +268,14 @@ export function ProposalCards({ run }: { run: RunView }) {
 
 // ---- 收件匣 ----
 
-/** 可能處理過的要多按一次。放在卡片裡面：換了內容或語言，問到一半的就不算。 */
-function InboxActions({ item, isSeen, onAgree }: { item: LaunchItem; isSeen: boolean; onAgree: () => void }) {
+/** 可能處理過的要按兩次，內容換過時第一下就算看過了。放在卡片裡面：換了內容或語言，問到一半的就不算。 */
+function InboxActions({ item, isSeen, markSeen, onAgree }: {
+  item: LaunchItem; isSeen: boolean; markSeen: () => void; onAgree: () => void;
+}) {
   const { t } = useTranslation("dispatch");
   const [isAsking, setAsking] = useState(false);
   const agree = () => {
+    if (!isSeen) markSeen();
     setAsking(item.maybe_processed && !isAsking);
     if (!item.maybe_processed || isAsking) onAgree();
   };
@@ -252,7 +283,8 @@ function InboxActions({ item, isSeen, onAgree }: { item: LaunchItem; isSeen: boo
     <>
       {isAsking && <span className="dispatch-note">{t("earlier.ask")}</span>}
       {isAsking && <button type="button" className="dispatch-btn" onClick={() => setAsking(false)}>{t("card.cancel")}</button>}
-      <button type="button" className="dispatch-btn dispatch-btn-primary" disabled={!isSeen || !canLaunch(item)} onClick={agree}>
+      <button type="button" className="dispatch-btn dispatch-btn-primary" data-guard={guardKey(isAsking ? "confirm" : "agree", item)}
+        disabled={(!isSeen && !item.maybe_processed) || !canLaunch(item)} onClick={agree}>
         {t(isAsking ? "earlier.confirm" : "card.agree")}
       </button>
     </>
@@ -267,9 +299,9 @@ function InboxCard({ item }: { item: LaunchItem }) {
   return (
     <Card
       key={`${i18n.language}:${item.fingerprint}`} item={item} status={status} tone="inbox" isOutdated={isOutdated}
-      onSeen={isSeen ? undefined : markSeen}
+      isRenewed={!isSeen} onSeen={item.maybe_processed ? undefined : markSeen}
       actions={isOffered(item)
-        ? <InboxActions item={item} isSeen={isSeen} onAgree={() => report(launchItems([item]))} /> : undefined}
+        ? <InboxActions item={item} isSeen={isSeen} markSeen={markSeen} onAgree={() => report(launchItems([item]))} /> : undefined}
     />
   );
 }
@@ -304,11 +336,8 @@ export function InboxCards() {
 
 interface Draft { item: LaunchItem; lang: DispatchLang; bootId: string }
 
-function DraftCard({ draft, notice, onClose, onRetry }: {
-  draft: Draft; notice: LaunchResult | null; onClose: () => void; onRetry: (result: LaunchResult) => void;
-}) {
+function DraftCard({ draft, onClose, onRetry }: { draft: Draft; onClose: () => void; onRetry: () => void }) {
   const { t } = useTranslation("dispatch");
-  const codeText = useCodeText();
   const { item, lang } = draft;
   const status = useAttemptStatus(item);
   const [isOutdated, report] = useOutdatedNotice();
@@ -318,20 +347,12 @@ function DraftCard({ draft, notice, onClose, onRetry }: {
   const canRetry = result !== null && isOffered(item);      // 沒開成、可以再來：要拿一份新的草稿重新確認
   useEffect(() => {
     if (isCreated) onClose();                                // 分頁會自己掛上、切過去
-    else if (canRetry) {
-      dismissResult(cardKey(item));                          // 原因帶到新的一份上說
-      onRetry(result);
-    }
+    else if (canRetry) onRetry();                            // 原因留在 store，由外面說
   });
   const isWaiting = status === "sending" || status === "unknown";
   return (
     <div className="dispatch-draft">
       <TrustNote />
-      {notice !== null && (
-        <p className="dispatch-warn" role="status">
-          {notice.outcome === "never_ran" ? t("status.never_ran") : codeText(notice.code ?? "", false)}
-        </p>
-      )}
       <Card
         item={item} status={status} tone="manual" isOutdated={isOutdated}
         actions={
@@ -343,7 +364,7 @@ function DraftCard({ draft, notice, onClose, onRetry }: {
               }}>{t(isLost ? "new.dismiss" : "card.cancel")}</button>
             )}
             {isOffered(item) && (
-              <button type="button" className="dispatch-btn dispatch-btn-primary" disabled={!canLaunch(item, lang)}
+              <button type="button" className="dispatch-btn dispatch-btn-primary" data-guard={guardKey("start", item)} disabled={!canLaunch(item, lang)}
                 onClick={() => report(launchItems([item], lang))}>{t("new.confirm")}</button>
             )}
           </>
@@ -353,10 +374,10 @@ function DraftCard({ draft, notice, onClose, onRetry }: {
   );
 }
 
-/** 草稿的畫面已經收掉的那幾次（換了語言、離開面板）：還沒有答案的、沒開成的，都要留著說。 */
+/** 不是眼前這份草稿的那幾次：還沒有答案的、沒開成的，都在這裡說，換了語言、離開面板再回來也還在。 */
 function EarlierDrafts({ shownKey }: { shownKey: string | null }) {
   const { t } = useTranslation("dispatch");
-  const codeText = useCodeText();
+  const failureText = useFailureText();
   const attempts = useDispatchStore((s) => s.attempts);
   const results = useDispatchStore((s) => s.results);
   const isHidden = (key: string) => key.startsWith("manual:") && key !== shownKey;
@@ -367,9 +388,7 @@ function EarlierDrafts({ shownKey }: { shownKey: string | null }) {
       {failed.map(([key, { result }]) => (
         <div key={key} className="dispatch-draft">
           <div className="dispatch-renewed">
-            <p className="dispatch-warn" role="status">
-              {result.outcome === "never_ran" ? t("status.never_ran") : codeText(result.code ?? "", false)}
-            </p>
+            <p className="dispatch-warn" role="status">{failureText(result)}</p>
             <button type="button" className="dispatch-btn" onClick={() => dismissResult(key)}>{t("new.dismiss")}</button>
           </div>
         </div>
@@ -384,18 +403,15 @@ export function NewDispatcherButton() {
   const hasDispatcher = useAppStore((s) => readDispatcherProject(s.config) !== "");
   const bootId = useDispatchStore((s) => s.data?.boot_id);
   const [phase, setPhase] = useState<"closed" | "loading" | "failed" | "busy" | Draft>("closed");
-  const [notice, setNotice] = useState<LaunchResult | null>(null);
   const asked = useRef(0);                                   // 只認最後一次問的
 
   const close = () => {
     asked.current += 1;
     setPhase("closed");
-    setNotice(null);
   };
-  const open = (from: LaunchResult | null) => {
+  const open = () => {
     const { port } = useAppStore.getState();
     const { data, canAct } = useDispatchStore.getState();
-    setNotice(from);
     if (port === null || data === null || !canAct()) {
       setPhase("failed");
       return;
@@ -423,12 +439,12 @@ export function NewDispatcherButton() {
     <>
       <button type="button" className="dispatch-btn dispatch-new" aria-expanded={phase !== "closed"}
         disabled={phase === "loading" || isPending || !useDispatchStore.getState().canAct()}
-        onClick={() => (phase === "closed" || draft === null ? open(null) : close())}>{t("new.button")}</button>
+        onClick={() => (phase === "closed" || draft === null ? open() : close())}>{t("new.button")}</button>
       {phase === "loading" && <p className="dispatch-note dispatch-draft">{t("loading")}</p>}
       {(phase === "failed" || phase === "busy") && <p className="dispatch-warn dispatch-draft" role="status">{t(`new.${phase}`)}</p>}
       <EarlierDrafts shownKey={draft !== null && !isInvalid ? cardKey(draft.item) : null} />
       {draft !== null && !isInvalid && (
-        <DraftCard key={cardKey(draft.item)} draft={draft} notice={notice} onClose={close} onRetry={open} />
+        <DraftCard key={cardKey(draft.item)} draft={draft} onClose={close} onRetry={open} />
       )}
     </>
   );

@@ -72,8 +72,8 @@ export interface Attempt extends Moment {
   phase: "sending" | "unknown";
 }
 
-/** 這個畫面得到的結果，和它是哪一版內容的。 */
-export interface OwnResult { result: LaunchResult; fingerprint: string }
+/** 這個畫面得到的結果、它是哪一版內容的、比哪一次讀取晚。 */
+export interface OwnResult { result: LaunchResult; fingerprint: string; afterSeq: number }
 
 /** 開好了、還沒第一次掛上分頁的程序。 */
 export interface Arrival {
@@ -148,7 +148,7 @@ interface DispatchStore {
   closings: Record<string, Closing>;      // 以 session_id 為鍵
   /** 使用者看過每張卡片的哪一版（指紋），鍵帶著啟動編號。放在這裡而不是卡片裡：卡片從清單消失一輪再回來也要記得。 */
   seen: Record<string, string>;
-  isMoving: boolean;                      // 卡片的位置剛變過：這時按下的不算
+  isMoving: boolean;                      // 按鈕的位置剛變過：這時按下的不算
   resetForSidecar: () => void;
   /** `asked`＝送出這次讀取的當下的 `pendingEnds`（同一個陣列）：回來的內容可能比之後發生的事還舊。
    *  回傳有沒有採用。 */

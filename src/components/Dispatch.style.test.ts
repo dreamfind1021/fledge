@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { THEMES } from "../lib/themeIds";
 import {
-  baseLevel, containerBlock, contrast, cssRules, decl, readCss, rootBlock, stripComments, themeBlock, tokenNames,
+  baseLevel, containerBlock, contrast, cssRules, decl, hasDecl, readCss, rootBlock, stripComments, themeBlock, tokenNames,
 } from "../testing/cssRules";
 
 // 調度面板與側欄入口的樣式防線。
@@ -117,6 +117,13 @@ describe("Dispatch.css 的規矩", () => {
     expect(decl(base, ".dispatch-text", "white-space")).toBe("pre-wrap");
     expect(decl(base, ".dispatch-text", "overflow-wrap")).toBe("anywhere");
     expect(css).not.toMatch(/\.dispatch-card(-body)? \{[^}]*(max-height|overflow: auto)/);
+  });
+
+  it("「清單剛變動」一直占著位置：出現和消失都不會再推動按鈕", () => {
+    expect(hasDecl(base, ".dispatch-moved", "visibility")).toBe(true);
+    expect(decl(base, ".dispatch-moved", "visibility")).toBe("hidden");
+    expect(decl(base, ".dispatch-moved.is-on", "visibility")).toBe("visible");
+    expect(hasDecl(base, ".dispatch-moved", "display")).toBe(false);
   });
 
   it("名稱與路徑裡的連續空白看得出來，不會和只差空白的另一個一樣", () => {

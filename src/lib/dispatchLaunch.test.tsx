@@ -208,12 +208,32 @@ describe("結果", () => {
 
   it("內容換了一版：上一版的結果不再算數；失聯的仍然不能按", async () => {
     onLaunch = (body) => reply(200, { boot_id: "b1", results: [
-      refused(body.items[0].attempt_id, "gone"), refused(body.items[1].attempt_id, "start_lost", "failed")] });
+      refused(body.items[0].attempt_id, "run_quota"), refused(body.items[1].attempt_id, "start_lost", "failed")] });
     await agree(item(), item({ id: "p2" }));
-    expect(status()).toMatchObject({ code: "gone" });
+    expect(status()).toMatchObject({ code: "run_quota" });
+    expect(launch.lastFailure(item())).toBeNull();
     expect(status(item({ fingerprint: "new" }))).toBe("none");
-    expect(status(item({ fingerprint: "new", result: refused("old", "gone") }))).toBe("none");
+    expect(launch.lastFailure(item({ fingerprint: "new" }))).toMatchObject({ code: "run_quota" });      // 原因還是要說
+    expect(launch.lastFailure(item({ id: "p2", fingerprint: "new" }))).toBeNull();
     expect(launch.isOffered(item({ id: "p2", fingerprint: "new" }))).toBe(false);
+  });
+
+  it("說檔案不見了，之後讀到的內容又看得到：不再說現在不見，只說上一次", async () => {
+    onState = () => new Promise(() => {});
+    onLaunch = (body) => reply(200, { boot_id: "b1", results: [refused(body.items[0].attempt_id, "gone")] });
+    await agree(item());
+    expect(status()).toMatchObject({ code: "gone" });            // 收到的當下，畫面上還是舊的內容
+    expect(launch.lastFailure(item())).toBeNull();
+    onState = () => reply(200, state());
+    await wait(14_000);
+    expect(status()).toBe("none");
+    expect(launch.lastFailure(item())).toMatchObject({ code: "gone" });
+  });
+
+  it("「內容變了」不必再說上一次", async () => {
+    onLaunch = (body) => reply(200, { boot_id: "b1", results: [refused(body.items[0].attempt_id, "stale")] });
+    await agree(item());
+    expect(launch.lastFailure(item({ fingerprint: "new" }))).toBeNull();
   });
 
   it("伺服器記得的「檔案不見了」「內容變了」：檔案現在明明在，就不說", () => {
@@ -495,16 +515,26 @@ describe("第一次掛上分頁", () => {
     expect(store().arrivals).toEqual([]);
   });
 
-  it("移除等待紀錄的那一刻連線斷了：不掛上", async () => {
+  it.each<[string, () => void]>([
+    ["連線斷了", () => app.setState({ backendStatus: "suspect" })],
+    ["開始關它", () => dispatch.setState({ closings: { s1: { bootId: "b1", phase: "sending", afterSeq: 0, sentAt: { wall: 0, mono: 0 } } } })],
+    ["使用者掛上了", () => { app.getState().attachSession({ sessionId: "s1", projectPath: "/p", account: "work", title: "t", role: "worker", runId: "r1", ws: null, reattach: true, activate: true }); }],
+  ])("移除等待紀錄的那一刻%s：不自動掛上", async (_name, meanwhile) => {
     onState = busy;
     await agree(item());
-    dispatch.subscribe((s, before) => {
-      if (before.arrivals.length > 0 && s.arrivals.length === 0) app.setState({ backendStatus: "suspect" });
+    let count = -1;
+    const stop = dispatch.subscribe((s, before) => {
+      if (count >= 0 || before.arrivals.length === 0 || s.arrivals.length > 0) return;
+      meanwhile();
+      count = tabs().length;
     });
+    const attach = vi.spyOn(app.getState(), "attachSession");
     onState = () => reply(200, withWorker());
     await wait(4000);
-    expect(app.getState().backendStatus).toBe("suspect");
-    expect(tabs()).toEqual([]);
+    expect(store().arrivals).toEqual([]);
+    stop();
+    expect(tabs()).toHaveLength(count);
+    expect(attach).toHaveBeenCalledTimes(count);
   });
 
   it("所屬的一輪已經結束、工作還活著：照樣掛上，那一輪不恢復", async () => {

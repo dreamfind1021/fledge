@@ -25,7 +25,7 @@
   "disabled": "調度功能已關閉。",
   "config_unreadable": "設定檔讀不出來。",
   "skipped": "略過檔名不合格的檔案：{{n}} 個。",
-  "truncated": "檔案太多，還有更多沒有列出。刪掉一些檔案之後就看得到。",
+  "truncated": "檔案太多，較舊的請求可能沒有列出。刪掉一些檔案之後就看得到。",
   "inbox": {
     "title": "收件匣",
     "empty": "目前沒有請求。",
@@ -84,7 +84,8 @@
     "unattached": "已建立，分頁還沒掛上。",
     "exited": "開過，程式已經結束。",
     "never_ran": "這一次沒有開工，可以再按。",
-    "outdated": "內容太舊，等更新後再按。"
+    "outdated": "內容太舊，等更新後再按。",
+    "last_time": "上一次：{{reason}}"
   },
   "earlier": {
     "title": "較早的請求（{{n}}）",

@@ -1,7 +1,7 @@
 // 開工：送出使用者同意的卡片、沒收到回應時一直問到有答案、開好之後第一次掛上分頁。
 //
 // 狀態放在調度的 store，輪詢才知道還有事要問；這裡掛在 App，跟面板開不開無關。
-import { useEffect, useLayoutEffect, useRef } from "react";
+import { useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import { useAppStore } from "../store/useAppStore";
 import { isBootGone, now, useDispatchStore, type Arrival, type Attempt } from "../store/useDispatchStore";
@@ -23,15 +23,32 @@ const isFinal = (result: LaunchResult | null | undefined) =>
 
 export type AttemptStatus = "none" | "sending" | "unknown" | LaunchResult;
 
+/** 這個畫面最近一次按下的結果。`isPast`＝說的已經不是眼前這份：內容換了一版，或說它不見了、之後又讀得到。
+ *  永久的（開過、可能開過）跟著編號走，不會過去。 */
+function ownResult(item: LaunchItem): { result: LaunchResult; isPast: boolean } | null {
+  const { results, sent } = useDispatchStore.getState();
+  const mine = results[cardKey(item)];
+  if (!mine) return null;
+  const isBack = mine.result.code === "gone" && item.snapshot !== null && (sent?.seq ?? 0) > mine.afterSeq;
+  return { result: mine.result, isPast: !isFinal(mine.result) && (mine.fingerprint !== item.fingerprint || isBack) };
+}
+
 function statusOf(item: LaunchItem): AttemptStatus {
-  const { attempts, results } = useDispatchStore.getState();
-  const key = cardKey(item);
-  if (attempts[key]) return attempts[key].phase;
-  const mine = results[key];
-  if (mine) return isFinal(mine.result) || mine.fingerprint === item.fingerprint ? mine.result : "none";   // 上一版的結果不能套在新的一版上
+  const { attempts } = useDispatchStore.getState();
+  const attempt = attempts[cardKey(item)];
+  if (attempt) return attempt.phase;
+  const mine = ownResult(item);
+  if (mine) return mine.isPast ? "none" : mine.result;
   // 重新載入之後只剩伺服器記得的。檔案明明在、內容也是現在這份，就不能說它不見了或變了
   const theirs = item.result;
   return theirs === null || (item.snapshot !== null && (theirs.code === "gone" || theirs.code === "stale")) ? "none" : theirs;
+}
+
+/** 上一次按下為什麼沒開成。卡片換了一版也要說：收件匣沒開成就會重配編號，沒有人改也會換。
+ *  「內容變了」不用，換版的提示已經說了。 */
+export function lastFailure(item: LaunchItem): LaunchResult | null {
+  const mine = ownResult(item);
+  return mine?.isPast && mine.result.code !== "stale" ? mine.result : null;
 }
 
 /** 這一張的狀態：正在送、結果不明、最近一次的結果。 */
@@ -59,28 +76,6 @@ export const isDone = (item: LaunchItem) => {
   return item.state === "created" || (typeof status === "object" && status.outcome === "created");
 };
 
-/** 卡片的位置變過之後，這麼久之內按下的不算：手是照變動前的畫面按的，那個位置現在可能是別張卡片。 */
-const SETTLE_MS = 1000;
-
-/** 看著畫面上的卡片：數量、順序變了，或有一張收起來，就暫停一下。`view` 換了是使用者自己切過去的，不算。 */
-export function useListMoves(view: string, items: LaunchItem[]): void {
-  useDispatchStore((s) => s.attempts);
-  useDispatchStore((s) => s.results);
-  const shape = JSON.stringify(items.map((i) => [cardKey(i), isDone(i)]));
-  const last = useRef({ view, shape });
-  useLayoutEffect(() => {
-    const before = last.current;
-    last.current = { view, shape };
-    if (before.view !== view || before.shape === shape) return;
-    useDispatchStore.setState({ isMoving: true });
-    const timer = setTimeout(() => useDispatchStore.setState({ isMoving: false }), SETTLE_MS);
-    return () => {
-      clearTimeout(timer);
-      useDispatchStore.setState({ isMoving: false });      // 又變了的話，接著那一次會再設
-    };
-  }, [view, shape]);
-}
-
 /** 現在按下去能不能送。`lang` 是這張卡片用哪個語言組的：換了語言，前言就和使用者看到的不同。
  *  每次都用當下的時間與連線判斷，按下的那一刻一定要再問一次。 */
 export function canLaunch(item: LaunchItem, lang = useDispatchStore.getState().sent?.lang): boolean {
@@ -103,6 +98,9 @@ export function launchItems(items: LaunchItem[], lang = useDispatchStore.getStat
   useDispatchStore.setState((s) => {
     const results = { ...s.results };
     attempts.forEach((a) => delete results[cardKey(a.item)]);
+    // 手動的每次都是新編號：又試一次，前一次「可以再試」的說明就過時了。可能開過的那種留著
+    const isRetried = (key: string) => key.startsWith("manual:") && !isFinal(results[key].result);
+    if (attempts.some((a) => a.item.kind === "manual")) Object.keys(results).filter(isRetried).forEach((key) => delete results[key]);
     return { results, attempts: { ...s.attempts, ...Object.fromEntries(attempts.map((a) => [cardKey(a.item), a])) } };
   });
 
@@ -159,7 +157,7 @@ function conclude(attempt: Attempt, result: LaunchResult | undefined): void {
   }];
   useDispatchStore.setState((s) => {
     const { [key]: _done, ...attempts } = s.attempts;
-    return { attempts, results: { ...s.results, [key]: { result, fingerprint: attempt.fingerprint } }, arrivals: [...s.arrivals, ...arrival] };
+    return { attempts, results: { ...s.results, [key]: { result, fingerprint: attempt.fingerprint, afterSeq: countReads() } }, arrivals: [...s.arrivals, ...arrival] };
   });
   readAgain();          // 不論開成沒有，卡片與名額都變了
 }
@@ -206,20 +204,15 @@ function welcomeArrivals(dispatcherTitle: (runId: string) => string): void {
     const run = data.runs.find((r) => r.run_id === arrival.runId);
     const worker = run?.workers.find((w) => w.session_id === arrival.sessionId);
     const isDispatcherAlive = run?.dispatcher.session_id === arrival.sessionId && run.dispatcher.alive;
-    // 不管現在還掛不掛著：有分頁就代表已經掛過一次，之後只能由使用者按
-    const wasMounted = useAppStore.getState().tabs.some((t) => t.sessionId === arrival.sessionId);
     const isAlive = arrival.role === "worker" ? worker !== undefined
       : isDispatcherAlive && run.active && !store.localEnded.includes(arrival.runId);
-    // 已經掛過、已經結束、使用者要關它：都不自動開
-    if (wasMounted || !isAlive || store.closings[arrival.sessionId]) {
-      removeArrival(arrival.sessionId);
-      continue;
-    }
-    if (!store.canAct()) continue;                    // 內容太舊：等下一份
+    if (isAlive && !store.canAct()) continue;         // 內容太舊：等下一份
     removeArrival(arrival.sessionId);                 // 先移除：開分頁會同步通知訂閱者
-    // 送出之後斷過線的不自動開，由工作清單的「掛上」接手。移除之後才看：通知訂閱者時，連線可能就在那時換掉
+    // 都在移除之後才看：移除也會通知訂閱者，下面每一項都可能就在那時變掉。
+    // 有分頁就代表已經掛過一次，不管還掛不掛著；送出之後斷過線的，由工作清單的「掛上」接手
     const latest = useDispatchStore.getState();
-    if (latest.link !== arrival.link || !latest.canAct()) continue;
+    const wasMounted = useAppStore.getState().tabs.some((t) => t.sessionId === arrival.sessionId);
+    if (!isAlive || wasMounted || latest.closings[arrival.sessionId] || latest.link !== arrival.link || !latest.canAct()) continue;
     const from = arrival.role === "worker" ? worker! : run!.dispatcher;
     useAppStore.getState().attachSession({
       sessionId: arrival.sessionId, projectPath: from.project_path, account: from.account,

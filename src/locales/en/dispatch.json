@@ -25,7 +25,7 @@
   "disabled": "Dispatch is turned off.",
   "config_unreadable": "The settings file can't be read.",
   "skipped": "Files skipped because of invalid names: {{n}}.",
-  "truncated": "Too many files. There are more that aren't listed. Delete some files to see the rest.",
+  "truncated": "Too many files. Older requests may not be listed. Delete some files to see the rest.",
   "inbox": {
     "title": "Inbox",
     "empty": "No requests right now.",
@@ -84,7 +84,8 @@
     "unattached": "Created, but its tab isn't attached yet.",
     "exited": "It started, and the process has ended.",
     "never_ran": "It didn't start this time. You can try again.",
-    "outdated": "This content is too old. Wait for an update, then try again."
+    "outdated": "This content is too old. Wait for an update, then try again.",
+    "last_time": "Last time: {{reason}}"
   },
   "earlier": {
     "title": "Earlier requests ({{n}})",
