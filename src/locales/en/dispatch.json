@@ -25,16 +25,16 @@
   "disabled": "Dispatch is turned off.",
   "config_unreadable": "The settings file can't be read.",
   "skipped": "Files skipped because of invalid names: {{n}}.",
-  "truncated": "Too many files. There are more that aren't listed.",
+  "truncated": "Too many files. There are more that aren't listed. Delete some files to see the rest.",
   "inbox": {
     "title": "Inbox",
     "empty": "No requests right now.",
-    "unreadable": "The inbox can't be read."
+    "unreadable": "The inbox can't be read. It may be a permissions problem: the folder must be yours, and nobody else may write to it."
   },
   "waiting": {
     "title": "Waiting for you",
     "empty": "No requests right now.",
-    "unreadable": "The proposals can't be read."
+    "unreadable": "The proposals can't be read. It may be a permissions problem: the folder must be yours, and nobody else may write to it."
   },
   "working": {
     "title": "In progress",
@@ -46,5 +46,83 @@
     "pending": "To approve: {{n}}",
     "ended": "Ended",
     "none": "No dispatcher yet."
+  },
+  "kind": {
+    "proposal": "Work",
+    "inbox": "Request",
+    "manual": "New dispatcher"
+  },
+  "card": {
+    "untitled": "Untitled",
+    "project": "Project",
+    "account": "Account",
+    "config_dir": "Config folder",
+    "ws": "Work ID",
+    "brief": "Brief: {{chars}} characters, {{lines}} lines",
+    "brief_label": "Brief",
+    "more_below": "There's more below. Scroll to read it all.",
+    "no_brief": "There's no brief. Tell it what to do in its tab once it's open.",
+    "preamble": "What Fledge adds at the start",
+    "trust": "If the project hasn't been trusted in Claude Code yet, the new tab asks about that first.",
+    "waited_now": "Just now",
+    "waited_minutes": "{{n}} min ago",
+    "waited_hours": "{{n}} h ago",
+    "pick": "Select",
+    "agree": "Approve",
+    "agree_picked": "Approve selected: {{n}}",
+    "pick_max": "Up to {{n}} at a time.",
+    "cancel": "Cancel"
+  },
+  "status": {
+    "sending": "Starting…",
+    "unknown": "Not sure yet whether it started. Checking…",
+    "arriving": "Created. Waiting for an update…",
+    "open": "Started.",
+    "unattached": "Created, but its tab isn't attached yet.",
+    "exited": "It started, and the process has ended.",
+    "never_ran": "It didn't start this time. You can try again.",
+    "outdated": "This content is too old. Wait for an update, then try again."
+  },
+  "earlier": {
+    "title": "Earlier requests ({{n}})",
+    "desc": "These may have been handled already. Fledge never deletes the files; you can delete the ones you don't need. They're in the dispatch/inbox folder next to the settings file (~/.fledge/dispatch/inbox by default).",
+    "ask": "This one may have been handled already. Start it again?",
+    "confirm": "Yes, start it"
+  },
+  "new": {
+    "button": "New dispatcher",
+    "confirm": "Start",
+    "failed": "Can't get the content right now. Wait for the status to update, then try again.",
+    "busy": "Busy right now. Please try again."
+  },
+  "code": {
+    "unreadable": "This file can't be read.",
+    "id_mismatch": "The ID inside the file doesn't match its file name.",
+    "id_reused": "This ID was already used and the content has changed. Submit it again with a new ID.",
+    "start_lost": "Contact was lost while starting. It may have run, so it can't be approved again. It takes up a slot until Fledge restarts. Submit it again with a new ID.",
+    "title_invalid": "The title can't be used. It may be empty, too long, on several lines, or contain invisible characters or command symbols.",
+    "brief_empty": "There's no brief.",
+    "brief_too_long": "The brief is too long. The limit is 8,000 characters.",
+    "brief_has_control": "The brief contains invisible characters.",
+    "project_unknown": "This project isn't in the sidebar.",
+    "project_missing": "This project's folder can't be found.",
+    "project_is_dispatcher": "This is the dispatcher's own project, so work can't be started in it.",
+    "account_unresolved": "This project's account isn't set up.",
+    "account_ambiguous": "This folder is in the sidebar more than once with different accounts, so it's unclear which one to use.",
+    "config_unreadable": "The settings file can't be read.",
+    "path_unsupported": "The path or account contains invisible characters or @, so it can't be used.",
+    "run_ended": "This run has ended, so no new work can be started.",
+    "stale": "The content has changed. Read the new version before approving.",
+    "already_handled": "This one was already handled.",
+    "run_quota": "This run has reached its limit of work, including any that lost contact while starting and still take up a slot.",
+    "total_quota": "All dispatchers together have reached the limit of work, including any that lost contact while starting and still take up a slot.",
+    "attempt_cancelled": "This attempt was cancelled and nothing started. Approve it again if you still want it.",
+    "shutting_down": "Fledge is closing, so nothing started.",
+    "gone": "The file is gone, so nothing started.",
+    "spawn_failed": "It didn't start. You can try again."
+  },
+  "code_unknown": {
+    "blocked": "It can't be started right now ({{code}}).",
+    "result": "It didn't start ({{code}})."
   }
 }

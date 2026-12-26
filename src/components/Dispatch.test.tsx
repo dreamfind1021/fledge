@@ -49,7 +49,7 @@ const configWith = (dispatcher: string) => ({
 const NOW = new Date("2026-01-01T00:00:00Z").getTime();
 /** 這麼久以前送出的讀取。 */
 const sentAgo = (ms = 0) => (
-  { port: 1234, link: useDispatchStore.getState().link, wall: Date.now() - ms, mono: performance.now() - ms });
+  { port: 1234, link: useDispatchStore.getState().link, seq: 1, lang: "en" as const, wall: Date.now() - ms, mono: performance.now() - ms });
 const show = (data: DispatchState | null, over: Partial<ReturnType<typeof useDispatchStore.getState>> = {}) =>
   act(() => { useDispatchStore.setState({ data, sent: data ? sentAgo() : null, failures: 0, ...over }); });
 const text = () => screen.getByTestId("dispatch-panel").textContent ?? "";

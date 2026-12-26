@@ -25,16 +25,16 @@
   "disabled": "調度功能已關閉。",
   "config_unreadable": "設定檔讀不出來。",
   "skipped": "略過檔名不合格的檔案：{{n}} 個。",
-  "truncated": "檔案太多，還有更多沒有列出。",
+  "truncated": "檔案太多，還有更多沒有列出。刪掉一些檔案之後就看得到。",
   "inbox": {
     "title": "收件匣",
     "empty": "目前沒有請求。",
-    "unreadable": "收件匣讀不出來。"
+    "unreadable": "收件匣讀不出來。可能是權限不對：資料夾要是你自己的，而且別人不能寫入。"
   },
   "waiting": {
     "title": "等你",
     "empty": "目前沒有請求。",
-    "unreadable": "提案讀不出來。"
+    "unreadable": "提案讀不出來。可能是權限不對：資料夾要是你自己的，而且別人不能寫入。"
   },
   "working": {
     "title": "進行中",
@@ -46,5 +46,83 @@
     "pending": "待同意 {{n}}",
     "ended": "已結束",
     "none": "還沒有總調度。"
+  },
+  "kind": {
+    "proposal": "開工",
+    "inbox": "請求",
+    "manual": "新的總調度"
+  },
+  "card": {
+    "untitled": "沒有標題",
+    "project": "專案",
+    "account": "帳號",
+    "config_dir": "設定目錄",
+    "ws": "工作編號",
+    "brief": "交接內容：{{chars}} 字、{{lines}} 行",
+    "brief_label": "交接內容",
+    "more_below": "下面還有，往下捲看完",
+    "no_brief": "沒有交接內容，開好後直接在分頁裡交代。",
+    "preamble": "Fledge 加在前面的說明",
+    "trust": "專案還沒在 Claude Code 信任過的話，新分頁會先問要不要信任。",
+    "waited_now": "剛剛",
+    "waited_minutes": "{{n}} 分鐘前",
+    "waited_hours": "{{n}} 小時前",
+    "pick": "勾選",
+    "agree": "同意",
+    "agree_picked": "同意勾選的 {{n}} 件",
+    "pick_max": "一次最多 {{n}} 件。",
+    "cancel": "取消"
+  },
+  "status": {
+    "sending": "正在開工…",
+    "unknown": "還不知道有沒有開成，正在確認…",
+    "arriving": "已建立，等待更新…",
+    "open": "已開工。",
+    "unattached": "已建立，分頁還沒掛上。",
+    "exited": "開過，程式已經結束。",
+    "never_ran": "這一次沒有開工，可以再按。",
+    "outdated": "內容太舊，等更新後再按。"
+  },
+  "earlier": {
+    "title": "較早的請求（{{n}}）",
+    "desc": "這些可能已經處理過。Fledge 不會刪除檔案；不需要的可以自己刪，檔案在設定檔旁邊的 dispatch/inbox 資料夾（預設是 ~/.fledge/dispatch/inbox）。",
+    "ask": "這一筆可能處理過，確定要再開一次？",
+    "confirm": "確定開工"
+  },
+  "new": {
+    "button": "新的總調度",
+    "confirm": "開始",
+    "failed": "現在拿不到內容，等狀態更新後再試一次。",
+    "busy": "正在忙，請再試一次。"
+  },
+  "code": {
+    "unreadable": "這個檔案讀不出來。",
+    "id_mismatch": "檔案裡的編號和檔名不同。",
+    "id_reused": "這個編號用過了，內容又換過。請換一個新編號重提。",
+    "start_lost": "啟動途中失去聯絡，可能開過，所以不能再按。它會占住名額，直到重新啟動 Fledge。請換一個新編號重提。",
+    "title_invalid": "標題不能用：可能是空白、太長、有換行、含看不見的字，或含指令符號。",
+    "brief_empty": "沒有交接內容。",
+    "brief_too_long": "交接內容太長，最多 8,000 字。",
+    "brief_has_control": "交接內容含看不見的字。",
+    "project_unknown": "這個專案不在側欄裡。",
+    "project_missing": "找不到這個專案的資料夾。",
+    "project_is_dispatcher": "這是總調度自己的專案，不能拿來開工作。",
+    "account_unresolved": "這個專案的帳號沒有設定好。",
+    "account_ambiguous": "這個資料夾在側欄出現不只一次，帳號不同，不知道要用哪一個。",
+    "config_unreadable": "設定檔讀不出來。",
+    "path_unsupported": "路徑或帳號含看不見的字或 @，不能用。",
+    "run_ended": "這一輪已經結束，不能再開新工作。",
+    "stale": "內容已經變了，請看過新的內容再同意。",
+    "already_handled": "這一筆已經處理過了。",
+    "run_quota": "這一輪的工作已經到上限，包含啟動途中失去聯絡、還占著名額的。",
+    "total_quota": "全部總調度的工作合計已經到上限，包含啟動途中失去聯絡、還占著名額的。",
+    "attempt_cancelled": "這一次已經作廢，沒有開工。要開的話請再按一次。",
+    "shutting_down": "Fledge 正在關閉，沒有開工。",
+    "gone": "這個檔案已經不見了，沒有開工。",
+    "spawn_failed": "沒有開成，可以再試一次。"
+  },
+  "code_unknown": {
+    "blocked": "現在不能開工（{{code}}）。",
+    "result": "沒有開成（{{code}}）。"
   }
 }

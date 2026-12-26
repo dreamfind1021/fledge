@@ -8,6 +8,7 @@ import { formatPathsForPaste } from "./lib/dropPath";
 import { applyTermFontAction, termFontActionForKey } from "./lib/termFontSize";
 import { useAppStore } from "./store/useAppStore";
 import { useDispatchStore } from "./store/useDispatchStore";
+import { useDispatchLaunches } from "./lib/dispatchLaunch";
 import { useDispatchPoller } from "./lib/dispatchPoll";
 import { dispatcherRunId, isDispatcherGone, needsCloseConfirm } from "./lib/liveTab";
 import { displayTabTitle } from "./lib/tabTitle";
@@ -298,6 +299,7 @@ function App() {
 
   // 調度面板的輪詢掛在這裡：面板開不開都要讀得到
   useDispatchPoller();
+  useDispatchLaunches();
 
   // 每 5s raw health poll → 餵 backendStatus 狀態機（suspect/down + up-hysteresis）
   useEffect(() => {

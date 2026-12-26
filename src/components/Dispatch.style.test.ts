@@ -29,6 +29,22 @@ const PAIRS: [string, string][] = [
   [".dispatch-run-meta", ".dispatch-run:hover"],
   [".dispatch-run[aria-pressed=\"true\"] .dispatch-run-meta", ".dispatch-run[aria-pressed=\"true\"]"],
   [".dispatch-badge", ".dispatch-badge"],
+  [".dispatch-kind", ".dispatch-card-proposal .dispatch-kind"],
+  [".dispatch-kind", ".dispatch-card-inbox .dispatch-kind"],
+  [".dispatch-kind", ".dispatch-card-manual .dispatch-kind"],
+  [".dispatch-card-body h3", ".dispatch-card"],
+  [".dispatch-facts dt", ".dispatch-card"],
+  [".dispatch-facts dd", ".dispatch-card"],
+  [".dispatch-brief-head", ".dispatch-card"],
+  [".dispatch-brief-more", ".dispatch-card"],
+  [".dispatch-text", ".dispatch-text"],
+  [".dispatch-preamble summary", ".dispatch-card"],
+  [".dispatch-note", ".dispatch-card"],
+  [".dispatch-btn", ".dispatch-btn"],
+  [".dispatch-btn", ".dispatch-btn:hover"],
+  [".dispatch-btn-primary", ".dispatch-btn-primary"],
+  [".dispatch-btn-primary", ".dispatch-btn-primary:hover"],
+  [".dispatch-btn:disabled", ".dispatch-btn:disabled"],
   [".dispatch-entry", ".dispatch-entry"],
   [".dispatch-entry:hover", ".dispatch-entry:hover"],
 ];
@@ -90,6 +106,14 @@ describe("Dispatch.css 的規矩", () => {
     expect(decl(containerBlock(css, "dispatch", 900), ".dispatch-cols", "grid-template-columns"))
       .toBe("minmax(0, 1.25fr) minmax(0, 1fr)");
     expect(css).not.toContain("@media");
+  });
+
+  it("交接全文自己捲：最高 40vh、長行會折；卡片本身不捲，按鈕不會被推進捲動區", () => {
+    expect(decl(base, ".dispatch-text", "max-height")).toBe("40vh");
+    expect(decl(base, ".dispatch-text", "overflow")).toBe("auto");
+    expect(decl(base, ".dispatch-text", "white-space")).toBe("pre-wrap");
+    expect(decl(base, ".dispatch-text", "overflow-wrap")).toBe("anywhere");
+    expect(css).not.toMatch(/\.dispatch-card(-body)? \{[^}]*(max-height|overflow: auto)/);
   });
 
   it("鍵盤走到時看得到外框", () => {

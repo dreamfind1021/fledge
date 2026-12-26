@@ -1,6 +1,6 @@
 // 調度面板的狀態：最近一次讀到的內容、本地先結束的那幾輪、還沒被 sidecar 確認的關閉。
 import { create } from "zustand";
-import type { DispatchState } from "../lib/dispatchApi";
+import type { DispatchLang, DispatchState, LaunchItem, LaunchResult } from "../lib/dispatchApi";
 import { useAppStore } from "./useAppStore";
 
 export const PENDING_ENDS_KEY = "fledge.dispatch.pendingEnds";
@@ -53,19 +53,45 @@ function settlePending(entries: PendingEnd[], state: DispatchState, asked: Pendi
   return isSame ? entries : settled;
 }
 
-/** 一次讀取送出的當下：問的是哪個 port、屬於哪一段連線、什麼時候送的。
- *  兩種時鐘都記：`wall` 在電腦睡眠時照走，但會被校時改動；`mono` 不受校時影響，但睡眠時可能停住。 */
-export interface Sent { port: number; link: number; wall: number; mono: number }
+/** 某個當下。兩種時鐘都記：`wall` 在電腦睡眠時照走，但會被校時改動；`mono` 不受校時影響，但睡眠時可能停住。 */
+export interface Moment { wall: number; mono: number }
+export const now = (): Moment => ({ wall: Date.now(), mono: performance.now() });
+
+/** 一次讀取送出的當下：問的是哪個 port、屬於哪一段連線、用哪個語言問的。`seq` 是第幾次讀取。 */
+export interface Sent extends Moment { port: number; link: number; seq: number; lang: DispatchLang }
+
+/** 送出去、還不知道結果的一次開工。記的都是**送出當下**的：之後卡片可能換了編號、背景服務可能換了。 */
+export interface Attempt extends Moment {
+  attemptId: string;
+  item: Pick<LaunchItem, "kind" | "run_id" | "id">;
+  port: number;
+  bootId: string;
+  link: number;
+  /** sending＝還在等回應；unknown＝沒收到回應，要去問結果。 */
+  phase: "sending" | "unknown";
+}
+
+/** 開好了、還沒第一次掛上分頁的程序。 */
+export interface Arrival {
+  bootId: string;
+  runId: string;
+  sessionId: string;
+  role: "dispatcher" | "worker";
+  ws: string | null;
+  launchedAt: Moment;
+  link: number;          // 送出開工時的那一段連線
+  afterSeq: number;      // 比這一次晚的讀取才算數：更早送出的，內容可能還沒有它
+}
 
 /** 回應超過這麼久才回來就不採用（和請求的時限相同）。 */
 export const MAX_FLIGHT_MS = 10_000;
 /** 內容超過這麼舊就不能操作。 */
 export const MAX_OPERABLE_AGE_MS = 6_000;
 
-/** 送出到現在多久，取兩種時鐘裡比較久的。牆上時間倒退就當成無限久。 */
-function elapsed(sent: Sent): number {
-  const wall = Date.now() - sent.wall;
-  return wall < 0 ? Infinity : Math.max(wall, performance.now() - sent.mono);
+/** 到現在多久，取兩種時鐘裡比較久的。牆上時間倒退就當成無限久。 */
+export function elapsed(since: Moment): number {
+  const wall = Date.now() - since.wall;
+  return wall < 0 ? Infinity : Math.max(wall, performance.now() - since.mono);
 }
 
 // 確認已經不在的啟動，記成「port:啟動編號」。編號是隨機的，同一個 port 上不在了就不會再回來，所以只加不減、
@@ -76,6 +102,16 @@ export const isBootGone = (port: number, bootId: string) => goneBoots.has(bootKe
 
 // 判定過太舊的那一次讀取：之後時鐘又調回來，也不會變新
 let expired: Sent | null = null;
+
+/** 別次啟動的開工都不算數了：新的背景服務管不到舊的程式，也答不出那些結果。 */
+function withoutOtherBoots(s: DispatchStore, bootId: string): Pick<DispatchStore, "attempts" | "results" | "arrivals"> {
+  const isOurs = s.lastBootId === null || s.lastBootId === bootId;
+  return {
+    attempts: Object.fromEntries(Object.entries(s.attempts).filter(([, a]) => a.bootId === bootId)),
+    results: isOurs ? s.results : {},
+    arrivals: s.arrivals.filter((a) => a.bootId === bootId),
+  };
+}
 
 const union = (a: string[], b: string[]) => [...new Set([...a, ...b])];
 
@@ -90,6 +126,10 @@ interface DispatchStore {
   isEndUnsaved: boolean;            // 有待送的關閉存不進去：重新載入就會遺失
   lastBootId: string | null;        // 重設後仍記得，用來判斷本地結束的紀錄還算不算數
   epoch: number;
+  /** 以 `cardKey` 為鍵。結果是這個畫面最近一次按下得到的；重新載入後看伺服器給的 `item.result`。 */
+  attempts: Record<string, Attempt>;
+  results: Record<string, LaunchResult>;
+  arrivals: Arrival[];
   resetForSidecar: () => void;
   /** `asked`＝送出這次讀取的當下的 `pendingEnds`（同一個陣列）：回來的內容可能比之後發生的事還舊。
    *  回傳有沒有採用。 */
@@ -117,6 +157,9 @@ export const useDispatchStore = create<DispatchStore>((set, get) => ({
   sent: null,
   link: 0,
   portChanges: 0,
+  attempts: {},
+  results: {},
+  arrivals: [],
 
   bootIsGone: (port, bootId) => {
     goneBoots.add(bootKey(port, bootId));
@@ -150,6 +193,7 @@ export const useDispatchStore = create<DispatchStore>((set, get) => ({
     set({
       data: next,
       sent,
+      ...withoutOtherBoots(s, next.boot_id),
       failures: 0,
       lastBootId: next.boot_id,
       ...(pendingEnds === s.pendingEnds ? {} : withPendingEnds(pendingEnds)),

@@ -526,7 +526,7 @@ describe("調度分頁", () => {
     useAppStore.setState({ tabs: [tab({ dispatch: { role: "dispatcher", runId: "r1", ws: null, reattached: true } })] });
     useDispatchStore.setState({
       failures: 0, localEnded: [], pendingEnds: [],
-      sent: { port: 1234, link: useDispatchStore.getState().link, wall: Date.now(), mono: performance.now() },
+      sent: { port: 1234, link: useDispatchStore.getState().link, seq: 1, lang: "en", wall: Date.now(), mono: performance.now() },
       data: { enabled: true, boot_id: "b1", runs: [{ run_id: "r1", active: true }] } as unknown as DispatchState,
     });
   });
@@ -765,11 +765,49 @@ describe("調度分頁", () => {
     expect(posts()).toEqual([resizePost(40, 120)]);
   });
 
-  it("不是重新掛上的調度分頁：直接連線、回報大小，不寫入序列、不重畫", async () => {
+  it("第一次掛上的調度分頁：一樣先補設定再連線，回報大小，不重畫", async () => {
     await mount(false);
     await open();
     await settle();
-    expect(h.events).toEqual([WS, resizePost(40, 120)]);
+    expect(h.events).toEqual([OPEN_PASTE_MODE, WS, resizePost(40, 120)]);
+  });
+
+  it("畫面早就建好、過了很久才連上：照連上的時候算，要重畫", async () => {
+    let passed = 44_000;                            // 建立畫面時還不到
+    const [wall, mono] = [Date.now(), performance.now()];
+    vi.spyOn(Date, "now").mockImplementation(() => wall + passed);
+    vi.spyOn(performance, "now").mockImplementation(() => mono + passed);
+    try {
+      render(<Terminal port={1} sessionId="s1" tabId="t1" isActive zoomable dispatch={{ reattached: false, launchedAt: { wall, mono } }} />);
+      act(() => flushRaf());
+      await settle();
+      passed = 50_000;
+      await open();
+      await settle();
+      expect(posts().filter((e) => e.includes("/redraw"))).toEqual([redrawPost(40, 120)]);
+    } finally {
+      vi.mocked(Date.now).mockRestore();
+      vi.mocked(performance.now).mockRestore();
+    }
+  });
+
+  it.each([[44, false], [46, true]])("開工後 %i 秒才第一次連上：要不要重畫 → %s；之後不再因此重畫", async (seconds, isRedrawn) => {
+    // 這裡的假計時器不動時鐘，所以直接給「多久以前送出的」
+    const launchedAt = { wall: Date.now() - seconds * 1000, mono: performance.now() - seconds * 1000 };
+    render(<Terminal port={1} sessionId="s1" tabId="t1" isActive zoomable dispatch={{ reattached: false, launchedAt }} />);
+    act(() => flushRaf());
+    await settle();
+    expect(posts().filter((e) => e.includes("/redraw"))).toEqual([]);
+    await open();
+    await settle();
+    h.input!("a\r\nb");
+    const redraws = () => posts().filter((e) => e.includes("/redraw"));
+    expect(redraws()).toEqual(isRedrawn ? [redrawPost(40, 120)] : []);
+    expect(h.events[0]).toBe(OPEN_PASTE_MODE);
+    expect(typed()).toEqual(["a\r\nb"]);
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    await refocus();
+    expect(redraws()).toHaveLength(isRedrawn ? 1 : 0);
   });
 
   it("調度分頁的大小回報失敗：不自己重試，下一次量到同樣的大小會重送", async () => {

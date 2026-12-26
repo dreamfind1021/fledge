@@ -4,7 +4,7 @@ import { dispatcherRunId, isDispatcherGone, needsCloseConfirm } from "../lib/liv
 import { reorderTabs, insertTabAdjacent } from "../lib/tabOrder";
 import { findReusablePiTab, isPiErrorTab } from "../lib/piTabs";
 import { notifyConnectionChanged, notifyDispatcherClosed } from "../lib/dispatchPoll";   // 這個與下一個是循環匯入：模組頂層都不能用到對方
-import { useDispatchStore } from "./useDispatchStore";
+import { useDispatchStore, type Moment } from "./useDispatchStore";
 import {
   Project,
   AppConfigData,
@@ -79,8 +79,9 @@ export interface Tab {
   /** 經地端 AI 工作站開的保險室 Pi 分頁（沒有＝普通分頁）。`sessionId` 是問路時對得上的對話，null＝全新 */
   vault?: { sessionId: string | null; workspace: string };
   /** 調度建立的分頁（沒有＝一般分頁）。session 由 sidecar 開好才掛上來，這裡不建立也不重啟。
-   *  `reattached`＝掛到已經跑了一陣子的程序上：新的終端機沒看過它先前的輸出，要重畫一次 */
-  dispatch?: { role: "dispatcher" | "worker"; runId: string; ws: string | null; reattached: boolean };
+   *  `reattached`＝掛到已經跑了一陣子的程序上：新的終端機沒看過它先前的輸出，要重畫一次。
+   *  `launchedAt`＝第一次掛上的，開工是什麼時候送出的：太久才連上，開頭的輸出可能已經丟了，一樣要重畫 */
+  dispatch?: { role: "dispatcher" | "worker"; runId: string; ws: string | null; reattached: boolean; launchedAt?: Moment };
   activity?: "working" | "idle"; // 就緒後忙碌態（best-effort，只在 status==="ready" 有意義）
 }
 
@@ -103,6 +104,8 @@ interface AttachSessionArgs {
   runId: string;
   ws: string | null;
   reattach: boolean;
+  /** 第一次掛上才給。 */
+  launchedAt?: Moment;
   activate: boolean;
 }
 
@@ -379,14 +382,14 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
-  attachSession: ({ sessionId, projectPath, account, title, role, runId, ws, reattach, activate }) => {
+  attachSession: ({ sessionId, projectPath, account, title, role, runId, ws, reattach, launchedAt, activate }) => {
     const { tabs } = get();
     const existing = tabs.find((t) => t.sessionId === sessionId);
     const id = existing?.id ?? crypto.randomUUID();
     let next = tabs;
     if (!existing) {
       next = [...tabs, { id, projectPath, account, title, sessionId, status: "ready", kind: "claude",
-                         dispatch: { role, runId, ws, reattached: reattach } }];
+                         dispatch: { role, runId, ws, reattached: reattach, launchedAt } }];
     } else if (!isDispatchMounted(tabs, sessionId)) {
       // Terminal 在 ended 時已經卸載；改回 ready，Workspace 就會重新掛上、重新連線
       next = tabs.map((t) => (t.id === id

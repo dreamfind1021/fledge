@@ -1,11 +1,12 @@
 // 調度面板的外殼：標題、收件匣、每一輪一個內層分頁、「等你」與「進行中」兩欄。
-// 這裡只讀輪詢放進 store 的內容，自己不打任何請求。
+// 這裡只讀輪詢放進 store 的內容，自己不打任何請求；開工的卡片在 DispatchLaunch.tsx。
 import { useEffect, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import type { DispatchState, LaunchItem, ReadStatus, RunView } from "../lib/dispatchApi";
 import { readDispatcherProject } from "../lib/appConfigGuard";
 import { useAppStore } from "../store/useAppStore";
 import { MAX_OPERABLE_AGE_MS, READ_FAILED_AFTER, useDispatchStore } from "../store/useDispatchStore";
+import { InboxCards, NewDispatcherButton, ProposalCards } from "./DispatchLaunch";
 import "./Dispatch.css";
 
 /** 本地結束的那幾輪，回來的內容可能還說它在進行，一樣當已結束。 */
@@ -87,7 +88,6 @@ function Runs({ data }: { data: DispatchState }) {
     if (shownId !== undefined) setSelectedId(shownId);
   }, [shownId]);
 
-  if (selected === undefined) return <p className="dispatch-note">{t("run.none")}</p>;
   const max = data.limits.per_run;
   return (
     <>
@@ -109,18 +109,20 @@ function Runs({ data }: { data: DispatchState }) {
             </button>
           );
         })}
+        <NewDispatcherButton />
       </div>
-      <div className="dispatch-cols">
+      {selected === undefined ? <p className="dispatch-note">{t("run.none")}</p> : <div className="dispatch-cols">
         <Section
           title={t("waiting.title")}
           count={folderCount(selected.proposals.status, runPending(selected, localEnded))}
         >
           <FolderNotes folder={selected.proposals} kind="waiting" />
+          <ProposalCards key={selected.run_id} run={selected} />
         </Section>
         <Section title={t("working.title")} count={`${selected.workers.length}/${max}`}>
           {selected.workers.length === 0 && <p className="dispatch-note">{t("working.empty")}</p>}
         </Section>
-      </div>
+      </div>}
     </>
   );
 }
@@ -166,6 +168,7 @@ export function Dispatch({ isActive }: { isActive: boolean }) {
                 {(data.inbox.status !== "absent" || hasDispatcher) && (
                   <Section title={t("inbox.title")} count={folderCount(data.inbox.status, countPending(data.inbox.items))}>
                     <FolderNotes folder={data.inbox} kind="inbox" />
+                    <InboxCards />
                   </Section>
                 )}
                 <Runs data={data} />

@@ -8,7 +8,7 @@ import { WebglAddon } from "@xterm/addon-webgl";
 import { resizeSession, wsUrl } from "../lib/sidecar";
 import { redrawSession, resizeDispatchSession } from "../lib/dispatchApi";
 import { useAppStore } from "../store/useAppStore";
-import { useDispatchStore } from "../store/useDispatchStore";
+import { elapsed, useDispatchStore, type Moment } from "../store/useDispatchStore";
 import { shouldReconnect, nextDelay, MAX_RECONNECT_ATTEMPTS } from "../lib/wsReconnect";
 import { recordActivity, recordProgramStatus, releaseProgramStatus, clearActivity } from "../lib/activityTracker";
 import { parseProgramStatus } from "../lib/programStatus";
@@ -59,6 +59,10 @@ async function pasteFromClipboard(term: XTerm): Promise<void> {
 // 開啟「貼上帶標記」：程式只在啟動時送一次，重新掛上的終端機沒收到過，貼多行就會變成一行一行送出
 const OPEN_PASTE_MODE = "\x1b[?2004h";
 
+/** 開工之後超過這麼久才第一次連上，就重畫一次：sidecar 對沒有人掛著的分頁，60 秒之後會丟掉輸出，
+ *  開頭畫的東西可能已經不在。提早一點判斷，多畫一次沒有壞處。 */
+const FIRST_OPEN_REDRAW_MS = 45_000;
+
 /** 調度分頁的大小回報與重畫；一般分頁不經過這裡。
  *
  *  同一時間只有一個請求在路上：重畫會先改大小再放回，途中插進別的大小就亂了；兩個大小一起送，到達的順序也不一定。
@@ -66,8 +70,10 @@ const OPEN_PASTE_MODE = "\x1b[?2004h";
  *  只忘掉「上次回報的大小」，下一次量到時重送。
  *
  *  連線斷過就要重畫：請求回來只代表大小改過了，程式畫的東西收到多少並不知道。斷幾次都只記一個記號，連上後畫一次。
+ *  @param launchedAt 開工什麼時候送出的；第一次掛上才有
  *  @param isDisposed 終端機卸載或換了 session；之後才回來的請求什麼都不做 */
-function createDispatchSizer(port: number, sessionId: string, isReattached: boolean, isDisposed: () => boolean) {
+function createDispatchSizer(port: number, sessionId: string, isReattached: boolean, launchedAt: Moment | undefined,
+  isDisposed: () => boolean) {
   type Size = { rows: number; cols: number };
   let size: Size | null = null;          // 最近量到的；null＝還沒看得見過
   let reported: Size | null = null;
@@ -116,7 +122,13 @@ function createDispatchSizer(port: number, sessionId: string, isReattached: bool
       if (size?.rows !== rows || size.cols !== cols) size = { rows, cols };
       next();
     },
-    opened: () => { isOpen = true; next(); },
+    opened: () => {
+      // 真的連上才看，不看建立畫面的時候：中間可能隔了很久
+      if (launchedAt && elapsed(launchedAt) > FIRST_OPEN_REDRAW_MS) wantsRedraw = true;
+      launchedAt = undefined;
+      isOpen = true;
+      next();
+    },
     closed: () => {
       if (isOpen) wantsRedraw = true;         // 從沒連上過的不算：第一次連上本來就會收到完整的輸出
       isOpen = false;
@@ -144,7 +156,7 @@ interface TerminalProps {
   isEnded?: boolean;
   /** 調度分頁才給；沒給＝一般分頁。`reattached`＝掛到已經跑了一陣子的程序上，要先補設定再連線、連上後重畫一次。
    *  掛載時固定，不進 effect 依賴。 */
-  dispatch?: { reattached: boolean };
+  dispatch?: { reattached: boolean; launchedAt?: Moment };
 }
 
 export function Terminal({ port, sessionId, tabId, isActive, projectPath, onEnded, zoomable, isVault, isEnded, dispatch }: TerminalProps) {
@@ -436,7 +448,7 @@ export function Terminal({ port, sessionId, tabId, isActive, projectPath, onEnde
     let disposed = false;
     // null＝一般分頁。下面凡是看它的地方，都是調度分頁才走的分支
     const dispatchSizer = dispatchRef.current
-      ? createDispatchSizer(port, sessionId, dispatchRef.current.reattached, () => disposed)
+      ? createDispatchSizer(port, sessionId, dispatchRef.current.reattached, dispatchRef.current.launchedAt, () => disposed)
       : null;
 
     const connect = () => {
@@ -512,8 +524,9 @@ export function Terminal({ port, sessionId, tabId, isActive, projectPath, onEnde
       }
     });
 
-    if (dispatchRef.current?.reattached) {
-      // 只設定這個 xterm，不送給程序。設定好才連線：連線之前輸入與貼上都送不出去，就不會有「還沒設定好就貼上」
+    if (dispatchRef.current) {
+      // 只設定這個 xterm，不送給程序。設定好才連線：連線之前輸入與貼上都送不出去，就不會有「還沒設定好就貼上」。
+      // 第一次掛上的也一樣：連上時，程序自己送的那一段設定可能已經丟了
       term.write(OPEN_PASTE_MODE, () => {
         if (!disposed) connect();
       });

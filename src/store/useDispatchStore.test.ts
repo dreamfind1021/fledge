@@ -34,7 +34,7 @@ async function loadModules() {
 const KEY = "fledge.dispatch.pendingEnds";
 const stored = () => JSON.parse(localStorage.getItem(KEY) ?? "[]");
 const s = () => useDispatchStore.getState();
-const sent = () => ({ port: useAppStore.getState().port ?? 0, link: s().link, wall: Date.now(), mono: performance.now() });
+const sent = () => ({ port: useAppStore.getState().port ?? 0, link: s().link, seq: 1, lang: "en" as const, wall: Date.now(), mono: performance.now() });
 
 const config = (dispatcher?: string): AppConfigData => ({
   version: 1, roots: [], accounts: {}, manual_projects: [], project_overrides: {}, ui: { theme: "nightfall" },

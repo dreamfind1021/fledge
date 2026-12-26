@@ -330,7 +330,7 @@ describe("什麼時候要再問、什麼時候不問", () => {
 describe("時間", () => {
   /** 直接交給 store 一份多久以前送出的內容。 */
   const apply = (wallMs: number, monoMs = wallMs) => store().applyState(store().epoch, live(), [], {
-    port: 1, link: store().link, wall: Date.now() - wallMs, mono: performance.now() - monoMs });
+    port: 1, link: store().link, seq: 1, lang: "en", wall: Date.now() - wallMs, mono: performance.now() - monoMs });
 
   it("一直沒有回應：6 秒後不能操作", async () => {
     await start();

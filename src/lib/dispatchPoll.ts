@@ -2,8 +2,8 @@
 import { useEffect, useRef } from "react";
 import i18n from "../i18n";
 import { useAppStore } from "../store/useAppStore";
-import { isBootGone, useDispatchStore, type PendingEnd } from "../store/useDispatchStore";
-import { DispatchError, endDispatchRun, fetchDispatchState, readDispatcherProject } from "./dispatchApi";
+import { isBootGone, now, useDispatchStore, type PendingEnd } from "../store/useDispatchStore";
+import { DispatchError, endDispatchRun, fetchDispatchState, readDispatcherProject, type DispatchLang } from "./dispatchApi";
 
 export const POLL_INTERVAL_MS = 2000;
 
@@ -34,11 +34,27 @@ export function notifyConnectionChanged(isPortChanged: boolean): void {
   useDispatchStore.setState((s) => ({ link: s.link + 1, portChanges: s.portChanges + (isPortChanged ? 1 : 0) }));
 }
 
+/** 目前介面的語言，換成 sidecar 認得的。 */
+export const currentLang = (): DispatchLang => (i18n.language === "zh-TW" ? "zh-TW" : "en");
+
+let readsStarted = 0;
+let readNow: (() => void) | null = null;
+
+/** 到目前為止送出過幾次讀取。之後才送出的 `Sent.seq` 一定比它大。 */
+export const countReads = () => readsStarted;
+
+/** 要一份從現在才送出的狀態，不等下一輪。已經有一次在路上就等它做完再問。沒在輪詢時不做事，恢復後本來就會重讀。 */
+export function readAgain(): void {
+  readNow?.();
+}
+
 /** 就算這個 sidecar 已經回過，還要不要繼續問。 */
 function hasWork(): boolean {
-  const { data, pendingEnds } = useDispatchStore.getState();
+  const { data, pendingEnds, attempts, arrivals } = useDispatchStore.getState();
   return data?.enabled === true
     || pendingEnds.length > 0
+    || Object.keys(attempts).length > 0      // 有開工還沒問到結果
+    || arrivals.length > 0                   // 開好了，還沒讀到它
     || readDispatcherProject(useAppStore.getState().config) !== "";
 }
 
@@ -62,13 +78,16 @@ export function useDispatchPoller(): void {
     const generation = `${epoch}:${useDispatchStore.getState().portChanges}`;   // 換過 port，先前問到過的不算數
     const isStale = () => useDispatchStore.getState().link !== link;      // 換 port、斷線、重設都會加一
 
+    let isAskedAgain = false;
     const askState = () => {
       if (stateInFlight.current === link) return;
       stateInFlight.current = link;
+      isAskedAgain = false;
+      readsStarted += 1;
       // 身分用這個 effect 的，不問 store：它可能剛換走
-      const sent = { port, link, wall: Date.now(), mono: performance.now() };
+      const sent = { port, link, seq: readsStarted, lang: currentLang(), ...now() };
       const asked = useDispatchStore.getState().pendingEnds;
-      fetchDispatchState(port, i18n.language === "zh-TW" ? "zh-TW" : "en")
+      fetchDispatchState(port, sent.lang)
         .then((state) => {
           // 舊連線的、太晚的都由 store 擋下
           if (useDispatchStore.getState().applyState(epoch, state, asked, sent)) answered.current = generation;
@@ -80,7 +99,13 @@ export function useDispatchPoller(): void {
         })
         .finally(() => {
           if (stateInFlight.current === link) stateInFlight.current = null;
+          if (isAskedAgain && !isDisposed && !isStale()) askState();
         });
+    };
+    const askSoon = () => {
+      if (isStale()) return;
+      isAskedAgain = stateInFlight.current === link;
+      askState();
     };
 
     const sendEnd = (entry: PendingEnd) => {
@@ -148,9 +173,11 @@ export function useDispatchPoller(): void {
         if (now.isEndUnsaved && now.pendingEnds !== before.pendingEnds && !isStale()) now.pendingEnds.forEach(sendEnd);
       }),
     ];
+    readNow = askSoon;
     update();
     return () => {
       isDisposed = true;
+      if (readNow === askSoon) readNow = null;
       unsubscribes.forEach((off) => off());
       stop();
     };

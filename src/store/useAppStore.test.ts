@@ -686,7 +686,7 @@ describe("useAppStore", () => {
 
 describe("調度分頁", () => {
   const justNow = () => (
-    { port: 1234, link: useDispatchStore.getState().link, wall: Date.now(), mono: performance.now() });
+    { port: 1234, link: useDispatchStore.getState().link, seq: 1, lang: "en" as const, wall: Date.now(), mono: performance.now() });
   const app = () => useAppStore.getState();
   const attach = (over: Partial<Parameters<ReturnType<typeof app>["attachSession"]>[0]> = {}) =>
     app().attachSession({
