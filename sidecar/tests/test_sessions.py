@@ -11,6 +11,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1353,20 +1354,20 @@ class _Tracked:
         _until(is_ready, what="假程式就緒")
         return _Deaf(session, go, out)
 
-    def dispatcher(self, command: str = "cat") -> tuple[str, Session]:
+    def dispatcher(self, command: str = "cat", request_id: str = "m1") -> tuple[str, Session]:
         """經過登記表開一個總調度，回（run_id, session）。"""
-        result = self.launch_dispatcher(command)
+        result = self.launch_dispatcher(command, request_id)
         assert result.outcome == "created"
         return result.run_id, self.sessions[-1]
 
-    def launch_dispatcher(self, command: str = "cat") -> Outcome:
-        run_id = registry.run_id_for("manual", "m1")
+    def launch_dispatcher(self, command: str = "cat", request_id: str = "m1") -> Outcome:
+        run_id = registry.run_id_for("manual", request_id)
         snap = LaunchSnapshot(
             role="dispatcher", run_id=run_id, ws=None, project_path=str(self.tmp_path),
             project_identity=(1, 1), account="work", config_dir=str(self.tmp_path / "claude"),
             session_name="n", preamble="", brief="")
         return registry.launch(
-            ("manual", "", "m1"), "attempt-1", snap, "總調度", "digest", None,
+            ("manual", "", request_id), f"attempt-{request_id}", snap, "總調度", "digest", None,
             lambda _snap, session_id, gate: self.start(command, session_id=session_id, gate=gate))
 
     # --- 連線 ---
@@ -1897,6 +1898,33 @@ def test_ws_exit_ends_run_then_closes_4001(tracked, monkeypatch):
         assert seen == [(4001, "exited")]
         assert tracked.bridge.live_ids() == set()
     assert tracked.events(session.session_id) == ["open", "close"]
+
+
+def test_ending_dispatchers_do_not_stop_other_terminals(tracked, monkeypatch):
+    """每個分頁讀輸出都靠 asyncio 共用的執行緒。總調度自己結束要等閘門，不能把那些執行緒占滿。"""
+    talker = tracked.script("talker", _TALKER)
+    dispatchers = [tracked.dispatcher(talker, f"m{i}")[1] for i in range(5)]
+    worker = tracked.start(talker)
+    ticker = tracked.plain(tracked.script("ticker", "while :; do echo tick; sleep 0.05; done\n"))
+    seen = _spy_ws_close(monkeypatch, lambda: None)
+    with tracked.serve() as client, contextlib.ExitStack() as stack:
+        async def few_threads() -> None:                    # 正式的條數隨電腦不同；兩條就看得出誰占住
+            asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(2))
+        client.portal.call(few_threads)
+        connect = lambda s: stack.enter_context(client.websocket_connect(f"/ws/{s.session_id}"))  # noqa: E731
+        view, tab, *others = [connect(s) for s in (ticker, worker, *dispatchers)]
+        with registry._gate:                                # 有別的工作正在開
+            for ws in others:
+                ws.send_bytes(b"quit\n")
+            _until(lambda: not [s for s in dispatchers if s.alive()], what="總調度都結束")
+            time.sleep(_STILL_WAITING)
+            for _ in range(20):
+                assert b"tick" in _within(2, view.receive_bytes)
+            tab.send_bytes(b"quit\n")
+            _until(lambda: len(seen) == 1, what="工作分頁不必等閘門")
+            assert [code for code, _ in seen] == [4001]     # 五個總調度還沒撤銷，不能先說它們結束了
+        _until(lambda: len(seen) == 6, what="放開之後都收到")
+        assert {code for code, _ in seen} == {4001}
 
 
 def test_app_shutdown_while_ending_waits_for_gate(tracked, monkeypatch):

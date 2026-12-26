@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import signal
+import socket
 import threading
 import time
 import unicodedata
@@ -22,6 +23,7 @@ from pathlib import Path
 
 import anyio.to_thread
 import pytest
+import uvicorn
 from fastapi.testclient import TestClient
 
 from fledge_sidecar import project_scanner, pty_bridge
@@ -1236,6 +1238,187 @@ def test_end_run_returns_while_a_launch_is_stuck(rig):
     finally:
         go.set()
     assert launching.result().outcome == "created"
+
+
+# --- 等開工、等程序結束的，不占別人的執行緒 ---
+
+@contextlib.contextmanager
+def _gate_taken():
+    """別的開工占住建立閘門。給放開它的函式；離開時一定放開。"""
+    taken, go = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        with registry._gate:
+            taken.set()
+            assert go.wait(30)
+
+    holder = Background(hold)
+    try:
+        assert taken.wait(5)
+        yield go.set
+    finally:
+        go.set()
+        holder.result()
+
+
+def _ask_end(client: TestClient, run_id: str) -> Background:
+    return Background(lambda: client.post(f"/api/dispatch/runs/{run_id}/end", json={"boot_id": registry.boot_id}))
+
+
+def _assert_others_are_served(rig: Rig, client: TestClient) -> None:
+    """健康檢查、讀設定、開一個一般分頁再關掉。"""
+    rig.monkeypatch.setenv("FLEDGE_TEST_COMMAND", "cat")
+    for path in ("/api/health", "/api/config"):
+        assert Background(lambda path=path: client.get(path)).result(2).status_code == 200
+    opened = Background(lambda: client.post("/api/sessions", json={"path": rig.path("app-a"), "account": "work"})).result(2)
+    assert opened.status_code == 200, opened.text
+    closing = Background(lambda: client.delete(f"/api/sessions/{opened.json()['session_id']}"))
+    assert closing.result(3).status_code == 200
+
+
+def _waiting(limiter, client: TestClient | None = None) -> int:
+    """拿到名額的加上排隊的。給了 client 就連共用的那 40 個一起算：改回共用時，紅在別人被拖住，不是紅在算不到。"""
+    async def shared():
+        return anyio.to_thread.current_default_thread_limiter().statistics()
+    seen = [limiter.statistics(), *([client.portal.call(shared)] if client else [])]
+    return sum(s.borrowed_tokens + s.tasks_waiting for s in seen)
+
+
+def test_many_ends_waiting_for_a_launch_do_not_hold_up_others(rig):
+    """同步端點共用 40 條執行緒。開工卡住時前端會一直重送「結束」，每一個都要等閘門。"""
+    run = rig.open_run()
+    with TestClient(rig.app) as client:
+        with _gate_taken() as let_go:
+            ends = [_ask_end(client, run.run_id) for _ in range(60)]
+            _until(lambda: _waiting(dispatch_routes._END_TURNS, client) == 60, what="60 個都在等")
+            _assert_others_are_served(rig, client)
+            assert not [e for e in ends if e.done.is_set()]           # 還沒撤銷，一個都不能先回答
+            let_go()
+            answers = [e.result(10) for e in ends]
+    assert [(a.status_code, a.json()["ended"]) for a in answers] == [(200, True)] * 60
+
+
+def test_end_never_answers_before_a_launch_inside_the_gate_is_settled(rig):
+    """說了「已結束」就不能再開出新的。開到一半的那一筆，要先等它登記好。"""
+    run = rig.open_run()
+    for name in ("p1", "p2"):
+        rig.write(name, run.run_id)
+    is_inside, go = threading.Event(), threading.Event()
+
+    def slow(_snap, session_id, gate):
+        def create():
+            is_inside.set()
+            assert go.wait(20)
+            return rig.fake(session_id)
+        return gate(create)
+
+    with TestClient(rig.app) as client:
+        launching = Background(lambda: rig.agree("proposal", "p1", run.run_id, spawn=slow))
+        try:
+            assert is_inside.wait(5)
+            ends = [_ask_end(client, run.run_id) for _ in range(5)]
+            _until(lambda: _waiting(dispatch_routes._END_TURNS) == 5, what="都在等")
+            assert ends[0].is_waiting() and not [e for e in ends if e.done.is_set()]
+        finally:
+            go.set()
+        assert launching.result().outcome == "created"
+        assert [e.result(10).json()["ended"] for e in ends] == [True] * 5
+    assert [len(r.workers) for r in registry.view().runs] == [1]      # 先進去的那一筆照樣登記到
+    assert view.load_launch("proposal", run.run_id, "p2", ZH).blocked == "run_ended"
+
+
+def test_many_runs_closing_do_not_hold_up_others(rig, monkeypatch):
+    """關程序最久約 8 秒，成功開過的總調度沒有數量限制。撤銷也不能被它們擠掉。"""
+    runs = [rig.open_run(f"m{i}") for i in range(45)]
+    late = rig.open_run("late")
+    real, go, closing, closed = rig.bridge.close_session, threading.Event(), set(), []
+
+    def close(session_id: str) -> bool:
+        if session_id not in rig.fakes:
+            return real(session_id)
+        closing.add(session_id)
+        assert go.wait(30)
+        closed.append(session_id)
+        rig.fakes[session_id].is_running = False
+        return True
+
+    monkeypatch.setattr(rig.bridge, "close_session", close)
+    with TestClient(rig.app) as client:
+        try:
+            ends = [_ask_end(client, run.run_id) for run in runs]
+            _until(lambda: len(closing) == 40 and _waiting(dispatch_routes._CLOSE_TURNS, client) == 45, what="名額占滿")
+            _assert_others_are_served(rig, client)
+            ends.append(_ask_end(client, late.run_id))
+            _until(lambda: registry._runs[late.run_id].ended_reason == "closed", what="撤銷有自己的名額")
+        finally:
+            go.set()
+        assert {e.result(10).status_code for e in ends} == {200}
+    assert sorted(closed) == sorted(run.session_id for run in [*runs, late])      # 每一輪都關到，各一次
+    assert not [run for run in registry.view().runs if run.active or run.alive]
+
+
+def test_repeated_ends_close_the_program_once(rig):
+    """不擋重複的：真的在關的由終端機那邊保證只有一個，其他的等它。"""
+    run = rig.open_run(spawn=rig.start(IGNORES_HANGUP))
+    with TestClient(rig.app) as client:
+        answers = [e.result(15) for e in [_ask_end(client, run.run_id) for _ in range(20)]]
+    assert [a.json()["ended"] for a in answers] == [True] * 20
+    assert not rig.real[0].alive() and rig.bridge.live_ids() == set()
+    assert rig.events(run.session_id) == ["open", "close"]
+
+
+def test_end_works_again_after_no_thread_could_be_started(rig, monkeypatch):
+    """系統開不出執行緒：這次失敗，而且沒有留下排了隊卻沒人知道的工作；下一次照樣能結束。"""
+    run = rig.open_run()
+    asked = _failing_close(rig, monkeypatch, True)
+    with TestClient(rig.app, raise_server_exceptions=False) as client:
+        with monkeypatch.context() as broken:
+            real, refused = threading.Thread.start, []
+
+            def start(self):
+                if type(self).__name__ == "WorkerThread":
+                    refused.append(self)
+                    raise RuntimeError("can't start new thread")
+                real(self)
+            broken.setattr(threading.Thread, "start", start)
+            assert _ask_end(client, run.run_id).result(5).status_code == 500
+            assert refused
+        assert asked == [] and _waiting(dispatch_routes._END_TURNS) == 0
+        assert _ask_end(client, run.run_id).result(5).json()["ended"] is True
+    assert asked == [run.session_id]
+    assert registry._runs[run.run_id].ended_reason == "closed"
+
+
+@contextlib.contextmanager
+def _real_server(app):
+    """真的 uvicorn，給要自己控制連線的測試。給連接埠。"""
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        server = uvicorn.Server(uvicorn.Config(app, log_level="error", lifespan="off"))
+        running = Background(lambda: server.run(sockets=[listener]))
+        try:
+            _until(lambda: server.started, what="伺服器就緒")
+            yield listener.getsockname()[1]
+        finally:
+            server.should_exit = True
+            running.result(15)
+
+
+def test_end_is_finished_even_if_the_client_gives_up(rig):
+    """前端 10 秒就放棄。等閘門時斷線的，放行之後仍要撤銷並關掉程序。"""
+    run = rig.open_run(spawn=rig.start(IGNORES_HANGUP))
+    body = json.dumps({"boot_id": registry.boot_id}).encode()
+    head = (f"POST /api/dispatch/runs/{run.run_id}/end HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+            f"Content-Length: {len(body)}\r\n\r\n").encode()
+    with _real_server(rig.app) as port, _gate_taken() as let_go:
+        with socket.create_connection(("127.0.0.1", port)) as client:
+            client.sendall(head + body)
+            _until(lambda: _waiting(dispatch_routes._END_TURNS) == 1, what="在等閘門")
+        time.sleep(0.3)                                  # 讓伺服器看到斷線
+        assert registry._runs[run.run_id].ended_reason is None
+        let_go()
+        _until(lambda: not rig.real[0].alive(), what="程序關掉")
+    assert registry._runs[run.run_id].ended_reason == "closed"
+    assert rig.events(run.session_id) == ["open", "close"]
 
 
 def test_ended_dispatcher_still_alive_is_manageable(rig, monkeypatch):

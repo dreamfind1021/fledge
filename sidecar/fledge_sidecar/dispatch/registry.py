@@ -9,7 +9,8 @@
 - **建立閘門 `_gate`**：`_runs` 與裡面的每一筆（撤銷記號、總調度與工作的 session）。撤銷只拿這一把，
   不必等開工前的準備。新增 run 與工作時兩把都握著，所以只握著登記表的鎖時，名單不會變多。
 - 不拿鎖：`_is_shutting_down`（只會從 False 變 True）、`_run_by_dispatcher`（只在閘門內寫入，
-  只用 `get` 讀）。
+  只用 `get` 讀）、`needs_revoking`（沿著已登記的總調度找到那一輪，只看撤銷記號：登記之後不會換成
+  別的一輪，撤銷之後不會恢復。不能這樣走訪名單或判斷存活）。
 
 **先保留、再轉正**：呼叫 `create()` 之前就在名單上占好位置，並把永久紀錄放進 `_settled`，內容是
 `start_lost`；程序登記好之後換掉紀錄裡的 `outcome`，變成 `created`。兩邊各只有一個動作，所以不論哪一步出錯，留下的都是完整的
@@ -459,21 +460,31 @@ class DispatchRegistry:
 
     def end_run(self, run_id: str) -> bool:
         """返回之後不會再有新的程序；在那之前進了閘門的，返回時已經登記好。"""
+        return self.revoke(run_id) is not None
+
+    def revoke(self, run_id: str) -> str | None:
+        """同 `end_run`，回總調度的 session_id（接著要關它）；不認得這一輪回 None。
+
+        只拿閘門：不能像 `view()` 那樣等別輪的開工做完。"""
         with self._gate:
             run = self._runs.get(run_id)
             if run is None:
-                return False
+                return None
             self._check_dispatcher(run)
             if run.ended_reason is None:
                 run.ended_reason = "closed"
-            return True
+            return run.dispatcher.session_id
 
     def end_run_by_session(self, session_id: str) -> None:
         # 先查再拿閘門：一般分頁的關閉不必等調度開工。bridge 也可能在閘門內建立的途中就關掉那個
         # session 並回呼到這裡，那時它還沒登記，查不到就返回，不會在同一條執行緒再拿一次閘門
-        run_id = self._run_by_dispatcher.get(session_id)
-        if run_id is not None:
-            self.end_run(run_id)
+        if self.needs_revoking(session_id):
+            self.end_run(self._run_by_dispatcher[session_id])
+
+    def needs_revoking(self, session_id: str) -> bool:
+        """是角色還沒撤銷的總調度嗎；撤銷要等閘門。不拿鎖（見檔頭）。"""
+        run = self._runs.get(self._run_by_dispatcher.get(session_id, ""))
+        return run is not None and run.ended_reason is None
 
     def shutdown(self) -> None:
         self._is_shutting_down = True
@@ -522,14 +533,6 @@ class DispatchRegistry:
             alive=run.dispatcher.session_id in live,
             workers=tuple(WorkerRecord(w.snapshot.ws or "", w.session_id, w.title, w.snapshot)
                           for w in run.workers if w.session_id in live))
-
-    def dispatcher_session(self, run_id: str) -> str | None:
-        """總調度的 session_id，一輪結束後仍查得到；不認得回 None。
-
-        只拿閘門：結束一輪之後要靠它去關程序，不能像 `view()` 那樣等別輪的開工做完。"""
-        with self._gate:
-            run = self._runs.get(run_id)
-            return None if run is None else run.dispatcher.session_id
 
     def has_live(self) -> bool:
         """任何總調度或工作的程序還活著；角色已撤銷、還沒關掉的也算。"""

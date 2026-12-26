@@ -11,6 +11,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Literal
 
@@ -140,6 +141,10 @@ class _TrackedInput:
 _tracked_input = _TrackedInput()
 
 
+# 總調度自己結束時的收尾。要等建立閘門，不能用 asyncio 共用的執行緒：所有分頁讀輸出都靠它們
+_ending = ThreadPoolExecutor(4, thread_name_prefix="dispatch-ending")
+
+
 def _is_tracked(session_id: str) -> bool:
     # 要經過 bridge 的鎖：close_all 會先清空名單再放回調度的，直接讀 sessions 可能剛好看到空的
     session = _bridge._get(session_id)
@@ -156,7 +161,7 @@ def close_session_by_id(session_id: str, *, retry_seconds: float = 0) -> bool:
 
     True＝已經不在，或保證有人會收尾；False＝程序還在，可以再關。會等，不能在事件迴圈裡呼叫。
     `retry_seconds`＝回 False 時再試多久；預設只關一次。"""
-    registry.end_run_by_session(session_id)     # 不是總調度的不拿任何鎖，立刻返回
+    registry.end_run_by_session(session_id)     # 不是總調度、或已經撤銷的不拿任何鎖，立刻返回
     deadline = time.monotonic() + retry_seconds     # 撤銷完才起算：等閘門的時間不能吃掉重試的時間
     is_closed = _bridge.close_session(session_id)
     while not is_closed and (left := deadline - time.monotonic()) > 0:
@@ -640,7 +645,8 @@ async def _stream_session(websocket: WebSocket, session_id: str) -> None:
         if is_tracked:
             # 送 4001 就是對外宣告總調度結束，之前一定要先撤銷角色；撤銷要等進行中的開工，
             # 不能在事件迴圈裡等
-            await loop.run_in_executor(None, close_session_by_id, session_id)
+            pool = _ending if registry.needs_revoking(session_id) else None
+            await loop.run_in_executor(pool, close_session_by_id, session_id)
         else:
             _bridge.close_session(session_id)
         try:

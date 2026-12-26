@@ -546,8 +546,7 @@ def test_error_while_recording_dispatcher_is_final(rig, monkeypatch, step):
     run, = rig.registry.view().runs
     assert (run.active, run.alive, run.ended_reason) == (False, True, "closed")
     assert _answer(rig.launch(run.run_id)) == ("rejected", "run_ended")
-    assert rig.registry.dispatcher_session(run.run_id) == rig.created[0]
-    assert rig.registry.end_run(run.run_id) is True
+    assert rig.registry.revoke(run.run_id) == rig.created[0]
     assert rig.registry.has_live() is True
     assert rig.registry.view().total_active == 1
     rig.bridge.close_result = True
@@ -590,7 +589,7 @@ def test_view_during_create_never_shows_the_reserved_place(rig):
     second = launching.result()
     assert [run.active for run in readers[0].result().runs] == [True, True]
     assert readers[1].result() == []
-    assert rig.registry.dispatcher_session(second.run_id) == second.session_id
+    assert rig.registry.revoke(second.run_id) == second.session_id
     assert first.outcome == second.outcome == "created"
 
 
@@ -864,8 +863,8 @@ def test_end_run_does_not_wait_for_other_checks(rig):
     assert rig.run_record(second).active is False
 
 
-def test_dispatcher_session_does_not_wait_for_other_checks(rig):
-    """結束一輪之後要拿它去關程序，不能被另一輪開工前的準備拖住。"""
+def test_revoke_tells_which_session_to_close(rig):
+    """結束一輪之後要去關程序：不能被另一輪開工前的準備拖住，程序已經結束的也回得出來。"""
     first, second = rig.open_run().run_id, rig.open_run()
     reached, go = threading.Event(), threading.Event()
 
@@ -873,19 +872,33 @@ def test_dispatcher_session_does_not_wait_for_other_checks(rig):
         reached.set()
         go.wait(DEADLINE)
 
-    def end_and_find():
-        assert rig.registry.end_run(second.run_id) is True
-        return rig.registry.dispatcher_session(second.run_id)
-
     launching = Background(lambda: rig.launch(first, spawn=rig.spawn(before_gate=hold)))
     assert reached.wait(DEADLINE)
-    assert Background(end_and_find).result(0.1) == second.session_id
+    assert Background(lambda: rig.registry.revoke(second.run_id)).result(0.1) == second.session_id
     go.set()
     launching.result()
 
-    rig.exit(second)      # 程序結束後也還回得出來
-    assert rig.registry.dispatcher_session(second.run_id) == second.session_id
-    assert rig.registry.dispatcher_session("nosuchrun") is None
+    rig.exit(second)
+    assert rig.registry.revoke(second.run_id) == second.session_id
+    assert rig.registry.revoke("nosuchrun") is None
+
+
+def test_revoked_dispatcher_is_closed_without_waiting_for_the_gate(rig):
+    """撤銷過的不必再等別人的開工；還沒撤銷的一定要等，不然會說結束了卻又開出新的。"""
+    registry, active, revoked = rig.registry, rig.open_run(), rig.open_run()
+    worker = rig.launch(active.run_id)
+    assert [registry.needs_revoking(o.session_id) for o in (active, revoked, worker)] == [True, True, False]
+    registry.end_run(revoked.run_id)
+    assert [registry.needs_revoking(o.session_id) for o in (active, revoked, worker)] == [True, False, False]
+    assert registry.needs_revoking("nosuchsession") is False
+    with registry._gate:
+        for done in (revoked, worker):
+            Background(lambda done=done: registry.end_run_by_session(done.session_id)).result(1)
+        assert Background(lambda: registry.needs_revoking(active.session_id)).result(1) is True
+        waiting = Background(lambda: registry.end_run_by_session(active.session_id))
+        assert waiting.is_waiting()
+    waiting.result()
+    assert registry.needs_revoking(active.session_id) is False
 
 
 @pytest.mark.parametrize("stop_at", ["before_fork", "after_insert"])
@@ -1313,7 +1326,7 @@ def test_taken_sessions_are_released_but_run_stays_known(rig):
     assert [w.session_id for w in run.workers] == [kept.session_id]
     assert after.total_active == 1
     assert after.dispatcher_identities == {(7, 7)}
-    assert rig.registry.dispatcher_session(run_id) == dispatcher.session_id
+    assert rig.registry.revoke(run_id) == dispatcher.session_id
     assert rig.registry.end_run(run_id) is True
     rig.registry.end_run_by_session(dispatcher.session_id)
     assert rig.run_record(run_id).ended_reason == "exited"

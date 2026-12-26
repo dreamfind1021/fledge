@@ -1,7 +1,7 @@
 """調度面板的端點：讀狀態、結束一輪、讓重新掛上的分頁重畫。
 
-每個回應都帶 `boot_id`，前端才分得出 sidecar 是不是重啟過。全部是同步函式：讀狀態會等進行中的開工，
-關閉會等程序結束，重畫中間要停一下，都不能占住事件迴圈。
+每個回應都帶 `boot_id`，前端才分得出 sidecar 是不是重啟過。讀狀態會等進行中的開工，關閉會等程序結束，
+重畫中間要停一下，都不能占住事件迴圈：會等的都在執行緒裡做，可能等很久的另外用自己的名額。
 """
 from __future__ import annotations
 
@@ -12,6 +12,8 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+import anyio
+import anyio.to_thread
 from fastapi import APIRouter, BackgroundTasks, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -100,25 +102,34 @@ def _read_state(lang: Lang) -> _AsciiJSON:
     return _AsciiJSON(view.build_state(lang))
 
 
+# 結束一輪要等建立閘門，關程序最久約 8 秒：各用自己的名額，不占同步端點共用的那 40 個，也不互相擠。
+# 滿了就排隊，不拒絕：和同步端點一樣是請求等它做完，所以關閉 app 時 uvicorn 照樣會等
+_END_TURNS = anyio.CapacityLimiter(40)
+_CLOSE_TURNS = anyio.CapacityLimiter(40)
+
+
 @router.post("/runs/{run_id}/end")
-def end_run(run_id: str, body: BootBody, background: BackgroundTasks) -> JSONResponse:
+async def end_run(run_id: str, body: BootBody, background: BackgroundTasks) -> JSONResponse:
     """返回 ended 時角色已撤銷，不會再開出新的工作；程序在回應之後才關。
 
     整條路徑只能用不拿登記表那把鎖的方法：別的開工卡住時也要立刻回應。"""
     if body.boot_id != registry.boot_id:
         return _error(409, "boot_changed")
-    if not registry.end_run(run_id):
+    session_id = await anyio.to_thread.run_sync(registry.revoke, run_id, limiter=_END_TURNS)
+    if session_id is None:
         return _error(404, "not_found")
-    background.add_task(_close_dispatcher, run_id)
+    background.add_task(_close_after_response, run_id, session_id)
     return JSONResponse({"boot_id": registry.boot_id, "run_id": run_id, "ended": True})
 
 
-def _close_dispatcher(run_id: str) -> None:
+async def _close_after_response(run_id: str, session_id: str) -> None:
+    await anyio.to_thread.run_sync(_close_dispatcher, run_id, session_id, limiter=_CLOSE_TURNS)
+
+
+def _close_dispatcher(run_id: str, session_id: str) -> None:
     """關不掉也不恢復角色：面板會繼續列出它，再送一次結束就再試一輪。"""
     try:                             # 回應已經送出，出錯只剩這裡留得下紀錄
-        session_id = registry.dispatcher_session(run_id)
-        if session_id is not None and not sessions.close_session_by_id(
-                session_id, retry_seconds=sessions._CLOSE_RETRY_SECONDS):
+        if not sessions.close_session_by_id(session_id, retry_seconds=sessions._CLOSE_RETRY_SECONDS):
             logger.warning("調度 %s 的總調度關不掉，程序還在", run_id)
     except Exception:
         logger.exception("調度 %s 的總調度關閉失敗", run_id)
