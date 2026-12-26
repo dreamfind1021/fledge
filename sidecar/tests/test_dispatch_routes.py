@@ -686,11 +686,15 @@ def test_ended_run_looks_the_same_without_checking_the_bodies(rig, monkeypatch):
 def test_rewritten_requests_are_recognised_without_checking_the_bodies(rig, monkeypatch, ended):
     """處理過的編號又寫了別的內容：每次輪詢都要重讀，靠摘要就知道不是同一份。答案和完整檢查時一模一樣。"""
     run = rig.open_run()
-    for name in [*PROBLEMS, "broken", "same", "respaced"]:
+    # 其他都一樣，只換專案：要靠摘要裡的專案才分得出來
+    only_project = {"moved": rig.path("app-b"), "blank": "", "number": 5}
+    for name in [*PROBLEMS, *only_project, "broken", "same", "respaced"]:
         rig.write(name, run.run_id)
         rig.fakes[rig.agree("proposal", name, run.run_id).session_id].is_running = False
     for name, fields in PROBLEMS.items():
         rig.write(name, run.run_id, **({"brief": "換了內容"} | fields))
+    for name, project in only_project.items():
+        rig.write(name, run.run_id, project=project)
     # 標題裡看不見的字會被拿掉，剩下的和當時同意的完全相同
     rig.write("title", run.run_id, title="標題\u200b title")
     (rig.folder(run.run_id) / "broken.json").write_text("{", encoding="utf-8")
@@ -706,7 +710,7 @@ def test_rewritten_requests_are_recognised_without_checking_the_bodies(rig, monk
 
     assert checked == [] and first == second
     blocked = {i["id"]: i["blocked"] for i in first["proposals"]["items"]}
-    assert blocked == dict.fromkeys(PROBLEMS, "id_reused") | {"broken": "unreadable", "same": None, "respaced": None}
+    assert blocked == dict.fromkeys([*PROBLEMS, *only_project], "id_reused") | {"broken": "unreadable", "same": None, "respaced": None}
     with monkeypatch.context() as full:
         full.setattr(view, "parse_request", lambda *args, needs_project, checks_body=True: schema.parse_request(
             *args, needs_project=needs_project))

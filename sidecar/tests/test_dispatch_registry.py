@@ -1450,36 +1450,39 @@ def test_forgetting_never_touches_what_was_handled(rig):
 
 
 @pytest.mark.parametrize("answer", ["created", "stale", "never_ran"])
-@pytest.mark.parametrize("other", ["another-id", "another-run", "inbox", "manual"])
+@pytest.mark.parametrize("other", ["another-id", "another-run", "inbox", "manual", "inbox-manual", "manual-inbox"])
 def test_attempt_of_another_card_is_not_answered_with_its_result(rig, other, answer):
     """同一個嘗試編號用在別張卡片：開工、拒絕、查結果都不能拿到原本那一張的答案，也不能照開。
 
     只差哪一輪、或只差哪一種的，也是別張。"""
     registry, run_id, other_run = rig.registry, rig.open_run().run_id, rig.open_run().run_id
-    mine = ("proposal", run_id, "p1")
-    others = {"another-id": ("proposal", run_id, "p2"), "another-run": ("proposal", other_run, "p1"),
-              "inbox": ("inbox", "", "p1"), "manual": ("manual", "", "p1")}
-    theirs = others[other]
-    original = {"created": lambda: rig.launch(run_id, "p1", attempt_id="a1"),
-                "stale": lambda: registry.reject(mine, "a1", "t", "stale"),
+    proposal, inbox, manual = ("proposal", run_id, "p1"), ("inbox", "", "p1"), ("manual", "", "p1")
+    mine, theirs = {
+        "another-id": (proposal, ("proposal", run_id, "p2")), "another-run": (proposal, ("proposal", other_run, "p1")),
+        "inbox": (proposal, inbox), "manual": (proposal, manual),
+        "inbox-manual": (inbox, manual), "manual-inbox": (manual, inbox),      # 真的只差種類
+    }[other]
+
+    def start(key, attempt_id: str):
+        if key[0] == "proposal":
+            return rig.launch(key[1], key[2], attempt_id=attempt_id)
+        snap = rig.snap("dispatcher", registry.run_id_for(key[0], key[2]))
+        return registry.launch(key, attempt_id, snap, "總調度", "digest", None, rig.spawn())
+
+    original = {"created": lambda: start(mine, "a1"), "stale": lambda: registry.reject(mine, "a1", "t", "stale"),
                 "never_ran": lambda: registry.settle(mine, "a1")}[answer]()
+    assert original.outcome == {"stale": "rejected"}.get(answer, answer)
     before = len(rig.created)
 
-    def launch_theirs(attempt_id: str):
-        if theirs[0] == "proposal":
-            return rig.launch(theirs[1], theirs[2], attempt_id=attempt_id)
-        snap = rig.snap("dispatcher", registry.run_id_for(theirs[0], theirs[2]))
-        return registry.launch(theirs, attempt_id, snap, "總調度", "digest", None, rig.spawn())
-
-    for result in (registry.settle(theirs, "a1"), launch_theirs("a1"), registry.reject(theirs, "a1", "t", "gone")):
+    for result in (registry.settle(theirs, "a1"), start(theirs, "a1"), registry.reject(theirs, "a1", "t", "gone")):
         assert _answer(result) == ("rejected", "attempt_cancelled")
         assert (result.session_id, result.ws) == (None, None)
     assert len(rig.created) == before
     assert registry.settle(mine, "a1") == original
     if answer != "never_ran":
-        assert rig.launch(run_id, "p1", attempt_id="a1") == original     # 同一張重送照舊
+        assert start(mine, "a1") == original     # 同一張重送照舊
         assert registry.reject(mine, "a1", "t", "gone") == original
-    assert _answer(launch_theirs("a2")) == ("created", None)
+    assert _answer(start(theirs, "a2")) == ("created", None)
 
 
 # ---- 模組層單例 ----

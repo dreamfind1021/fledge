@@ -510,6 +510,20 @@ def test_lost_response_then_settle(rig):
     rig.program(1)
 
 
+@pytest.mark.parametrize("kind", ["inbox", "manual"])
+@pytest.mark.parametrize("fails", [False, True])
+def test_result_is_found_after_the_reserved_run_id_changed(rig, monkeypatch, kind, fails):
+    """收件匣與手動的 run_id 是預先配的，開過就換。用哪一個來問，都是同一張卡片、同一個答案。"""
+    if kind == "inbox":
+        rig.write("x1")
+    card = rig.card(kind)
+    if fails:
+        monkeypatch.setattr(launcher, "dir_identity", lambda _path: None)
+    [result] = rig.launch(card, attempts=["a1"])
+    assert _answer(result) == (("failed", "spawn_failed") if fails else ("created", None))
+    assert rig.settle("a1", card) == rig.settle("a1", card | {"run_id": "another"}) == result
+
+
 def test_settle_before_launch_then_late_launch(rig):
     card = rig.draft()
     assert _answer(rig.settle("a1", card)) == ("never_ran", None)
