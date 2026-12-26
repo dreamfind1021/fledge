@@ -147,9 +147,7 @@ export function Dispatch({ isActive }: { isActive: boolean }) {
   useTicking(isActive && data !== null && (data.enabled || isStale));
 
   const page = useRef<HTMLDivElement>(null);
-  const hasLoaded = useRef(false);
-  hasLoaded.current ||= data !== null;                       // 之後清空再讀回來，不能當成第一次看到
-  useSteadyButtons(page, isActive, hasLoaded.current);
+  useSteadyButtons(page, isActive);
 
   return (
     <div ref={page} className="dispatch-root" data-testid="dispatch-panel">

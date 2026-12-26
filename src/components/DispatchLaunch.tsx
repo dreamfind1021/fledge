@@ -17,10 +17,10 @@ type Snapshot = NonNullable<LaunchItem["snapshot"]>;
 function Brief({ text }: { text: string }) {
   const { t } = useTranslation("dispatch");
   const box = useRef<HTMLPreElement>(null);
-  const [hasMore, setHasMore] = useState(false);
+  const [left, setLeft] = useState<"none" | "end" | "more">("none");      // 不用捲、捲到底了、下面還有
   const measure = () => {
     const el = box.current;
-    if (el) setHasMore(el.scrollHeight - el.scrollTop - el.clientHeight > 1);
+    if (el) setLeft(el.scrollHeight - el.clientHeight <= 1 ? "none" : el.scrollHeight - el.scrollTop - el.clientHeight > 1 ? "more" : "end");
   };
   useLayoutEffect(measure);
   return (
@@ -29,7 +29,8 @@ function Brief({ text }: { text: string }) {
         {t("card.brief", { chars: Array.from(text).length, lines: text.split("\n").length })}
       </p>
       <pre className="dispatch-text" ref={box} onScroll={measure} tabIndex={0} aria-label={t("card.brief_label")}>{text}</pre>
-      {hasMore && <p className="dispatch-brief-more">{t("card.more_below")}</p>}
+      {/* 捲到底之後仍占著位置：收掉的話按鈕會往上移，剛讀完反而不能按 */}
+      {left !== "none" && <p className={`dispatch-brief-more${left === "more" ? " is-on" : ""}`}>{t("card.more_below")}</p>}
     </div>
   );
 }
@@ -102,7 +103,7 @@ function StatusLine({ item, status }: { item: LaunchItem; status: AttemptStatus 
   return say(failureText(status));
 }
 
-/** 給 `useSteadyButtons` 認按鈕用。帶著版本：同一個位置換成下一版的按鈕，也算換了一個。 */
+/** 給 `useSteadyButtons` 認按鈕用。按下去做的事不同，名稱就要不同。帶著版本：同一個位置換成下一版的按鈕，也算換了一個。 */
 const guardKey = (what: string, item: LaunchItem) => `${what}:${cardKey(item)}:${item.fingerprint}`;
 
 /** 按鈕的位置剛變過，暫時不能按。字一直占著位置，出現時才不會又推動按鈕。 */
@@ -117,7 +118,10 @@ export function useOutdatedNotice(): [boolean, (sentCount: number) => void] {
   const sent = useDispatchStore((s) => s.sent);
   const [refusedAt, setRefusedAt] = useState<Sent | null | undefined>(undefined);
   return [refusedAt !== undefined && refusedAt === sent,
-    (count) => setRefusedAt(count === 0 ? useDispatchStore.getState().sent : undefined)];
+    (count) => {
+      const { sent: now, isMoving } = useDispatchStore.getState();      // 按鈕剛移動過而沒送的，旁邊已經有字說了
+      setRefusedAt(count === 0 && !isMoving ? now : undefined);
+    }];
 }
 
 /** 使用者看的是哪一版。內容換掉之後要先按「看過了」才能再同意：手已經放在按鈕上時換版，按鈕的位置沒變，
@@ -171,7 +175,7 @@ function Card({ item, status, tone, pick, actions, isOutdated, isRenewed, onSeen
           <div className="dispatch-renewed">
             <p className="dispatch-warn" role="status">{t("card.renewed")}</p>
             {onSeen && (
-              <button type="button" className="dispatch-btn" data-guard={guardKey("seen", item)} data-guard-quiet=""
+              <button type="button" className="dispatch-btn" data-guard={guardKey("seen", item)}
                 disabled={isMoving} onClick={onSeen}>{t("card.seen")}</button>
             )}
           </div>
@@ -211,7 +215,7 @@ function ProposalCard({ item, isPicked, canPickMore, onPick }: {
       key={item.fingerprint} item={item} status={status} tone="proposal" isOutdated={isOutdated} isRenewed={!isSeen} onSeen={markSeen}
       pick={isOpen && (
         <label className="dispatch-pick">
-          <input type="checkbox" data-guard={guardKey("pick", item)} data-guard-quiet="" checked={isPicked} disabled={!isSeen || !canLaunch(item) || (!isPicked && !canPickMore)} onChange={onPick} />
+          <input type="checkbox" data-guard={guardKey("pick", item)} checked={isPicked} disabled={!isSeen || !canLaunch(item) || (!isPicked && !canPickMore)} onChange={onPick} />
           {t("card.pick")}
         </label>
       )}
@@ -251,7 +255,7 @@ export function ProposalCards({ run }: { run: RunView }) {
       {chosen.length > 0 && (
         <div className="dispatch-batch">
           <MovedNote />
-          <button type="button" className="dispatch-btn dispatch-btn-primary" data-guard={`batch:${chosen.map((i) => i.fingerprint).join()}`}
+          <button type="button" className="dispatch-btn dispatch-btn-primary" data-guard="batch"
             disabled={!chosen.every((i) => canLaunch(i))}
             onClick={() => {
               const count = launchItems(chosen);
@@ -283,7 +287,7 @@ function InboxActions({ item, isSeen, markSeen, onAgree }: {
     <>
       {isAsking && <span className="dispatch-note">{t("earlier.ask")}</span>}
       {isAsking && <button type="button" className="dispatch-btn" onClick={() => setAsking(false)}>{t("card.cancel")}</button>}
-      <button type="button" className="dispatch-btn dispatch-btn-primary" data-guard={guardKey(isAsking ? "confirm" : "agree", item)}
+      <button type="button" className="dispatch-btn dispatch-btn-primary" data-guard={guardKey(isAsking ? "confirm" : item.maybe_processed ? "ask" : "agree", item)}
         disabled={(!isSeen && !item.maybe_processed) || !canLaunch(item)} onClick={agree}>
         {t(isAsking ? "earlier.confirm" : "card.agree")}
       </button>
@@ -381,6 +385,9 @@ function EarlierDrafts({ shownKey }: { shownKey: string | null }) {
   const attempts = useDispatchStore((s) => s.attempts);
   const results = useDispatchStore((s) => s.results);
   const isHidden = (key: string) => key.startsWith("manual:") && key !== shownKey;
+  // 照發生的順序。不是最近一次的要標出來：兩句話可能相反，一次可以再試，另一次可能開過
+  const latest = Object.keys(attempts).some((key) => key.startsWith("manual:")) ? undefined
+    : Object.keys(results).filter((key) => key.startsWith("manual:")).slice(-1)[0];
   const failed = Object.entries(results).filter(([key, { result }]) => isHidden(key) && result.outcome !== "created");
   return (
     <>
@@ -388,7 +395,9 @@ function EarlierDrafts({ shownKey }: { shownKey: string | null }) {
       {failed.map(([key, { result }]) => (
         <div key={key} className="dispatch-draft">
           <div className="dispatch-renewed">
-            <p className="dispatch-warn" role="status">{failureText(result)}</p>
+            <p className="dispatch-warn" role="status">
+              {key === latest ? failureText(result) : t("status.earlier_time", { reason: failureText(result) })}
+            </p>
             <button type="button" className="dispatch-btn" onClick={() => dismissResult(key)}>{t("new.dismiss")}</button>
           </div>
         </div>

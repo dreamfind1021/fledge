@@ -194,31 +194,34 @@ function removeArrival(sessionId: string): void {
     ? { arrivals: s.arrivals.filter((a) => a.sessionId !== sessionId) } : s));
 }
 
+/** 照現在的狀態，剛開好的這一個該不該自動掛上：該的話回要用的資料，內容太舊時先等。
+ *  有分頁就代表已經掛過一次，不管還掛不掛著；送出之後斷過線的，由工作清單的「掛上」接手。 */
+function judge({ sessionId, runId, role, link }: Arrival) {
+  const store = useDispatchStore.getState();
+  const wasMounted = useAppStore.getState().tabs.some((t) => t.sessionId === sessionId);
+  if (wasMounted || store.closings[sessionId] || store.link !== link) return "never";
+  const run = store.data?.runs.find((r) => r.run_id === runId);
+  const worker = run?.workers.find((w) => w.session_id === sessionId);
+  const isDispatcherAlive = run?.dispatcher.session_id === sessionId && run.dispatcher.alive
+    && run.active && !store.localEnded.includes(runId);
+  const from = role === "worker" ? worker : isDispatcherAlive ? run.dispatcher : undefined;
+  if (from === undefined) return "never";
+  return store.canAct() ? { projectPath: from.project_path, account: from.account, title: worker?.title, ws: worker?.ws ?? null } : "wait";
+}
+
 /** 讀到新狀態時，決定剛開好的要不要自動掛上。只有這一次機會：之後一律由使用者按。 */
 function welcomeArrivals(dispatcherTitle: (runId: string) => string): void {
-  const store = useDispatchStore.getState();
-  const { data, sent } = store;
+  const { data, sent, arrivals } = useDispatchStore.getState();
   if (data === null || sent === null) return;
-  for (const arrival of store.arrivals) {
+  for (const arrival of arrivals) {
     if (arrival.bootId !== data.boot_id || sent.seq <= arrival.afterSeq) continue;      // 這份內容可能比它還舊
-    const run = data.runs.find((r) => r.run_id === arrival.runId);
-    const worker = run?.workers.find((w) => w.session_id === arrival.sessionId);
-    const isDispatcherAlive = run?.dispatcher.session_id === arrival.sessionId && run.dispatcher.alive;
-    const isAlive = arrival.role === "worker" ? worker !== undefined
-      : isDispatcherAlive && run.active && !store.localEnded.includes(arrival.runId);
-    if (isAlive && !store.canAct()) continue;         // 內容太舊：等下一份
+    if (judge(arrival) === "wait") continue;
     removeArrival(arrival.sessionId);                 // 先移除：開分頁會同步通知訂閱者
-    // 都在移除之後才看：移除也會通知訂閱者，下面每一項都可能就在那時變掉。
-    // 有分頁就代表已經掛過一次，不管還掛不掛著；送出之後斷過線的，由工作清單的「掛上」接手
-    const latest = useDispatchStore.getState();
-    const wasMounted = useAppStore.getState().tabs.some((t) => t.sessionId === arrival.sessionId);
-    if (!isAlive || wasMounted || latest.closings[arrival.sessionId] || latest.link !== arrival.link || !latest.canAct()) continue;
-    const from = arrival.role === "worker" ? worker! : run!.dispatcher;
+    const answer = judge(arrival);                    // 再問一次：移除也會通知訂閱者，任何一項都可能就在那時變掉
+    if (typeof answer === "string") continue;
     useAppStore.getState().attachSession({
-      sessionId: arrival.sessionId, projectPath: from.project_path, account: from.account,
-      title: worker?.title || dispatcherTitle(arrival.runId),
-      role: arrival.role, runId: arrival.runId, ws: worker?.ws ?? null,
-      reattach: false, launchedAt: arrival.launchedAt,
+      ...answer, sessionId: arrival.sessionId, title: answer.title || dispatcherTitle(arrival.runId),
+      role: arrival.role, runId: arrival.runId, reattach: false, launchedAt: arrival.launchedAt,
       activate: arrival.role === "dispatcher",        // 工作分頁不搶焦點
     });
   }

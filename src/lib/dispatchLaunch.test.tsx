@@ -537,6 +537,37 @@ describe("第一次掛上分頁", () => {
     expect(attach).toHaveBeenCalledTimes(count);
   });
 
+  it("移除等待紀錄的那一刻，使用者結束了這一輪：總調度不自動掛上", async () => {
+    onLaunch = (body) => reply(200, { boot_id: "b1", results: [
+      result(body.items[0].attempt_id, { role: "dispatcher", ws: null, session_id: "d-r1" })] });
+    onState = busy;
+    await agree(item({ kind: "manual", run_id: "r1", id: "m1" }));
+    const stop = dispatch.subscribe((s, before) => {
+      if (before.arrivals.length > 0 && s.arrivals.length === 0 && !s.localEnded.includes("r1")) dispatch.setState({ localEnded: ["r1"] });
+    });
+    onState = () => reply(200, state({ runs: [run("r1")] }));
+    await wait(4000);
+    stop();
+    expect(store().localEnded).toEqual(["r1"]);
+    expect(store().arrivals).toEqual([]);
+    expect(tabs()).toEqual([]);
+  });
+
+  it("使用者已經自己掛上，之後讀到的都太舊：不再等", async () => {
+    onState = busy;
+    await agree(item());
+    await act(async () => {
+      app.getState().attachSession({ sessionId: "s1", projectPath: "/p", account: "work", title: "t", role: "worker",
+        runId: "r1", ws: "w1", reattach: true, activate: false });
+    });
+    onState = () => new Promise((r) => { setTimeout(() => r(reply(200, withWorker())), 7000); });
+    await wait(12_000);
+    expect(store().sent).not.toBeNull();
+    expect(store().canAct()).toBe(false);
+    expect(store().arrivals).toEqual([]);
+    expect(tabs()).toHaveLength(1);
+  });
+
   it("所屬的一輪已經結束、工作還活著：照樣掛上，那一輪不恢復", async () => {
     onState = () => reply(200, withWorker("s1", { active: false, ended_reason: "closed" }));
     await agree(item());

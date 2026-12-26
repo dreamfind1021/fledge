@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // 開工的卡片：使用者看到什麼、什麼時候能按、按下去送出什麼。假的 sidecar，真的輪詢、store 與面板。
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, within } from "@testing-library/react";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
@@ -15,6 +15,7 @@ import zh from "../locales/zh-TW/dispatch.json";
 import { useAppStore } from "../store/useAppStore";
 import { useDispatchStore } from "../store/useDispatchStore";
 import { Dispatch } from "./Dispatch";
+import { useOutdatedNotice } from "./DispatchLaunch";
 
 const fill = (s: string, vars: Record<string, string | number>) =>
   s.replace(/\{\{(\w+)\}\}/g, (_, k: string) => String(vars[k]));
@@ -63,13 +64,17 @@ let drafts: string[];
 const wait = (ms = 0) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
 const show = async (next: DispatchState) => { current = next; await wait(2000); };
 const Panel = () => { useDispatchPoller(); useDispatchLaunches(); return <Dispatch isActive />; };
-const open = async (first: DispatchState) => { current = first; const ui = render(<Panel />); await wait(); return ui; };
+/** 面板剛出現時按鈕先停 1 秒；等滿 2 秒，之後和輪詢對齊。 */
+const open = async (first: DispatchState) => { current = first; const ui = render(<Panel />); await wait(2000); return ui; };
 
 const card = (title: string) => screen.getByRole("article", { name: title });
 const button = (name: string, of: HTMLElement = document.body) => within(of).queryByRole<HTMLButtonElement>("button", { name });
 const agree = (title = "標題 p1") => button(en.card.agree, card(title));
 const pick = (title: string) => within(card(title)).getByRole<HTMLInputElement>("checkbox");
 const click = async (el: HTMLElement | null) => { await act(async () => { fireEvent.click(el!); }); };
+/** 按鈕剛出現或移動過，要等 1 秒才能按。 */
+const settle = () => wait(1100);
+const expand = async () => { await click(button(fill(en.earlier.title, { n: 1 }))); await settle(); };
 const text = () => screen.getByTestId("dispatch-panel").textContent ?? "";
 const ids = () => launched.map((items) => items.map((i) => i.id));
 
@@ -122,13 +127,15 @@ describe("看到的就是會送出的", () => {
     try {
       await open(state({ runs: [run([item({ snapshot: snapshot({ brief }) })])] }));
       expect(text()).toContain(fill(en.card.brief, { chars: 7007, lines: 7001 }));
-      expect(text()).toContain(en.card.more_below);
+      const more = () => document.querySelector(".dispatch-brief-more");
+      expect([more()?.textContent, more()?.className]).toEqual([en.card.more_below, "dispatch-brief-more is-on"]);
       const box = within(card("標題 p1")).getByLabelText(en.card.brief_label);
       expect(box.textContent).toBe(brief);
       expect(box.contains(agree())).toBe(false);
       box.scrollTop = 8700;
       fireEvent.scroll(box);
-      expect(text()).not.toContain(en.card.more_below);
+      expect(more()?.className).not.toContain("is-on");
+      expect(more()?.textContent).toBe(en.card.more_below);         // 仍占著位置，按鈕才不會往上移
     } finally { height.mockRestore(); view.mockRestore(); }
   });
 
@@ -268,7 +275,7 @@ describe("同意", () => {
   it("等了多久從檔案時間算；時間在未來的不說", async () => {
     const nowSeconds = Date.now() / 1000;
     await open(state({ runs: [run([item({ mtime: nowSeconds - 300 }), item({ id: "p2", title: "p2", mtime: nowSeconds + 9999 }),
-      item({ id: "p3", title: "p3", mtime: nowSeconds - 59 }), item({ id: "p4", title: "p4", mtime: nowSeconds - 7300 })])] }));
+      item({ id: "p3", title: "p3", mtime: nowSeconds - 57 }), item({ id: "p4", title: "p4", mtime: nowSeconds - 7300 })])] }));
     expect(card("p3").textContent).toContain(en.card.waited_now);
     expect(card("p4").textContent).toContain(fill(en.card.waited_hours, { n: 2 }));
     expect(card("標題 p1").textContent).toContain(fill(en.card.waited_minutes, { n: 5 }));
@@ -413,6 +420,8 @@ describe("按鈕的位置變了", () => {
   const showing = (items: LaunchItem[], inbox: LaunchItem[] = [], over: Partial<DispatchState> = {}) =>
     state({ runs: [run(items)], inbox: folder(inbox), ...over });
   const isPaused = () => document.querySelector(".dispatch-moved.is-on") !== null;
+  const other = { ...run([item({ id: "z", title: "另一輪的", run_id: "r2" })]), run_id: "r2" };
+  const tabOf = (runId: string) => screen.getAllByRole("button").find((b) => b.className === "dispatch-run" && b.textContent!.includes(runId))!;
   let layout: ReturnType<typeof fakeLayout>;
   beforeEach(() => { layout = fakeLayout(); });
   afterEach(() => vi.restoreAllMocks());
@@ -506,7 +515,7 @@ describe("按鈕的位置變了", () => {
     expect([batch().disabled, button(en.new.confirm)!.disabled, button(en.card.seen)!.disabled]).toEqual([false, false, false]);
   });
 
-  it("不停的：第一次打開、內容沒變的輪詢、下面多一張看不到按鈕的、收合起來的換順序", async () => {
+  it("不停的：內容沒變的輪詢、下面多一張看不到按鈕的、收合起來的換順序", async () => {
     const old = ["a", "b"].map((id) => inboxItem({ id, title: id, maybe_processed: true }));
     await open(showing(two, old));
     expect(await everPaused(5000)).toBe(false);
@@ -532,8 +541,7 @@ describe("按鈕的位置變了", () => {
 
   it("較早的請求：連按兩下停在「確定開工」，過 1 秒才算第二次", async () => {
     await open(showing([], [inboxItem({ maybe_processed: true })]));
-    await click(button(fill(en.earlier.title, { n: 1 })));
-    await wait(100);
+    await expand();
     await click(button(en.card.agree));
     await click(button(en.earlier.confirm));
     expect(launched).toEqual([]);
@@ -566,37 +574,118 @@ describe("按鈕的位置變了", () => {
     expect(isPaused()).toBe(true);
   });
 
-  it("使用者自己做的不停：切到另一輪、展開說明、展開較早的、看過了、勾選、捲動、切走再回來", async () => {
-    const other = { ...run([item({ id: "z", title: "另一輪的", run_id: "r2" })]), run_id: "r2" };
-    const first = state({ runs: [run(two), other], inbox: folder([inboxItem({ maybe_processed: true })]) });
-    current = first;
+  it.each<[string, () => Promise<void>]>([
+    ["切到另一輪", () => click(tabOf("r2"))],
+    ["展開說明", () => act(async () => { card("第一張").querySelector("summary")!.click(); })],
+    ["展開較早的請求", () => click(button(fill(en.earlier.title, { n: 1 })))],
+    ["勾第一張", () => click(pick("第二張"))],
+    ["按「看過了」", async () => {
+      await show(showing([{ ...two[0], fingerprint: "new" }, two[1]], [inboxItem({ maybe_processed: true })]));
+      await settle();
+      await click(button(en.card.seen));
+    }],
+  ])("使用者自己造成的移動也停：%s", async (_name, move) => {
+    await open(state({ runs: [run(two), other], inbox: folder([inboxItem({ maybe_processed: true })]) }));
+    expect(isPaused()).toBe(false);
+    await move();
+    expect(isPaused()).toBe(true);
+    await settle();
+    expect(isPaused()).toBe(false);
+  });
+
+  it.each<[string, () => HTMLElement]>([["已經選著的那一輪", () => tabOf("r1")], ["另一張的勾選", () => pick("第三張")]])(
+    "剛按下%s、同一刻讀到換過順序的內容：不能同意換到那個位置的別張", async (_name, target) => {
+      const three = [...two, item({ id: "p3", title: "第三張" })];
+      await open(showing(three));
+      await act(async () => {
+        fireEvent.click(target());
+        useDispatchStore.setState((s) => ({ data: { ...s.data!, runs: [run([three[1], three[0], three[2]])] } }));
+      });
+      expect(isPaused()).toBe(true);
+      await click(agree("第二張"));
+      expect(launched).toEqual([]);
+    });
+
+  it("較早的請求變成目前的，按鈕沒有移動：第一下不能直接開工", async () => {
+    await open(showing([], [inboxItem({ maybe_processed: true })]));
+    await expand();
+    await wait(900);                                       // 和輪詢對齊
+    layout.isHidden = true;                                // 每個按鈕量到的位置都一樣
+    await act(async () => { fireEvent.scroll(screen.getByTestId("dispatch-panel")); });
+    await show(showing([], [inboxItem()]));
+    await click(agree("請求 i1"));
+    expect(launched).toEqual([]);
+    await settle();
+    await click(agree("請求 i1"));
+    expect(launched).toHaveLength(1);
+  });
+
+  it("把交接內容捲到底、再捲回來：不停", async () => {
+    const height = vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(900);
+    const view = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(300);
+    await open(showing(two));
+    await settle();
+    const box = within(card("第一張")).getByLabelText(en.card.brief_label);
+    for (const top of [600, 0]) {
+      box.scrollTop = top;
+      await act(async () => { fireEvent.scroll(box); });
+      expect(isPaused()).toBe(false);
+    }
+    height.mockRestore();
+    view.mockRestore();
+  });
+
+  it("按鈕沒有移動就不停：按已經選著的那一輪、再勾一張、收起較早的、捲動", async () => {
+    current = state({ runs: [run(two), other], inbox: folder([inboxItem({ maybe_processed: true })]) });
     const Shown = ({ isActive }: { isActive: boolean }) => { useDispatchPoller(); useDispatchLaunches(); return <Dispatch isActive={isActive} />; };
     const ui = render(<Shown isActive />);
     await wait();
-    await click(button(fill(en.earlier.title, { n: 1 })));
-    expect(await everPaused(300)).toBe(false);
-    await act(async () => { card("第一張").querySelector("summary")!.click(); });
-    expect(card("第一張").querySelector("details")!.open).toBe(true);
+    await settle();
+    await click(tabOf("r1"));
     expect(await everPaused(300)).toBe(false);
     await click(pick("第二張"));
+    await settle();
+    await click(pick("第一張"));
     expect(await everPaused(300)).toBe(false);
     layout.shift = 300;
     await act(async () => { fireEvent.scroll(screen.getByTestId("dispatch-panel")); });
     expect(await everPaused(2500)).toBe(false);
-    await click(screen.getAllByRole("button").find((b) => b.className === "dispatch-run" && b.textContent!.includes("r2"))!);
-    expect(agree("另一輪的")!.disabled).toBe(false);
-    expect(await everPaused(300)).toBe(false);
     ui.rerender(<Shown isActive={false} />);
     layout.isHidden = true;
     await show(state({ runs: [run([item({ id: "p0", title: "剛寫的" }), ...two])] }));
     layout.isHidden = false;
     ui.rerender(<Shown isActive />);
-    await act(async () => { screen.getByTestId("dispatch-panel").setAttribute("data-x", "1"); });
-    expect(await everPaused(300)).toBe(false);
-    await show(state({ runs: [run([item({ id: "p0", title: "剛寫的", fingerprint: "new" }), ...two])] }));
-    await wait(1100);
-    await click(button(en.card.seen));
-    expect(await everPaused(300)).toBe(false);
+    expect(isPaused()).toBe(true);                         // 回來時先停，見下一條；停完不會再停一次
+    await settle();
+    expect(await everPaused(500)).toBe(false);
+  });
+
+  it("面板剛出現：1 秒內按不到，第一次打開和切回來都一樣；藏著時才來的卡片也是", async () => {
+    current = showing(two);
+    const Shown = ({ isActive }: { isActive: boolean }) => { useDispatchPoller(); useDispatchLaunches(); return <Dispatch isActive={isActive} />; };
+    const ui = render(<Shown isActive />);
+    await wait();
+    await click(agree("第一張"));
+    expect(launched).toEqual([]);
+    await settle();
+    ui.rerender(<Shown isActive={false} />);
+    await show(showing([item({ id: "p0", title: "沒看過的" }), ...two]));
+    ui.rerender(<Shown isActive />);
+    await click(agree("沒看過的"));
+    expect(launched).toEqual([]);
+    await settle();
+    await click(agree("沒看過的"));
+    expect(ids()).toEqual([["p0"]]);
+  });
+
+  it("按鈕剛移動過而沒送：不說是內容太舊", () => {
+    const { result: hook } = renderHook(() => useOutdatedNotice());
+    useDispatchStore.setState({ isMoving: true });
+    act(() => hook.current[1](0));
+    expect(hook.current[0]).toBe(false);
+    useDispatchStore.setState({ isMoving: false });
+    act(() => hook.current[1](0));
+    expect(hook.current[0]).toBe(true);
   });
 });
 
@@ -621,7 +710,9 @@ describe("一次同意多張", () => {
     answers = (id) => (id === "p0" ? failed("run_quota") : failed("spawn_failed", "failed"));
     await open(state({ runs: [run(many(3))] }));
     await click(pick("t2"));
+    await settle();
     await click(pick("t0"));
+    await settle();
     await click(batch(2));
     expect(ids()).toEqual([["p2", "p0"]]);
     expect(card("t0").textContent).toContain(en.code.run_quota);
@@ -632,16 +723,18 @@ describe("一次同意多張", () => {
 
   it("最多勾 6 張，滿了其他的不能勾；取消一張就可以", async () => {
     await open(state({ runs: [run(many(7))] }));
-    for (let i = 0; i < 6; i++) await click(pick(`t${i}`));
+    for (let i = 0; i < 6; i++) { await click(pick(`t${i}`)); await settle(); }
     expect(pick("t6").disabled).toBe(true);
     expect(batch(6)).not.toBeNull();
     await click(pick("t0"));
+    await settle();
     expect(pick("t6").disabled).toBe(false);
   });
 
   it("勾選後內容改變：自動取消，按同意不會送出它；變回原樣也不會自己勾回來", async () => {
     await open(state({ runs: [run(many(2))] }));
     await click(pick("t0"));
+    await settle();
     await click(pick("t1"));
     const [a, b] = many(2);
     await show(state({ runs: [run([{ ...a, fingerprint: "changed" }, b])] }));
@@ -668,11 +761,12 @@ describe("收件匣與較早的請求", () => {
     await open(state({ inbox: folder([inboxItem(), inboxItem({ id: "i2", title: "舊的", maybe_processed: true })]), runs: [] }));
     expect(screen.getByRole("region", { name: en.inbox.title }).querySelector(".dispatch-n")!.textContent).toBe("1");
     expect(screen.queryByRole("article", { name: "舊的" })).toBeNull();
-    await click(button(fill(en.earlier.title, { n: 1 })));
+    await expand();
     expect(text()).toContain(en.earlier.desc);
     await click(button(en.card.agree, card("舊的")));
     expect(launched).toEqual([]);
     await click(button(en.card.cancel, card("舊的")));
+    await settle();
     await click(button(en.card.agree, card("舊的")));
     await wait(1100);
     await click(button(en.earlier.confirm, card("舊的")));
@@ -682,7 +776,7 @@ describe("收件匣與較早的請求", () => {
   it("等確認的時候內容變了、或換了語言：要重新按起", async () => {
     const old = (over: Partial<LaunchItem> = {}) => state({ inbox: folder([inboxItem({ maybe_processed: true, ...over })]), runs: [] });
     await open(old());
-    await click(button(fill(en.earlier.title, { n: 1 })));
+    await expand();
     await click(button(en.card.agree, card("請求 i1")));
     await show(old({ fingerprint: "changed" }));
     expect(button(en.earlier.confirm)).toBeNull();
@@ -698,7 +792,7 @@ describe("收件匣與較早的請求", () => {
   it.each(["內容", "語言"])("問到一半，%s變過又變回來：問過的不算數", async (what) => {
     const old = (over: Partial<LaunchItem> = {}) => state({ inbox: folder([inboxItem({ maybe_processed: true, ...over })]), runs: [] });
     await open(old());
-    await click(button(fill(en.earlier.title, { n: 1 })));
+    await expand();
     await click(button(en.card.agree, card("請求 i1")));
     expect(button(en.earlier.confirm)).not.toBeNull();
     if (what === "內容") { await show(old({ fingerprint: "changed" })); await show(old()); } else {
@@ -712,7 +806,7 @@ describe("收件匣與較早的請求", () => {
   it("較早的換了一版：有提示，還是只按兩次，第一下就算看過了", async () => {
     const old = (over: Partial<LaunchItem> = {}) => state({ inbox: folder([inboxItem({ maybe_processed: true, ...over })]), runs: [] });
     await open(old());
-    await click(button(fill(en.earlier.title, { n: 1 })));
+    await expand();
     await show(old({ fingerprint: "changed" }));
     await wait(1100);
     expect(text()).toContain(en.card.renewed);
@@ -744,7 +838,7 @@ describe("收件匣與較早的請求", () => {
   it("只有較早的請求：展開之後也提醒信任", async () => {
     await open(state({ inbox: folder([inboxItem({ maybe_processed: true })]), runs: [] }));
     expect(text()).not.toContain(en.card.trust);
-    await click(button(fill(en.earlier.title, { n: 1 })));
+    await expand();
     expect(text()).toContain(en.card.trust);
   });
 
@@ -757,7 +851,8 @@ describe("收件匣與較早的請求", () => {
 
 describe("新的總調度", () => {
   const start = () => button(en.new.confirm);
-  const openDraft = () => click(button(en.new.button));
+  const earlier = (code: "start_lost" | "spawn_failed") => fill(en.status.earlier_time, { reason: en.code[code] });
+  const openDraft = async () => { await click(button(en.new.button)); await settle(); };
 
   it("一輪都沒有的時候也按得到；先看過內容，確認後才送出", async () => {
     await open(state({ runs: [] }));
@@ -795,6 +890,7 @@ describe("新的總調度", () => {
     expect(text()).toContain(en.code.stale);
     expect(text()).toContain("home");
     answers = () => ({});
+    await settle();
     await click(start());
     expect(ids()).toEqual([["m1"], ["m2"]]);
   });
@@ -884,6 +980,27 @@ describe("新的總調度", () => {
     expect(ids()).toEqual([["m1"], ["m2"]]);
     expect(text()).toContain(en.code.start_lost);
     expect(text()).not.toContain(en.code.spawn_failed);
+  });
+
+  it("先失聯、收起來，再試又沒開成：分得出哪一句是較早的", async () => {
+    answers = (id) => (id === "m1" ? failed("start_lost", "failed") : failed("spawn_failed", "failed"));
+    await open(state({ runs: [] }));
+    await openDraft();
+    await click(start());
+    await openDraft();                                     // 收起來，沒有按「知道了」
+    expect(text()).toContain(en.code.start_lost);
+    expect(text()).not.toContain(earlier("start_lost"));   // 這時它就是最近的一次
+    onDraft = () => reply(200, { boot_id: "b1", item: draftItem({ id: "m2", run_id: "new3" }) });
+    await openDraft();
+    onDraft = () => reply(200, { boot_id: "b1", item: draftItem({ id: "m3", run_id: "new4" }) });
+    await click(start());
+    await settle();
+    expect(text()).toContain(earlier("start_lost"));
+    expect(text()).toContain(en.code.spawn_failed);
+    expect(text()).not.toContain(earlier("spawn_failed"));
+    await click(button(en.new.button));                    // 收起新的草稿，兩句都還在
+    expect(text()).toContain(earlier("start_lost"));
+    expect(text()).toContain(en.code.spawn_failed);
   });
 
   it("失聯的說明在草稿裡看過、按了知道了：不會又冒出來", async () => {

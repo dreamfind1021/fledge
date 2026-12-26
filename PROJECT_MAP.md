@@ -9,7 +9,7 @@
 
 - **專案名稱：** Fledge — AI Workflow Studio（短名 `fledge`）
 - **技術棧：** Tauri 2.x（Rust 殼）+ Python sidecar（FastAPI）+ React + TypeScript（Vite）
-- **最後更新：** 2026-12-26
+- **最後更新：** 2026-12-27
 
 > 一句話定位：給 Claude Code 套圖形化 OS 殼，底層跑真實 `claude` CLI（繼承所有 skills/CLAUDE.md/MCP/帳號），上層 GUI 管理專案選擇、帳號分隔、多 sessions。
 
@@ -57,7 +57,7 @@ React UI                           → src/         Zustand store + Sidebar/TabB
 | `dispatch/compose.py` | 啟動快照、開工前言（中英）、指紋；純函式 | `LaunchSnapshot`, `fingerprint()`, `content_digest()` |
 | `dispatch/registry.py` | 記憶體登記表：同一筆請求只開一次、名額、撤銷與建立程序的先後（鎖序：登記表 → 建立閘門 → `Session` → `PtyBridge`） | `registry`, `DispatchRegistry` |
 | `dispatch/view.py` | 把調度資料夾、設定與登記表組成 `state` 回應；同意前重算單一請求；手動總調度的草稿 | `build_state()`, `load_launch()`, `manual_draft()`, `is_enabled()` |
-| `dispatch/launcher.py` | 把同意的快照變成 claude 分頁：啟動參數、環境變數、開之前再比對一次專案資料夾 | `spawn()`, `dispatch_args()`, `dispatch_env()` |
+| `dispatch/launcher.py` | 把同意的快照變成 claude 分頁：啟動參數、開之前再比對一次專案資料夾 | `spawn()`, `dispatch_args()` |
 | `api/workstation_status.py` | 地端 AI 工作站的狀態指令：整個 sidecar 唯一執行 `admin/workstation.py status --json` 的出口（api/ 層）；逾時 15 秒、不快取、環境只有面板那組；只讀 `mode.name`、`mode.session.id`、結束碼 0，輸出不合形狀丟 `WorkstationStatusError`（訊息不含 stdout） | `run_workstation_status()`, `WorkstationMode`, `WorkstationStatusError` |
 | `vault/workstation.py` | 與地端 AI 工作站的外部契約（值都是對方定的）：`parse_vault`（嚴格解析設定檔的 vault 區段，畸形丟 ValueError）、`validate_vault`（三個路徑，用 `os.stat` 跟著連結；回 `vault_repo_invalid`／`vault_python_invalid`／`vault_localai_home_invalid`）、`panel_env`（面板那組環境：`HOME`、`PATH`＝`PANEL_PATH`、`PYTHONIOENCODING`，有填才帶 `LOCALAI_HOME`）、`vault_env_remove`、`vault_pi_argv`（`scripts/agent.py pi --workspace`，外包 `SHELL_WRAPPER`）、`read_panel_paths`（讀 `WorkstationPanel` 的 `Info.plist` 三個鍵，壞檔回 None） | `VaultSettings`, `PANEL_PATH`, `SHELL_WRAPPER`, `parse_vault()`, `validate_vault()`, `panel_env()`, `vault_pi_argv()`, `read_panel_paths()` |
 | `vault/workspace.py` | 保險室 Pi 的工作區名稱：`WORKSPACE_RE`（小寫英數字開頭、可含 `-`、最長 32，`re.ASCII`＋`fullmatch`）、`derive_workspace`（由資料夾名自動轉，非 ASCII 不音譯回 None）、`resolve_workspace`（手動值優先；自動轉的撞名或手動值互撞算「需要設定」）、`workspace_taken`、`suggest_workspace`（對話框預填） | `WORKSPACE_RE`, `is_valid_workspace()`, `resolve_workspace()`, `workspace_taken()`, `suggest_workspace()` |
@@ -118,7 +118,7 @@ React UI                           → src/         Zustand store + Sidebar/TabB
 | `lib/dispatchApi.ts` | 調度面板的型別與全部 HTTP 呼叫（有時限；失敗一律拋 `DispatchError`） | `DispatchState`, `fetchDispatchState()`, `endDispatchRun()` |
 | `lib/dispatchPoll.ts` | 調度狀態的輪詢與待送關閉的重送，掛在 `App`、與面板開不開無關。每次連上 sidecar 問到成功為止；之後沒有設定總調度專案、沒有啟用、沒有待送的關閉、也沒有等著問結果或等著掛上的開工時，沒有計時器。連線狀態或 port 一變，由 `useAppStore` 的訂閱經這裡通知調度的 store | `useDispatchPoller()`, `onPoll()`, `readAgain()`, `notifyConnectionChanged()` |
 | `lib/dispatchLaunch.ts` | 開工流程，掛在 `App`、與面板開不開無關：送出同意的卡片（按下那一刻再判斷一次能不能送）、沒收到回應時每一輪問一次結果、開好後等到一份更晚送出的狀態才第一次掛上分頁。狀態放在 `useDispatchStore`（`attempts`／`results`／`arrivals`） | `launchItems()`, `canLaunch()`, `useAttemptStatus()`, `useDispatchLaunches()` |
-| `lib/useSteadyButtons.ts` | 會走向開工的按鈕（標 `data-guard` 的），在螢幕上的位置一變就暫停 1 秒不能按：手可能是照變動前的畫面按的。內容變動時量，不列舉原因；使用者自己的動作與捲動不算 | `useSteadyButtons()` |
+| `lib/useSteadyButtons.ts` | 會走向開工的按鈕（標 `data-guard` 的），在螢幕上的位置一變、或面板剛出現，就暫停 1 秒不能按：手可能是照變動前的畫面按的。內容變動時量，不管原因、也不管是誰造成的；只有捲動與改視窗大小不算 | `useSteadyButtons()` |
 | `lib/dispatchWork.ts` | 已經在跑的總調度與工作：掛上分頁、切過去、關閉工作並確認關掉了沒（`closings`）。從清單關、從分頁關工作都走 `closeWorker()`，清單才知道正在關。和 `useAppStore` 循環匯入，模組頂層不能用到它 | `closeWorker()`, `settleClosings()`, `attachWorker()`, `attachDispatcher()` |
 | `store/useDispatchStore.ts` | 最近一次讀到的調度狀態、本地先結束的那幾輪、還沒被確認的關閉（存 localStorage；存不進去時 `isEndUnsaved`）、還沒有答案的開工、等著掛上的程序、正在關的工作（讀到別次啟動的狀態就丟掉）、使用者看過每張卡片的哪一版（`seen`）。能不能操作看內容是多久以前**送出**的讀取、是不是目前這段連線（`link`，換 port／斷線／重設就加一）、那次啟動有沒有被確認不在 | `useDispatchStore`, `isBootGone()`, `READ_FAILED_AFTER`, `MAX_OPERABLE_AGE_MS` |
 | `components/Dispatch.tsx` + `Dispatch.css` | 調度面板外殼（`kind: "dispatch"` 單例分頁）：收件匣、每一輪一個內層分頁、「等你」與「進行中」兩欄；容器寬度 900px 以上才兩欄。`Dispatch.css` 也放側欄入口的樣式，選擇器一律 `.dispatch-` 前綴。側欄入口在設定了總調度專案時出現；沒設定時要 `data.enabled`，且設定檔讀得出來、有任何一輪或收件匣不是 `absent` | `Dispatch`, `dispatchPendingTotal()` |

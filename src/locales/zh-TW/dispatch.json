@@ -85,7 +85,8 @@
     "exited": "開過，程式已經結束。",
     "never_ran": "這一次沒有開工，可以再按。",
     "outdated": "內容太舊，等更新後再按。",
-    "last_time": "上一次：{{reason}}"
+    "last_time": "上一次：{{reason}}",
+    "earlier_time": "較早的一次：{{reason}}"
   },
   "earlier": {
     "title": "較早的請求（{{n}}）",

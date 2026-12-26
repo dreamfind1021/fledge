@@ -85,7 +85,8 @@
     "exited": "It started, and the process has ended.",
     "never_ran": "It didn't start this time. You can try again.",
     "outdated": "This content is too old. Wait for an update, then try again.",
-    "last_time": "Last time: {{reason}}"
+    "last_time": "Last time: {{reason}}",
+    "earlier_time": "An earlier attempt: {{reason}}"
   },
   "earlier": {
     "title": "Earlier requests ({{n}})",
