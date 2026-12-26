@@ -1946,7 +1946,7 @@ def test_app_shutdown_while_ending_waits_for_gate(tracked, monkeypatch):
             assert tracked.bridge.live_ids() == set()
         leaving.result(5)
     assert tracked.events(sid) == ["open", "close"]
-    assert _ended_reason(run_id) == "exited"
+    _until(lambda: _ended_reason(run_id) == "exited", what="收尾的執行緒記下這一輪結束")
 
 
 def test_ws_disconnect_keeps_tracked_session(tracked):
