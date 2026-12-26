@@ -46,7 +46,7 @@ class LoadedLaunch:
     blocked: str | None
     snapshot: LaunchSnapshot | None
     fingerprint: str
-    digest: str
+    digest: str                      # 開不了的不算，是空字串
     stamp: FileStamp | None          # 與 digest 來自同一次讀檔；manual 沒有檔案
 
 
@@ -258,7 +258,9 @@ class _Reading:
                 blocked = made
             else:
                 snapshot = made
-        return self._loaded(key, request.title, blocked, snapshot, content_digest(request), stamp)
+        # 摘要只有登記開工時用得到。擋下的不算：內容可能很長，每次輪詢又都要重讀
+        digest = "" if snapshot is None else content_digest(request)
+        return self._loaded(key, request.title, blocked, snapshot, digest, stamp)
 
     def _recorded(self, key: RequestKey, stamp: FileStamp | None) -> LoadedLaunch:
         """處理過、檔案也沒換內容：用登記表的紀錄。設定或語言之後怎麼變都跟它無關。"""
@@ -284,8 +286,9 @@ class _Reading:
         found: list[LoadedLaunch] = []
         for raw in listing.files:
             key = (kind, run_id, raw.id)
-            # 已結束的輪會一直累積，每次輪詢又都要重讀：反正不能開工，就不檢查內容。處理過的要比對，照查
-            request = _parse(key, raw, checks_body=raw.id in handled or not self._is_over(key))
+            # 不能開工的不檢查內容：會一直累積，換過內容的每次輪詢又都要重讀。處理過的靠摘要就分得出來：
+            # 摘要相同＝和當時檢查過、同意的那一份一樣
+            request = _parse(key, raw, checks_body=raw.id not in handled and not self._is_over(key))
             if raw.id in handled and self._reuse_problem(key, request) is None:
                 # 記下這次驗過的戳記，下次就不再讀它；不記的話，重寫過的舊檔案會一直占著名額
                 registry.refresh_stamp(key, raw.stamp)

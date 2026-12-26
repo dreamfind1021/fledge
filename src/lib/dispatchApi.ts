@@ -199,10 +199,11 @@ export async function postLaunch(
   return request(port, "POST", "/api/dispatch/launch", { boot_id: bootId, lang, items });
 }
 
+/** 要帶是哪一張卡片的：編號被用在別張卡片上時，不能拿到那一張的結果。 */
 export async function settleAttempt(
-  port: number, attemptId: string, bootId: string,
+  port: number, bootId: string, { attempt_id, kind, run_id, id }: Omit<LaunchRequestItem, "fingerprint">,
 ): Promise<{ boot_id: string; result: LaunchResult }> {
-  return request(port, "POST", `/api/dispatch/attempts/${seg(attemptId)}/settle`, { boot_id: bootId });
+  return request(port, "POST", `/api/dispatch/attempts/${seg(attempt_id)}/settle`, { boot_id: bootId, kind, run_id, id });
 }
 
 export async function redrawSession(

@@ -207,7 +207,7 @@ def test_same_attempt_returns_original_result(rig):
     first = rig.launch(run_id, "p1", attempt_id="same")
 
     assert rig.launch(run_id, "p1", attempt_id="same") == first
-    assert rig.registry.settle("same") == first
+    assert rig.registry.settle(("proposal", run_id, "p1"), "same") == first
     assert len(rig.spawned) == 2
 
 
@@ -491,7 +491,8 @@ def test_error_before_create_leaves_nothing(rig, monkeypatch, step, role):
     registry._runs[run_id].workers = list(registry._runs[run_id].workers)
 
     assert _answer(outcome) == ("failed", "spawn_failed")
-    assert registry.settle(outcome.attempt_id) == outcome
+    key = ("inbox", "", "i1") if role == "dispatcher" else ("proposal", run_id, "p1")
+    assert registry.settle(key, outcome.attempt_id) == outcome
     assert len(rig.created) == 1                    # 只有原本的總調度
     assert rig.bridge.closed == []
     assert registry.view().total_active == 0
@@ -509,7 +510,7 @@ def test_error_while_recording_worker_is_final(rig, monkeypatch, close_result):
     outcome = rig.launch(run_id, "p1", attempt_id="a1")
 
     assert _answer(outcome) == ("failed", "start_lost")
-    assert rig.registry.settle("a1") == outcome
+    assert rig.registry.settle(("proposal", run_id, "p1"), "a1") == outcome
     assert rig.bridge.closed == [rig.created[-1]]
     assert rig.registry.view().total_active == 1
     # 關不掉的，面板看得到，可以再關
@@ -537,7 +538,7 @@ def test_error_while_recording_dispatcher_is_final(rig, monkeypatch, step):
     outcome = rig.open_run(request_id="i1")
 
     assert _answer(outcome) == ("failed", "start_lost")
-    assert rig.registry.settle(outcome.attempt_id) == outcome
+    assert rig.registry.settle(("inbox", "", "i1"), outcome.attempt_id) == outcome
     assert rig.bridge.closed == rig.created
     assert _answer(rig.open_run(request_id="i1")) == ("rejected", "already_handled")
     assert len(rig.created) == 1
@@ -607,7 +608,7 @@ def test_leftover_is_closed_even_if_bookkeeping_fails(rig, monkeypatch, where):
 
     assert rig.bridge.closed == [rig.created[-1]]
     assert rig.bridge.locks_held_while_closing == [False]
-    assert _answer(rig.registry.settle("a1")) == ("failed", "start_lost")
+    assert _answer(rig.registry.settle(("proposal", run_id, "p1"), "a1")) == ("failed", "start_lost")
     assert _answer(rig.launch(run_id, "p1")) == ("rejected", "already_handled")
 
 
@@ -633,7 +634,7 @@ def test_broken_log_after_failed_close_changes_nothing(rig, monkeypatch):
         lambda: rig.launch(run_id, "p1", attempt_id="a1", spawn=rig.spawn(after_insert=_fail)))
     assert launching.done.wait(DEADLINE)
 
-    assert _answer(rig.registry.settle("a1")) == ("failed", "start_lost")
+    assert _answer(rig.registry.settle(("proposal", run_id, "p1"), "a1")) == ("failed", "start_lost")
     assert rig.bridge.closed == [rig.created[-1]]
     assert launching._error is None
 
@@ -650,9 +651,9 @@ def test_broken_log_changes_nothing(rig, monkeypatch, where):
 
     expected = {"before_gate": ("failed", "spawn_failed"), "after_insert": ("failed", "start_lost"),
                 "after_gate": ("created", None)}[where]
-    assert _answer(rig.registry.settle("a1")) == expected
+    assert _answer(rig.registry.settle(("proposal", run_id, "p1"), "a1")) == expected
     assert rig.bridge.closed == (rig.created[-1:] if where == "after_insert" else [])
-    assert launching.result() == rig.registry.settle("a1")
+    assert launching.result() == rig.registry.settle(("proposal", run_id, "p1"), "a1")
 
 
 def test_interrupt_after_fork_still_leaves_a_result(rig):
@@ -665,9 +666,9 @@ def test_interrupt_after_fork_still_leaves_a_result(rig):
         lambda: rig.launch(run_id, "p1", attempt_id="a1", spawn=rig.spawn(after_insert=interrupt)))
     assert launching.done.wait(DEADLINE)
 
-    assert _answer(rig.registry.settle("a1")) == ("failed", "start_lost")
+    assert _answer(rig.registry.settle(("proposal", run_id, "p1"), "a1")) == ("failed", "start_lost")
     assert _answer(rig.launch(run_id, "p1")) == ("rejected", "already_handled")
-    assert launching.result() == rig.registry.settle("a1")
+    assert launching.result() == rig.registry.settle(("proposal", run_id, "p1"), "a1")
 
 
 def _fail_with_path(*_args) -> None:
@@ -743,7 +744,7 @@ def test_gate_is_useless_after_spawn_returns(rig, is_failing):
 
     assert late.done.wait(DEADLINE)
     assert "晚到的程序" not in rig.created
-    assert rig.registry.settle("a1") == outcome
+    assert rig.registry.settle(("proposal", run_id, "p1"), "a1") == outcome
     assert rig.worker_ids(run_id) == []
 
 
@@ -763,11 +764,11 @@ def test_spawn_that_skips_gate_is_not_retryable(rig):
 def test_settle_unknown_attempt_fences_late_launch(rig):
     run_id = rig.open_run().run_id
 
-    assert _answer(rig.registry.settle("late")) == ("never_ran", None)
+    assert _answer(rig.registry.settle(("proposal", run_id, "p1"), "late")) == ("never_ran", None)
     assert _answer(rig.launch(run_id, "p1", attempt_id="late")) == ("rejected", "attempt_cancelled")
     late_reject = rig.registry.reject(("proposal", run_id, "p1"), "late", "標題", "stale")
     assert _answer(late_reject) == ("rejected", "attempt_cancelled")
-    assert _answer(rig.registry.settle("late")) == ("never_ran", None)
+    assert _answer(rig.registry.settle(("proposal", run_id, "p1"), "late")) == ("never_ran", None)
     assert len(rig.spawned) == 1
     assert rig.launch(run_id, "p1").outcome == "created"
 
@@ -783,7 +784,7 @@ def test_settle_waits_for_running_launch(rig):
     launching = Background(
         lambda: rig.launch(run_id, "p1", attempt_id="a1", spawn=rig.spawn(before_gate=hold)))
     assert reached.wait(DEADLINE)
-    settling = Background(lambda: rig.registry.settle("a1"))
+    settling = Background(lambda: rig.registry.settle(("proposal", run_id, "p1"), "a1"))
     assert settling.is_waiting()
     go.set()
 
@@ -797,7 +798,7 @@ def test_reject_is_remembered_but_not_final(rig):
 
     rejected = rig.registry.reject(key, "a1", "標題", "stale")
     assert _answer(rejected) == ("rejected", "stale")
-    assert rig.registry.settle("a1") == rejected
+    assert rig.registry.settle(("proposal", run_id, "p1"), "a1") == rejected
     assert rig.registry.view().outcomes[key] == rejected
     assert rig.registry.view().settled_digests.get(key) is None
 
@@ -1170,7 +1171,7 @@ def test_shutdown_leaves_no_orphan(rig):
         rig.shut_down()
         rig.bridge.close_all()
 
-    late = rig.launch(run_id, attempt_id="late", spawn=rig.spawn(before_fork=shut_down_then_close_all))
+    late = rig.launch(run_id, "p1", attempt_id="late", spawn=rig.spawn(before_fork=shut_down_then_close_all))
     assert late.outcome == "created"
     assert rig.bridge.sessions == {}
     assert rig.bridge.closed.count(late.session_id) == 1
@@ -1179,8 +1180,8 @@ def test_shutdown_leaves_no_orphan(rig):
     # 之後連 spawn 都不呼叫；先前的結果仍查得到
     assert _answer(rig.launch(run_id)) == ("rejected", "shutting_down")
     assert _answer(rig.open_run()) == ("rejected", "shutting_down")
-    assert _answer(rig.launch(run_id, attempt_id="late")) == ("rejected", "shutting_down")
-    assert rig.registry.settle("late") == late
+    assert _answer(rig.launch(run_id, "p1", attempt_id="late")) == ("rejected", "shutting_down")
+    assert rig.registry.settle(("proposal", run_id, "p1"), "late") == late
     assert len(rig.spawned) == 2
 
 
@@ -1307,7 +1308,7 @@ def test_taken_sessions_are_released_but_run_stays_known(rig):
     """交出去之後不再留著整個 session；歷史畫面與重複關閉要用的身分都還在。"""
     dispatcher = rig.open_run(identity=(7, 7))
     run_id = dispatcher.run_id
-    gone, kept = rig.launch(run_id), rig.launch(run_id)
+    gone, kept = rig.launch(run_id, "gone"), rig.launch(run_id)
     refs = [weakref.ref(rig.bridge.sessions[o.session_id]) for o in (dispatcher, gone)]
     before = rig.run_record(run_id)
     for outcome in (dispatcher, gone):
@@ -1332,7 +1333,7 @@ def test_taken_sessions_are_released_but_run_stays_known(rig):
     assert rig.run_record(run_id).ended_reason == "exited"
     assert rig.registry.has_live() is True
     assert rig.registry.take_dead_sessions() == []
-    assert rig.registry.settle(gone.attempt_id) == gone
+    assert rig.registry.settle(("proposal", run_id, "gone"), gone.attempt_id) == gone
 
     rig.exit(kept)
     assert rig.registry.take_dead_sessions() == [kept.session_id]
@@ -1444,25 +1445,41 @@ def test_forgetting_never_touches_what_was_handled(rig):
     registry.forget_vanished("proposal", run_id, {"p1", "p2"})
 
     assert (registry.view(), registry._ws) == before
-    assert (registry.settle("a1"), registry.settle("a2")) == (created, lost)
+    assert (registry.settle(("proposal", run_id, "p1"), "a1"), registry.settle(("proposal", run_id, "p2"), "a2")) == (created, lost)
     assert _answer(rig.launch(run_id, "p1")) == ("rejected", "already_handled")
 
 
-def test_attempt_of_another_card_is_not_answered_with_its_result(rig):
-    """同一個嘗試編號用在別張卡片：不能說那一張也開成了，也不能照開。原本那一張的答案不變。"""
-    registry, run_id = rig.registry, rig.open_run().run_id
-    created = rig.launch(run_id, "p1", attempt_id="a1")
-    refused = registry.reject(("proposal", run_id, "p2"), "a2", "t", "stale")
+@pytest.mark.parametrize("answer", ["created", "stale", "never_ran"])
+@pytest.mark.parametrize("other", ["another-id", "another-run", "inbox", "manual"])
+def test_attempt_of_another_card_is_not_answered_with_its_result(rig, other, answer):
+    """同一個嘗試編號用在別張卡片：開工、拒絕、查結果都不能拿到原本那一張的答案，也不能照開。
+
+    只差哪一輪、或只差哪一種的，也是別張。"""
+    registry, run_id, other_run = rig.registry, rig.open_run().run_id, rig.open_run().run_id
+    mine = ("proposal", run_id, "p1")
+    others = {"another-id": ("proposal", run_id, "p2"), "another-run": ("proposal", other_run, "p1"),
+              "inbox": ("inbox", "", "p1"), "manual": ("manual", "", "p1")}
+    theirs = others[other]
+    original = {"created": lambda: rig.launch(run_id, "p1", attempt_id="a1"),
+                "stale": lambda: registry.reject(mine, "a1", "t", "stale"),
+                "never_ran": lambda: registry.settle(mine, "a1")}[answer]()
     before = len(rig.created)
-    for attempt_id in ("a1", "a2"):
-        other = rig.launch(run_id, "p3", attempt_id=attempt_id)
-        assert _answer(other) == ("rejected", "attempt_cancelled") and other.session_id is None
-        assert _answer(registry.reject(("inbox", "", "i9"), attempt_id, "t", "gone")) == ("rejected", "attempt_cancelled")
+
+    def launch_theirs(attempt_id: str):
+        if theirs[0] == "proposal":
+            return rig.launch(theirs[1], theirs[2], attempt_id=attempt_id)
+        snap = rig.snap("dispatcher", registry.run_id_for(theirs[0], theirs[2]))
+        return registry.launch(theirs, attempt_id, snap, "總調度", "digest", None, rig.spawn())
+
+    for result in (registry.settle(theirs, "a1"), launch_theirs("a1"), registry.reject(theirs, "a1", "t", "gone")):
+        assert _answer(result) == ("rejected", "attempt_cancelled")
+        assert (result.session_id, result.ws) == (None, None)
     assert len(rig.created) == before
-    assert (registry.settle("a1"), registry.settle("a2")) == (created, refused)
-    assert rig.launch(run_id, "p1", attempt_id="a1") == created          # 同一張重送照舊
-    assert registry.reject(("proposal", run_id, "p2"), "a2", "t", "gone") == refused
-    assert _answer(rig.launch(run_id, "p3", attempt_id="a3")) == ("created", None)
+    assert registry.settle(mine, "a1") == original
+    if answer != "never_ran":
+        assert rig.launch(run_id, "p1", attempt_id="a1") == original     # 同一張重送照舊
+        assert registry.reject(mine, "a1", "t", "gone") == original
+    assert _answer(launch_theirs("a2")) == ("created", None)
 
 
 # ---- 模組層單例 ----
@@ -1477,7 +1494,7 @@ def test_reset_replaces_contents_in_place(monkeypatch, clean_singleton):
     shared, closer = registry_module.registry, lambda _session_id: True
     monkeypatch.setattr(shared, "close_session", closer)
     old_boot_id = shared.boot_id
-    shared.settle("a1")
+    shared.settle(("manual", "", "m1"), "a1")
     shared.shutdown()
 
     registry_module.reset_for_tests()
@@ -1541,7 +1558,7 @@ def test_real_bridge_error_while_recording_never_runs_twice(real, monkeypatch, s
     first = start("m1")
 
     assert _answer(first) == ("failed", "start_lost")
-    assert registry.settle("a1") == first
+    assert registry.settle(("manual", "", "m1"), "a1") == first
     assert len(closed) == 1 and bridge.live_ids() == set()      # 開出來的那個已經關掉
     assert _answer(start("m1", "a2")) == ("rejected", "already_handled")
     assert len(closed) == 1 and bridge.live_ids() == set()
@@ -1580,7 +1597,7 @@ def test_real_bridge_leftover_is_closed_even_if_bookkeeping_fails(real, monkeypa
 
     assert len(closed) == 1 and bridge.live_ids() == set()
     assert registry.has_live() is False
-    assert _answer(registry.settle("a1")) == ("failed", "start_lost")
+    assert _answer(registry.settle(("manual", "", "m1"), "a1")) == ("failed", "start_lost")
 
 
 def test_real_bridge_close_ends_run(real):
@@ -1606,7 +1623,7 @@ def test_real_bridge_already_shut_down_starts_nothing(real):
 
     assert _answer(outcome) == ("failed", "start_lost")      # 已經保留了位置：之後就當成可能開過
     assert closed == [] and bridge.live_ids() == set()
-    assert registry.settle("a1") == outcome
+    assert registry.settle(("manual", "", "m1"), "a1") == outcome
     assert registry.has_live() is False and registry.view().runs == ()
     assert registry.view().total_active == 1                 # 仍占一個名額
 

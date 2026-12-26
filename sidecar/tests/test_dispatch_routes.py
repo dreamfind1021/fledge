@@ -30,7 +30,7 @@ from fledge_sidecar import project_scanner, pty_bridge
 from fledge_sidecar.app import create_app
 from fledge_sidecar.app_config import AppConfig
 from fledge_sidecar.dispatch import files, limits, schema, view
-from fledge_sidecar.dispatch.compose import fingerprint
+from fledge_sidecar.dispatch.compose import content_digest, fingerprint
 from fledge_sidecar.dispatch.registry import Outcome, registry
 from fledge_sidecar.paths import dir_identity
 from fledge_sidecar.pty_bridge import PtyBridge
@@ -662,13 +662,16 @@ def test_ended_run_looks_the_same_without_checking_the_bodies(rig, monkeypatch):
     checked: list[str] = []
     for name in ("_brief_problem", "_usable_project"):
         monkeypatch.setattr(schema, name, lambda value, real=getattr(schema, name): checked.append(value) or real(value))
+    digested: list[str] = []
+    monkeypatch.setattr(view, "content_digest", lambda request: digested.append(request.id) or content_digest(request))
     active = rig.proposals(run.run_id)
     assert len(checked) >= len(PROBLEMS) and active["hidden"]["blocked"] == "brief_has_control"
     rig.end(run.run_id)
 
     checked.clear()
+    digested.clear()
     seen = rig.run(run.run_id)
-    assert checked == [rig.path("app-a"), "換了內容"]                         # 處理過的編號仍要比對是不是同一份
+    assert (checked, set(digested)) == ([], {"reused"})         # 只有換過內容的要比
     with monkeypatch.context() as full:
         full.setattr(view, "parse_request", lambda *args, needs_project, checks_body=True: schema.parse_request(
             *args, needs_project=needs_project))
@@ -677,6 +680,37 @@ def test_ended_run_looks_the_same_without_checking_the_bodies(rig, monkeypatch):
     assert {name: cards[name]["blocked"] for name in [*PROBLEMS, "broken"]} == dict.fromkeys([*PROBLEMS, "broken"], "run_ended")
     assert (cards["title"]["title"], cards["reused"]["blocked"], cards["lost"]["blocked"]) == ("abc", "id_reused", "start_lost")
     assert (cards["done"]["state"], cards["done"]["blocked"]) == ("created", None)
+
+
+@pytest.mark.parametrize("ended", [False, True])
+def test_rewritten_requests_are_recognised_without_checking_the_bodies(rig, monkeypatch, ended):
+    """處理過的編號又寫了別的內容：每次輪詢都要重讀，靠摘要就知道不是同一份。答案和完整檢查時一模一樣。"""
+    run = rig.open_run()
+    for name in [*PROBLEMS, "broken", "same", "respaced"]:
+        rig.write(name, run.run_id)
+        rig.fakes[rig.agree("proposal", name, run.run_id).session_id].is_running = False
+    for name, fields in PROBLEMS.items():
+        rig.write(name, run.run_id, **({"brief": "換了內容"} | fields))
+    # 標題裡看不見的字會被拿掉，剩下的和當時同意的完全相同
+    rig.write("title", run.run_id, title="標題\u200b title")
+    (rig.folder(run.run_id) / "broken.json").write_text("{", encoding="utf-8")
+    path = rig.folder(run.run_id) / "respaced.json"
+    path.write_text(json.dumps(json.loads(path.read_text(encoding="utf-8")), indent=4), encoding="utf-8")
+    if ended:
+        rig.end(run.run_id)
+    checked: list[str] = []
+    for name in ("_brief_problem", "_usable_project"):
+        monkeypatch.setattr(schema, name, lambda value, real=getattr(schema, name): checked.append(value) or real(value))
+
+    first, second = rig.run(run.run_id), rig.run(run.run_id)
+
+    assert checked == [] and first == second
+    blocked = {i["id"]: i["blocked"] for i in first["proposals"]["items"]}
+    assert blocked == dict.fromkeys(PROBLEMS, "id_reused") | {"broken": "unreadable", "same": None, "respaced": None}
+    with monkeypatch.context() as full:
+        full.setattr(view, "parse_request", lambda *args, needs_project, checks_body=True: schema.parse_request(
+            *args, needs_project=needs_project))
+        assert rig.run(run.run_id) == first
 
 
 def test_ended_runs_do_not_pile_up_candidates(rig, monkeypatch):
@@ -1980,7 +2014,8 @@ def test_dispatch_code_never_writes_pty(rig, monkeypatch):
     item = {name: draft[name] for name in ("kind", "run_id", "id", "fingerprint")} | {"attempt_id": "a1"}
     body = {"boot_id": registry.boot_id, "lang": ZH, "items": [item]}
     assert rig.client.post("/api/dispatch/launch", json=body).json()["results"][0]["outcome"] == "created"
-    assert rig.client.post("/api/dispatch/attempts/a1/settle", json={"boot_id": registry.boot_id}).status_code == 200
+    ref = {name: draft[name] for name in ("kind", "run_id", "id")} | {"boot_id": registry.boot_id}
+    assert rig.client.post("/api/dispatch/attempts/a1/settle", json=ref).status_code == 200
     assert rig.end(run.run_id).status_code == 200
     rig.state()
     assert written == []

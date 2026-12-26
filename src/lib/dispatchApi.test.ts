@@ -54,8 +54,9 @@ describe("端點的請求形狀", () => {
     ["launch", () => postLaunch(1234, "b1", "en", [{ kind: "inbox", run_id: "r1", id: "p1", fingerprint: "f", attempt_id: "a" }]),
       { boot_id: "b1", results: [] }, "POST", "/api/dispatch/launch",
       { boot_id: "b1", lang: "en", items: [{ kind: "inbox", run_id: "r1", id: "p1", fingerprint: "f", attempt_id: "a" }] }],
-    ["settle", () => settleAttempt(1234, "a1", "b1"), { boot_id: "b1", result: {} },
-      "POST", "/api/dispatch/attempts/a1/settle", { boot_id: "b1" }],
+    ["settle", () => settleAttempt(1234, "b1", { attempt_id: "a1", kind: "proposal", run_id: "r1", id: "p1" }),
+      { boot_id: "b1", result: {} }, "POST", "/api/dispatch/attempts/a1/settle",
+      { boot_id: "b1", kind: "proposal", run_id: "r1", id: "p1" }],
     ["redraw", () => redrawSession(1234, "s1", "b1", 24, 80), { boot_id: "b1" },
       "POST", "/api/dispatch/sessions/s1/redraw", { boot_id: "b1", rows: 24, cols: 80 }],
     ["resize", () => resizeDispatchSession(1234, "s1", 24, 80), { resized: "s1" },
@@ -152,7 +153,7 @@ describe("失敗一律拋 DispatchError", () => {
   const broken = "r\ud800";
   it.each([
     ["end", () => endDispatchRun(1234, broken, "b1")],
-    ["settle", () => settleAttempt(1234, broken, "b1")],
+    ["settle", () => settleAttempt(1234, "b1", { attempt_id: broken, kind: "inbox", run_id: "r1", id: "i1" })],
     ["redraw", () => redrawSession(1234, broken, "b1", 24, 80)],
     ["resize", () => resizeDispatchSession(1234, broken, 24, 80)],
     ["close", () => closeDispatchWorker(1234, broken)],

@@ -88,11 +88,24 @@ _Id = Annotated[str, StringConstraints(pattern=r"\A[a-z0-9-]{1,32}\z")]
 _AttemptId = Annotated[str, StringConstraints(pattern=r"\A[a-z0-9-]{1,64}\z")]
 
 
-class LaunchItem(BaseModel):
+class _RequestRef(BaseModel):
+    """面板上的哪一張卡片。"""
     model_config = ConfigDict(extra="forbid")
     kind: Literal["proposal", "inbox", "manual"]
     run_id: _Id
     id: _Id
+
+    @property
+    def key(self) -> RequestKey:
+        # 提案以外的 run_id 是預先配的，會換，以登記表的為準
+        return self.kind, self.run_id if self.kind == "proposal" else "", self.id
+
+
+class SettleBody(_RequestRef):
+    boot_id: str
+
+
+class LaunchItem(_RequestRef):
     fingerprint: Annotated[str, StringConstraints(max_length=64)]
     attempt_id: _AttemptId
 
@@ -175,14 +188,13 @@ def _launch_one(item: LaunchItem, lang: Lang) -> Outcome:
         # 只記類別：訊息裡會有路徑
         logger.error("調度開工出錯：%s", type(e).__name__)
         # 可能已經開出來了，只有登記表知道。還沒交給它的會記成沒有執行過
-        return registry.settle(item.attempt_id)
+        return registry.settle(item.key, item.attempt_id)
 
 
 def _launch_if_unchanged(item: LaunchItem, lang: Lang) -> Outcome:
     """重新算一次，和使用者看到的完全相同才開。要握著設定檔的鎖。"""
-    run_id = item.run_id if item.kind == "proposal" else ""      # 其他兩種的編號以登記表配的為準
-    key: RequestKey = (item.kind, run_id, item.id)
-    loaded = view.load_launch(item.kind, run_id, item.id, lang)
+    key = item.key
+    loaded = view.load_launch(*key, lang)
     if loaded is None:
         return registry.reject(key, item.attempt_id, "", "gone")
     if loaded.blocked is not None:
@@ -194,12 +206,12 @@ def _launch_if_unchanged(item: LaunchItem, lang: Lang) -> Outcome:
 
 
 @router.post("/attempts/{attempt_id}/settle")
-def settle_attempt(attempt_id: Annotated[_AttemptId, Path()], body: BootBody) -> JSONResponse:
+def settle_attempt(attempt_id: Annotated[_AttemptId, Path()], body: SettleBody) -> JSONResponse:
     """沒收到開工的回應時來問結果；還在進行就等它。沒執行過的就此作廢，晚到的也不會執行。"""
     if body.boot_id != registry.boot_id:
         return _error(409, "boot_changed")
     return _in_turn(_settle_turns, lambda: _AsciiJSON(
-        {"boot_id": registry.boot_id, "result": asdict(registry.settle(attempt_id))}))
+        {"boot_id": registry.boot_id, "result": asdict(registry.settle(body.key, attempt_id))}))
 
 
 # 結束一輪要等建立閘門，關程序最久約 8 秒：各用自己的名額，不占同步端點共用的那 40 個，也不互相擠。

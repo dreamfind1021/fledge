@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from fledge_sidecar.dispatch import files, launcher, limits, view
+from fledge_sidecar.dispatch import files, launcher, limits, schema, view
 from fledge_sidecar.dispatch.registry import registry
 from fledge_sidecar.routes import config as config_routes
 from fledge_sidecar.routes import dispatch as dispatch_routes
@@ -95,8 +95,13 @@ class LaunchRig(Rig):
         assert response.json()["boot_id"] == registry.boot_id
         return response.json()["results"]
 
-    def settle(self, attempt_id: str) -> dict:
-        response = self.client.post(f"/api/dispatch/attempts/{attempt_id}/settle", json={"boot_id": registry.boot_id})
+    def ask_settle(self, attempt_id: str, card: dict, client=None, **body):
+        ref = {name: card[name] for name in ("kind", "run_id", "id")}
+        return (client or self.client).post(
+            f"/api/dispatch/attempts/{attempt_id}/settle", json={"boot_id": registry.boot_id} | ref | body)
+
+    def settle(self, attempt_id: str, card: dict) -> dict:
+        response = self.ask_settle(attempt_id, card)
         assert response.status_code == 200, response.text
         return response.json()["result"]
 
@@ -275,17 +280,21 @@ def test_request_that_vanished_and_came_back_needs_a_new_look(rig, kind):
     assert _answer(rig.launch(rig.card(kind, run_id=run_id))[0]) == ("created", None)
 
 
-def test_worker_keeps_its_number_when_the_file_flickers_during_launch(rig, monkeypatch):
-    """重算完、還沒登記時，剛好有一次讀狀態沒看到檔案而收回編號。開出來的不變，之後重送也要說「處理過了」。"""
+@pytest.mark.parametrize("is_renumbered", [False, True])
+def test_worker_keeps_its_number_when_the_file_flickers_during_launch(rig, monkeypatch, is_renumbered):
+    """重算完、還沒登記時，剛好有一次讀狀態沒看到檔案而收回編號，甚至又配了新的。開出來的不變，
+    之後重送也要說「處理過了」。"""
     run_id = rig.real_run()
     path = rig.write("x1", run_id)
     card, body, real = rig.card("proposal", run_id=run_id), path.read_bytes(), registry.launch
 
     def flicker(*args):
         path.unlink()
-        folder = view._Reading(ZH, view._read_config()[0], registry.view()).folder("proposal", run_id)
-        assert folder["items"] == [] and (run_id, "x1") not in registry._ws
+        read = lambda: view._Reading(ZH, view._read_config()[0], registry.view()).folder("proposal", run_id)["items"]
+        assert read() == [] and (run_id, "x1") not in registry._ws
         path.write_bytes(body)
+        if is_renumbered:
+            assert read()[0]["snapshot"]["ws"] != card["snapshot"]["ws"]
         return real(*args)
 
     monkeypatch.setattr(registry, "launch", flicker)
@@ -293,6 +302,7 @@ def test_worker_keeps_its_number_when_the_file_flickers_during_launch(rig, monke
     monkeypatch.setattr(registry, "launch", real)
     assert (created["outcome"], created["ws"]) == ("created", card["snapshot"]["ws"])
     assert _answer(rig.launch(card)[0]) == ("rejected", "already_handled")
+    assert view.load_launch("proposal", run_id, "x1", ZH).snapshot.ws == created["ws"]
     assert rig.run(run_id)["workers"][0]["ws"] == created["ws"]
     rig.program(2)
 
@@ -435,8 +445,38 @@ def test_unexpected_error_in_one_does_not_stop_the_others(rig, monkeypatch, brok
     first, second = rig.launch(*cards, attempts=attempts)
     assert _answer(first) == (("never_ran", None) if broken == "load_launch" else ("created", None))
     assert second["outcome"] == "created"
-    assert [rig.settle(a) for a in attempts] == [first, second]
+    assert [rig.settle(a, card) for a, card in zip(attempts, cards)] == [first, second]
     rig.program(2 if broken == "load_launch" else 3)
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_reused_attempt_never_gets_the_other_cards_result(rig, monkeypatch, broken):
+    """兩張卡片用了同一個嘗試編號：第二張不論正常拒絕、途中出錯，或回應遺失後再問，都不能說成開好了。"""
+    mine, theirs = rig.draft(), rig.draft()
+    [created] = rig.launch(mine, attempts=["same"])
+    if broken:
+        real = view.load_launch
+        monkeypatch.setattr(view, "load_launch", lambda kind, run, i, lang: 1 / 0 if i == theirs["id"] else real(kind, run, i, lang))
+    [refused] = rig.launch(theirs, attempts=["same"])
+    assert _answer(refused) == ("rejected", "attempt_cancelled") and refused["session_id"] is None
+    assert _answer(rig.settle("same", theirs)) == ("rejected", "attempt_cancelled")
+    assert rig.settle("same", mine) == created
+    rig.program(1)
+
+
+def test_ended_proposal_is_still_read_in_full_when_agreed(rig, monkeypatch):
+    """面板上略過檢查只為了顯示。同意時一定重新完整檢查，然後才說這一輪已經結束。"""
+    run_id = rig.real_run()
+    rig.write("p1", run_id)
+    card = rig.card("proposal", "p1", run_id)
+    assert rig.end(run_id).status_code == 200
+    checked, real = [], schema._brief_problem
+    monkeypatch.setattr(schema, "_brief_problem", lambda brief: checked.append(brief) or real(brief))
+    rig.state()
+    assert checked == []
+    assert _answer(rig.launch(card)[0]) == ("rejected", "run_ended")
+    assert checked == ["交接內容"]
+    rig.program(1)
 
 
 def test_partial_success_keeps_order(rig):
@@ -464,7 +504,7 @@ def test_ended_run_proposals_are_rejected(rig):
 def test_lost_response_then_settle(rig):
     card = rig.draft()
     [created] = rig.launch(card, attempts=["a1"])
-    assert rig.settle("a1") == created and created["outcome"] == "created"
+    assert rig.settle("a1", card) == created and created["outcome"] == "created"
     assert rig.launch(card, attempts=["a1"]) == [created]                   # 同一次點按重送
     assert _answer(rig.launch(card, attempts=["a2"])[0]) == ("rejected", "already_handled")
     rig.program(1)
@@ -472,7 +512,7 @@ def test_lost_response_then_settle(rig):
 
 def test_settle_before_launch_then_late_launch(rig):
     card = rig.draft()
-    assert _answer(rig.settle("a1")) == ("never_ran", None)
+    assert _answer(rig.settle("a1", card)) == ("never_ran", None)
     assert _answer(rig.launch(card, attempts=["a1"])[0]) == ("rejected", "attempt_cancelled")
     rig.assert_no_program()
     assert _answer(rig.launch(card, attempts=["a2"])[0]) == ("created", None)
@@ -484,9 +524,9 @@ def test_settled_answer_does_not_change_with_the_file(rig):
     card = rig.card("proposal", "p1", run_id)
     [created] = rig.launch(card, attempts=["a1"])
     rig.write("p1", run_id, brief="換了內容")
-    assert rig.launch(card, attempts=["a1"]) == [created] and rig.settle("a1") == created
+    assert rig.launch(card, attempts=["a1"]) == [created] and rig.settle("a1", card) == created
     (rig.folder(run_id) / "p1.json").unlink()
-    assert rig.launch(card, attempts=["a1"]) == [created] and rig.settle("a1") == created
+    assert rig.launch(card, attempts=["a1"]) == [created] and rig.settle("a1", card) == created
     rig.program(2)
 
 
@@ -536,8 +576,7 @@ def test_manual_draft_then_launch_uses_same_run_id(rig):
 # --- 沒啟用、參數不對、重啟過 ---
 
 def _ask_all(rig: LaunchRig, card: dict, **body) -> list:
-    boot = {"boot_id": registry.boot_id} | body
-    return [rig.post(card, **body), rig.client.post("/api/dispatch/attempts/a1/settle", json=boot)]
+    return [rig.post(card, **body), rig.ask_settle("a1", card, **body)]
 
 
 def test_disabled_rejects_launch_and_draft(rig):
@@ -596,15 +635,22 @@ def test_invalid_launch_is_refused_whole(rig, field):
 @pytest.mark.parametrize("attempt_id", ["A", "a%20b", "a" * 65, "a%0A"])
 def test_invalid_attempt_id_is_not_remembered(rig, attempt_id):
     """登記表會一直記著問過的編號。"""
-    response = rig.client.post(f"/api/dispatch/attempts/{attempt_id}/settle", json={"boot_id": registry.boot_id})
-    assert response.status_code == 422 and registry._attempts == {}
+    assert rig.ask_settle(attempt_id, rig.draft()).status_code == 422 and registry._attempts == {}
+
+
+@pytest.mark.parametrize("field", ["kind", "id", "run_id"])
+def test_settle_must_say_which_card(rig, field):
+    card = rig.draft()
+    assert rig.ask_settle("a1", card, **{field: BAD[field]}).status_code == 422
+    ref = {name: card[name] for name in ("kind", "run_id", "id") if name != field}
+    missing = rig.client.post("/api/dispatch/attempts/a1/settle", json={"boot_id": registry.boot_id} | ref)
+    assert missing.status_code == 422 and registry._attempts == {}
 
 
 # --- 一筆開工卡住時 ---
 
-def _ask_settle(client: TestClient, attempt_id: str) -> Background:
-    return Background(lambda: client.post(
-        f"/api/dispatch/attempts/{attempt_id}/settle", json={"boot_id": registry.boot_id}))
+def _ask_settle(rig: LaunchRig, client: TestClient, attempt_id: str, card: dict) -> Background:
+    return Background(lambda: rig.ask_settle(attempt_id, card, client))
 
 
 def _finished(request: Background) -> Background:
@@ -633,18 +679,20 @@ def test_many_settles_do_not_hold_up_others_and_all_get_answers(rig, where):
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(launcher, "dir_identity", lambda _path: None)
         known["failed"] = rig.launch(cards["failed"], attempts=["failed"])[0]
-    known["never"] = rig.settle("never")
+    known["never"] = rig.settle("never", cards["later"])
     assert [_answer(k) for k in known.values()] == [
         ("created", None), ("rejected", "stale"), ("failed", "spawn_failed"), ("never_ran", None)]
 
     with TestClient(rig.app) as client:
         with _launch_stuck(rig, cards["stuck"], where, client) as (launching, attempt, let_go):
+            about = {name: cards[name] for name in ("made", "refused", "failed")}
+            about |= {"never": cards["later"], attempt: cards["stuck"]}
             names = [*known, attempt]
-            asked = [(names[n % 5], _ask_settle(client, names[n % 5])) for n in range(60)]
+            asked = [(names[n % 5], _ask_settle(rig, client, names[n % 5], about[names[n % 5]])) for n in range(60)]
             _until(lambda: sum(_is_busy(r) for _, r in asked) == 56, what="四個在等，其他的立刻回 busy")
             _assert_others_can_read(client)
             assert sum(not r.done.is_set() for _, r in asked) == 4 and not launching.done.is_set()
-            assert _is_busy(_finished(_ask_settle(client, "later")))
+            assert _is_busy(_finished(_ask_settle(rig, client, "later", cards["later"])))
             if where == "inside":            # 準備中的那一段握著設定檔的鎖，開一般分頁不受影響
                 _assert_others_are_served(rig, client)
             let_go()
@@ -652,7 +700,7 @@ def test_many_settles_do_not_hold_up_others_and_all_get_answers(rig, where):
         assert known[attempt]["outcome"] == "created"
         for name, request in asked:
             if _is_busy(request):            # 忙＝沒有執行：重問一次要有答案，而且不能被記成「沒有執行過」
-                request = _ask_settle(client, name)
+                request = _ask_settle(rig, client, name, about[name])
             assert request.result(10).json()["result"] == known[name], name
         # 說忙的那次沒有執行，也不能記成「問過了、沒有執行過」：之後才送到的開工要照常開
         late = rig.post(cards["later"], attempts=["later"], client=client).json()["results"][0]
@@ -676,7 +724,7 @@ def test_every_kind_of_waiting_has_its_own_places(rig):
                 if kind == "launch":
                     return rig.post(spare, attempts=[f"extra-{number}"], client=client)
                 if kind == "settle":
-                    return client.post(f"/api/dispatch/attempts/{attempt}/settle", json={"boot_id": registry.boot_id})
+                    return rig.ask_settle(attempt, card, client)
                 if kind == "end":
                     return client.post(f"/api/dispatch/runs/{run_id}/end", json={"boot_id": registry.boot_id})
                 path = {"draft": "/api/dispatch/manual-draft", "state": "/api/dispatch/state"}[kind]

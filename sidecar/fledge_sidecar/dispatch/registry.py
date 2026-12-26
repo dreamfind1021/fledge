@@ -175,8 +175,7 @@ class DispatchRegistry:
         self._is_shutting_down = False
 
         self._lock = threading.Lock()
-        # 這兩個只管還沒永久處理的。每次嘗試連同它是哪一筆的；還沒執行就被問起的不知道，是 None
-        self._attempts: dict[str, tuple[RequestKey | None, Outcome]] = {}
+        self._attempts: dict[str, tuple[RequestKey, Outcome]] = {}      # 這兩個只管還沒永久處理的
         self._outcomes: dict[RequestKey, Outcome] = {}
         self._settled: dict[RequestKey, _Settled] = {}
         self._ws: dict[tuple[str, str], str] = {}
@@ -434,22 +433,22 @@ class DispatchRegistry:
     def _forget_run_id(self, key: RequestKey) -> None:
         self._run_ids.pop((key[0], key[2]), None)
 
-    def _find_attempt(self, attempt_id: str) -> tuple[RequestKey | None, Outcome] | None:
-        for key, record in self._settled.items():
-            if record.outcome.attempt_id == attempt_id:
-                return key, record.outcome
-        return self._attempts.get(attempt_id)
+    def _find_attempt(self, key: RequestKey, attempt_id: str, title: str = "",
+                      snap: LaunchSnapshot | None = None) -> Outcome | None:
+        """這個 attempt 對這一筆請求的答案；沒見過回 None。所有查詢都要經過這裡。
+
+        編號是別筆請求的就拒絕：回那一筆的結果，等於說這一筆也開好了。"""
+        owner, known = next(
+            ((owner, record.outcome) for owner, record in self._settled.items()
+             if record.outcome.attempt_id == attempt_id),
+            self._attempts.get(attempt_id, (key, None)))
+        return known if owner == key else _outcome("rejected", "attempt_cancelled", key, attempt_id, title, snap)
 
     def _known_attempt(self, key: RequestKey, attempt_id: str, title: str,
                        snap: LaunchSnapshot | None = None) -> Outcome | None:
-        """這個 attempt 已有的答案。已經回答過「沒有執行過」的，晚到的也不能執行。
-
-        編號被拿去用在別的請求上，也不執行：回那一筆的結果，等於說這一筆也開好了。"""
-        found = self._find_attempt(attempt_id)
-        if found is None:
-            return None
-        owner, known = found
-        if owner != key or known.outcome == "never_ran":
+        """開工或拒絕之前先問：已經有答案的照原本的答案。回答過「沒有執行過」的，晚到的也不能執行。"""
+        known = self._find_attempt(key, attempt_id, title, snap)
+        if known is not None and known.outcome == "never_ran":
             return _outcome("rejected", "attempt_cancelled", key, attempt_id, title, snap)
         return known
 
@@ -461,13 +460,15 @@ class DispatchRegistry:
                 return known
             return self._remember(key, _outcome("rejected", code, key, attempt_id, title))
 
-    def settle(self, attempt_id: str) -> Outcome:
+    def settle(self, key: RequestKey, attempt_id: str) -> Outcome:
         """這次請求的最後結果；正在執行就等它。沒見過的記成 never_ran，之後才到的不會執行。"""
         with self._lock:
-            found = self._find_attempt(attempt_id) or self._attempts.setdefault(attempt_id, (None, Outcome(
-                attempt_id=attempt_id, outcome="never_ran", code=None, role=None, run_id=None,
-                ws=None, session_id=None, title="", project_path="", account="")))
-            return found[1]
+            known = self._find_attempt(key, attempt_id)
+            if known is None:
+                known = Outcome(attempt_id=attempt_id, outcome="never_ran", code=None, role=None, run_id=None,
+                                ws=None, session_id=None, title="", project_path="", account="")
+                self._attempts[attempt_id] = key, known
+            return known
 
     # ---- 結束一輪 ----
 
