@@ -83,6 +83,15 @@ export interface Arrival {
   afterSeq: number;      // 比這一次晚的讀取才算數：更早送出的，內容可能還沒有它
 }
 
+/** 正在關、或關了還沒確認的工作。
+ *  sending＝等回應；closed＝說關掉了，等它從狀態裡消失；unknown＝沒收到回應，等下一份狀態；
+ *  unsure＝下一份狀態說它還在；failed＝sidecar 說沒關掉。後兩種可以再試。 */
+export interface Closing {
+  bootId: string | null;
+  phase: "sending" | "closed" | "unknown" | "unsure" | "failed";
+  afterSeq: number;      // 比這一次晚的讀取才算數
+}
+
 /** 回應超過這麼久才回來就不採用（和請求的時限相同）。 */
 export const MAX_FLIGHT_MS = 10_000;
 /** 內容超過這麼舊就不能操作。 */
@@ -104,12 +113,13 @@ export const isBootGone = (port: number, bootId: string) => goneBoots.has(bootKe
 let expired: Sent | null = null;
 
 /** 別次啟動的開工都不算數了：新的背景服務管不到舊的程式，也答不出那些結果。 */
-function withoutOtherBoots(s: DispatchStore, bootId: string): Pick<DispatchStore, "attempts" | "results" | "arrivals"> {
+function withoutOtherBoots(s: DispatchStore, bootId: string): Pick<DispatchStore, "attempts" | "results" | "arrivals" | "closings"> {
   const isOurs = s.lastBootId === null || s.lastBootId === bootId;
   return {
     attempts: Object.fromEntries(Object.entries(s.attempts).filter(([, a]) => a.bootId === bootId)),
     results: isOurs ? s.results : {},
     arrivals: s.arrivals.filter((a) => a.bootId === bootId),
+    closings: Object.fromEntries(Object.entries(s.closings).filter(([, c]) => c.bootId === null || c.bootId === bootId)),
   };
 }
 
@@ -130,6 +140,7 @@ interface DispatchStore {
   attempts: Record<string, Attempt>;
   results: Record<string, LaunchResult>;
   arrivals: Arrival[];
+  closings: Record<string, Closing>;      // 以 session_id 為鍵
   resetForSidecar: () => void;
   /** `asked`＝送出這次讀取的當下的 `pendingEnds`（同一個陣列）：回來的內容可能比之後發生的事還舊。
    *  回傳有沒有採用。 */
@@ -160,6 +171,7 @@ export const useDispatchStore = create<DispatchStore>((set, get) => ({
   attempts: {},
   results: {},
   arrivals: [],
+  closings: {},
 
   bootIsGone: (port, bootId) => {
     goneBoots.add(bootKey(port, bootId));

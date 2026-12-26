@@ -7,6 +7,7 @@ import { isDispatchMounted, useAppStore } from "../store/useAppStore";
 import { isBootGone, now, useDispatchStore, type Arrival, type Attempt } from "../store/useDispatchStore";
 import { DispatchError, postLaunch, settleAttempt, type LaunchItem, type LaunchResult } from "./dispatchApi";
 import { countReads, currentLang, onPoll, readAgain } from "./dispatchPoll";
+import { settleClosings } from "./dispatchWork";
 
 /** 一次最多同意幾筆，和 sidecar 相同。 */
 export const LAUNCH_BATCH_MAX = 6;
@@ -162,8 +163,8 @@ function welcomeArrivals(dispatcherTitle: (runId: string) => string): void {
     const isMounted = isDispatchMounted(useAppStore.getState().tabs, arrival.sessionId);
     const isAlive = arrival.role === "worker" ? worker !== undefined
       : isDispatcherAlive && run.active && !store.localEnded.includes(arrival.runId);
-    // 已經掛上、已經結束，或送出之後斷過線：都不自動開。斷過線的由工作清單的「掛上」接手
-    if (isMounted || !isAlive || arrival.link !== store.link) {
+    // 已經掛上、已經結束、使用者要關它，或送出之後斷過線：都不自動開。斷過線的由工作清單的「掛上」接手
+    if (isMounted || !isAlive || store.closings[arrival.sessionId] || arrival.link !== store.link) {
       removeArrival(arrival.sessionId);
       continue;
     }
@@ -184,14 +185,17 @@ function welcomeArrivals(dispatcherTitle: (runId: string) => string): void {
 export const isArriving = (sessionId: string) =>
   useDispatchStore.getState().arrivals.some((a) => a.sessionId === sessionId);
 
-/** 掛在 App：面板沒開也要問到結果、把開好的分頁掛上。 */
+/** 掛在 App：面板沒開也要問到結果、把開好的分頁掛上、確認要關的關掉了沒。 */
 export function useDispatchLaunches(): void {
   const { t } = useTranslation("dispatch");
   useEffect(() => {
-    const welcome = () => welcomeArrivals((runId) => t("run.name", { id: runId.slice(0, 4) }));
+    const read = () => {
+      settleClosings();
+      welcomeArrivals((runId) => t("run.name", { id: runId.slice(0, 4) }));
+    };
     const offs = [
       onPoll(settleUnknown),
-      useDispatchStore.subscribe((s, before) => { if (s.sent !== before.sent) welcome(); }),
+      useDispatchStore.subscribe((s, before) => { if (s.sent !== before.sent) read(); }),
     ];
     return () => offs.forEach((off) => off());
   }, [t]);

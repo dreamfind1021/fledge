@@ -780,12 +780,17 @@ describe("調度分頁", () => {
     expect(sidecar.createSession).not.toHaveBeenCalled();
   });
 
-  it("關閉工作分頁：呼叫 closeSession 一次，run 不受影響", async () => {
+  it("關閉工作分頁：關它的程式一次，run 不受影響", async () => {
+    const fetched = vi.fn(async (..._args: [string, RequestInit]) => (
+      { ok: true, status: 200, json: async () => ({ closed: "s-w" }) }) as unknown as Response);
+    vi.stubGlobal("fetch", fetched);
     attach({ ...dispatcher });
     const id = attach();
     expect(isOperable()).toBe(true);
     await app().closeTab(id);
-    expect(vi.mocked(sidecar.closeSession).mock.calls).toEqual([[1234, "s-w"]]);
+    vi.unstubAllGlobals();
+    expect(fetched.mock.calls.map(([url, init]) => [init.method, new URL(url).pathname])).toEqual([["DELETE", "/api/sessions/s-w"]]);
+    expect(sidecar.closeSession).not.toHaveBeenCalled();
     expect(isOperable()).toBe(true);
     expect(app().tabs).toHaveLength(1);
   });

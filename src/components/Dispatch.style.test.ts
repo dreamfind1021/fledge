@@ -45,6 +45,9 @@ const PAIRS: [string, string][] = [
   [".dispatch-btn-primary", ".dispatch-btn-primary"],
   [".dispatch-btn-primary", ".dispatch-btn-primary:hover"],
   [".dispatch-btn:disabled", ".dispatch-btn:disabled"],
+  [".dispatch-work h3", ".dispatch-work"],
+  [".dispatch-work-meta", ".dispatch-work"],
+  [".dispatch-note", ".dispatch-work"],
   [".dispatch-entry", ".dispatch-entry"],
   [".dispatch-entry:hover", ".dispatch-entry:hover"],
 ];

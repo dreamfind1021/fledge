@@ -579,6 +579,18 @@ describe("調度分頁", () => {
     }
   });
 
+  it.each([["boot_changed", true], ["resize_failed", false]])("重畫收到 %s：面板上那次啟動的內容作廢 → %s", async (code, isGone) => {
+    // 自己的啟動編號：確認不在的會一直記著，不能影響別的測試
+    useDispatchStore.setState((s) => ({ data: { ...s.data!, boot_id: `boot-${code}` },
+      sent: { port: 1, link: s.link, seq: 1, lang: "en", wall: Date.now(), mono: performance.now() } }));
+    respond = (path) => (path.endsWith("redraw")
+      ? { ok: false, status: 409, json: async () => ({ boot_id: "b2", error: code }) } as unknown as Response : reply(200));
+    await mount(true);
+    await open();
+    await settle();
+    expect(useDispatchStore.getState().data === null).toBe(isGone);
+  });
+
   it("redraw 進行中視窗改變大小：最後送出的是最新的大小", async () => {
     const release = hold("redraw");
     await mount(true);
@@ -810,8 +822,9 @@ describe("調度分頁", () => {
     expect(redraws()).toHaveLength(isRedrawn ? 1 : 0);
   });
 
-  it("調度分頁的大小回報失敗：不自己重試，下一次量到同樣的大小會重送", async () => {
-    respond = () => reply(500);
+  // 503＝sidecar 說底層沒有改成功
+  it.each([500, 503])("調度分頁的大小回報失敗（%i）：不自己重試，下一次量到同樣的大小會重送", async (code) => {
+    respond = () => reply(code);
     await mount(false);
     await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
     expect(posts()).toEqual([resizePost(40, 120)]);

@@ -420,6 +420,26 @@ describe("新的總調度", () => {
     expect(launched).toEqual([]);
   });
 
+  it("內容太舊：畫面沒有重畫時直接按，不去拿草稿；草稿開著時過期，按開始也不送出", async () => {
+    await open(state({ runs: [] }));
+    await openDraft();
+    onState = () => new Promise(() => {});
+    vi.setSystemTime(Date.now() + 7000);
+    await click(start());
+    expect(launched).toEqual([]);
+    expect(text()).toContain(en.status.outdated);
+    await click(button(en.card.cancel));
+    expect(drafts).toHaveLength(1);
+    onState = null;
+    await wait(12_000);
+    vi.setSystemTime(Date.now() + 7000);
+    onState = () => new Promise(() => {});
+    expect(button(en.new.button)!.disabled).toBe(false);
+    await openDraft();
+    expect(drafts).toHaveLength(1);
+    expect(text()).toContain(en.new.failed);
+  });
+
   it("忙與拿不到各說各的，可以再按", async () => {
     onDraft = () => reply(503, { boot_id: "b1", error: "busy" });
     await open(state({ runs: [] }));

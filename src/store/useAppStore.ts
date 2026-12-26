@@ -3,7 +3,9 @@ import { nextBackendState, type BackendStatus } from "../lib/backendStatus";
 import { dispatcherRunId, isDispatcherGone, needsCloseConfirm } from "../lib/liveTab";
 import { reorderTabs, insertTabAdjacent } from "../lib/tabOrder";
 import { findReusablePiTab, isPiErrorTab } from "../lib/piTabs";
-import { notifyConnectionChanged, notifyDispatcherClosed } from "../lib/dispatchPoll";   // 這個與下一個是循環匯入：模組頂層都不能用到對方
+// 這三個是循環匯入：模組頂層都不能用到對方
+import { notifyConnectionChanged, notifyDispatcherClosed } from "../lib/dispatchPoll";
+import { closeWorker } from "../lib/dispatchWork";
 import { useDispatchStore, type Moment } from "./useDispatchStore";
 import {
   Project,
@@ -563,7 +565,8 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (closingRun !== null) return;   // sidecar 結束這一輪時會先撤銷角色、再關 session；這裡先關就顛倒了
     // async 關 session（claude 子進程）；creating 中的 tab 由 openTab resolve 後補清
     if (port != null && tab.sessionId) {
-      await closeSession(port, tab.sessionId);
+      // 工作清單也要知道正在關：關的途中不能讓人又掛上去
+      await (tab.dispatch ? closeWorker : closeSession)(port, tab.sessionId);
     }
   },
 

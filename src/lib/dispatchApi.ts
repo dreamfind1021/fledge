@@ -223,7 +223,8 @@ export async function resizeDispatchSession(
   await request(port, "POST", `/api/sessions/${seg(sessionId)}/resize`, { rows, cols });
 }
 
-/** 關不掉時拋 `code: "still_running"`，可以再試。 */
+/** 關不掉時拋 `code: "still_running"`，可以再試。回應沒說關的是這一個，也當成失敗：不能說成關掉了。 */
 export async function closeDispatchWorker(port: number, sessionId: string): Promise<void> {
-  await request(port, "DELETE", `/api/sessions/${seg(sessionId)}`);
+  const body = await request<{ closed?: unknown } | null>(port, "DELETE", `/api/sessions/${seg(sessionId)}`);
+  if (body?.closed !== sessionId) throw new DispatchError(null, 200);
 }

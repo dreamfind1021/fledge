@@ -11,6 +11,7 @@ import type { DispatchState, LaunchItem, LaunchRequestItem, LaunchResult, RunVie
 let app: typeof import("../store/useAppStore").useAppStore;
 let dispatch: typeof import("../store/useDispatchStore").useDispatchStore;
 let launch: typeof import("./dispatchLaunch");
+let closeFromList: typeof import("./dispatchWork").closeFromList;
 
 const item = (over: Partial<LaunchItem> = {}): LaunchItem => ({
   kind: "proposal", run_id: "r1", id: "p1", title: "標題 p1", mtime: 1, state: "pending", blocked: null,
@@ -50,6 +51,7 @@ interface SettleCall { attemptId: string; body: Record<string, string> }
 let onState: () => Answer;
 let onLaunch: (body: LaunchCall) => Answer;
 let onSettle: (call: SettleCall) => Answer;
+let onDelete: () => Answer;
 let launches: LaunchCall[];
 let settles: SettleCall[];
 let stateCount: number;
@@ -87,6 +89,7 @@ beforeEach(async () => {
   onState = () => reply(200, state());
   onLaunch = created();
   onSettle = busy;
+  onDelete = busy;
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
     const body = init?.body ? JSON.parse(String(init.body)) : undefined;
     if (url.includes("/api/dispatch/state")) { stateCount += 1; return onState(); }
@@ -96,12 +99,14 @@ beforeEach(async () => {
       settles.push(call);
       return onSettle(call);
     }
+    if (init?.method === "DELETE") return onDelete();
     return reply(200, {});
   }));
   vi.resetModules();
   ({ useAppStore: app } = await import("../store/useAppStore"));
   ({ useDispatchStore: dispatch } = await import("../store/useDispatchStore"));
   launch = await import("./dispatchLaunch");
+  ({ closeFromList } = await import("./dispatchWork"));
   const poll = await import("./dispatchPoll");
   app.setState({ startup: "ready", port: 1, backendStatus: "up", config: null, tabs: [], activeTabId: null });
   renderHook(() => { poll.useDispatchPoller(); launch.useDispatchLaunches(); });
@@ -373,6 +378,21 @@ describe("第一次掛上分頁", () => {
     expect(tabs()).toEqual([]);
     expect(store().arrivals).toEqual([]);
     expect(status()).toMatchObject({ outcome: "created" });
+  });
+
+  it("已建立還沒回來，那一列就先出現、使用者按了關閉：之後不自動掛上", async () => {
+    const late = held<[LaunchCall]>();
+    onLaunch = late.reply;
+    await agree(item());
+    onState = () => reply(200, withWorker());
+    await wait(2000);
+    onDelete = () => new Promise(() => {});
+    await act(async () => { expect(closeFromList("s1")).toBe(true); });
+    late.release(await created()(late.args()[0]));
+    await wait(4000);                               // 還在關，狀態裡也還有它
+    expect(store().closings.s1.phase).toBe("sending");
+    expect(tabs()).toEqual([]);
+    expect(store().arrivals).toEqual([]);
   });
 
   it("一直讀不到狀態：不判定已結束，也不開；讀到就開", async () => {

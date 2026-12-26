@@ -124,5 +124,21 @@
   "code_unknown": {
     "blocked": "現在不能開工（{{code}}）。",
     "result": "沒有開成（{{code}}）。"
+  },
+  "work": {
+    "goto": "切過去",
+    "attach": "掛上",
+    "close": "關閉",
+    "close_ask": "關閉後程式會結束，還沒做完的會中斷。",
+    "close_confirm": "確定關閉",
+    "close_again": "再關閉一次",
+    "unattached": "分頁未掛上",
+    "run_ended": "所屬的調度已結束",
+    "lingering": "已結束，程序還沒關掉",
+    "exited": "程式已經結束",
+    "closing": "關閉中…",
+    "checking": "還不知道有沒有關掉，正在確認…",
+    "unsure": "不確定有沒有關掉，可以再試。",
+    "failed": "沒有關掉，程式還在執行，可以再試。"
   }
 }

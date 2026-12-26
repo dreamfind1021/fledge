@@ -93,7 +93,7 @@ function StatusLine({ item, status }: { item: LaunchItem; status: AttemptStatus 
 }
 
 /** 按下時內容已經太舊：說一聲，讀到新的就收掉。 */
-function useOutdatedNotice(): [boolean, (sentCount: number) => void] {
+export function useOutdatedNotice(): [boolean, (sentCount: number) => void] {
   const sent = useDispatchStore((s) => s.sent);
   const [refusedAt, setRefusedAt] = useState<Sent | null | undefined>(undefined);
   return [refusedAt !== undefined && refusedAt === sent,

@@ -124,5 +124,21 @@
   "code_unknown": {
     "blocked": "It can't be started right now ({{code}}).",
     "result": "It didn't start ({{code}})."
+  },
+  "work": {
+    "goto": "Go to tab",
+    "attach": "Attach",
+    "close": "Close",
+    "close_ask": "Closing ends the process. Unfinished work is interrupted.",
+    "close_confirm": "Yes, close it",
+    "close_again": "Close again",
+    "unattached": "Tab not attached",
+    "run_ended": "Its dispatcher run has ended",
+    "lingering": "Ended, but the process is still running",
+    "exited": "The process has ended",
+    "closing": "Closing…",
+    "checking": "Not sure yet whether it closed. Checking…",
+    "unsure": "Not sure whether it closed. You can try again.",
+    "failed": "It didn't close and is still running. You can try again."
   }
 }

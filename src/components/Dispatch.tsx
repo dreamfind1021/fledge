@@ -1,5 +1,5 @@
 // 調度面板的外殼：標題、收件匣、每一輪一個內層分頁、「等你」與「進行中」兩欄。
-// 這裡只讀輪詢放進 store 的內容，自己不打任何請求；開工的卡片在 DispatchLaunch.tsx。
+// 這裡只讀輪詢放進 store 的內容，自己不打任何請求；開工的卡片在 DispatchLaunch.tsx，工作清單在 DispatchWork.tsx。
 import { useEffect, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import type { DispatchState, LaunchItem, ReadStatus, RunView } from "../lib/dispatchApi";
@@ -7,6 +7,7 @@ import { readDispatcherProject } from "../lib/appConfigGuard";
 import { useAppStore } from "../store/useAppStore";
 import { MAX_OPERABLE_AGE_MS, READ_FAILED_AFTER, useDispatchStore } from "../store/useDispatchStore";
 import { InboxCards, NewDispatcherButton, ProposalCards } from "./DispatchLaunch";
+import { DispatchWork } from "./DispatchWork";
 import "./Dispatch.css";
 
 /** 本地結束的那幾輪，回來的內容可能還說它在進行，一樣當已結束。 */
@@ -120,7 +121,7 @@ function Runs({ data }: { data: DispatchState }) {
           <ProposalCards key={selected.run_id} run={selected} />
         </Section>
         <Section title={t("working.title")} count={`${selected.workers.length}/${max}`}>
-          {selected.workers.length === 0 && <p className="dispatch-note">{t("working.empty")}</p>}
+          <DispatchWork key={selected.run_id} run={selected} isEnded={isEnded(selected, localEnded)} />
         </Section>
       </div>}
     </>

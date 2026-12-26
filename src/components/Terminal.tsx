@@ -6,7 +6,7 @@ import "@xterm/xterm/css/xterm.css";
 import "./Terminal.css"; // 排在 xterm.css 之後：composition-view 覆寫同特異度、後者勝
 import { WebglAddon } from "@xterm/addon-webgl";
 import { resizeSession, wsUrl } from "../lib/sidecar";
-import { redrawSession, resizeDispatchSession } from "../lib/dispatchApi";
+import { DispatchError, redrawSession, resizeDispatchSession } from "../lib/dispatchApi";
 import { useAppStore } from "../store/useAppStore";
 import { elapsed, useDispatchStore, type Moment } from "../store/useDispatchStore";
 import { shouldReconnect, nextDelay, MAX_RECONNECT_ATTEMPTS } from "../lib/wsReconnect";
@@ -101,7 +101,11 @@ function createDispatchSizer(port: number, sessionId: string, isReattached: bool
     // 還沒讀到調度狀態就沒有 boot_id：不等它，直接補送大小
     const bootId = useDispatchStore.getState().data?.boot_id;
     (bootId === undefined ? Promise.resolve() : redrawSession(port, sessionId, bootId, target.rows, target.cols))
-      .catch((e) => console.error(`調度分頁 ${sessionId} 重畫失敗`, e))
+      .catch((e) => {
+        console.error(`調度分頁 ${sessionId} 重畫失敗`, e);
+        // 背景服務換過了：面板上那次啟動的內容也不能再操作
+        if (e instanceof DispatchError && e.code === "boot_changed") useDispatchStore.getState().bootIsGone(port, bootId!);
+      })
       .then(() => {
         sending = null;
         if (!isDisposed()) sendSize(size!);   // 不論成敗都補一次當下的大小：途中改的都合併到這裡
