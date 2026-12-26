@@ -1839,16 +1839,24 @@ def test_dispatch_code_never_writes_pty(rig, monkeypatch):
     rig.write("i1")
     rig.state()
     assert rig.redraw(run.session_id).status_code == 200
+    draft = rig.client.get("/api/dispatch/manual-draft", params={"lang": ZH}).json()["item"]
+    monkeypatch.setenv("FLEDGE_TEST_COMMAND", "cat")
+    item = {name: draft[name] for name in ("kind", "run_id", "id", "fingerprint")} | {"attempt_id": "a1"}
+    body = {"boot_id": registry.boot_id, "lang": ZH, "items": [item]}
+    assert rig.client.post("/api/dispatch/launch", json=body).json()["results"][0]["outcome"] == "created"
+    assert rig.client.post("/api/dispatch/attempts/a1/settle", json={"boot_id": registry.boot_id}).status_code == 200
     assert rig.end(run.run_id).status_code == 200
     rig.state()
     assert written == []
     # 加了端點就要一起跑過
     assert _dispatch_routes() == {
         ("GET", "/api/dispatch/state"), ("POST", "/api/dispatch/runs/{run_id}/end"),
+        ("GET", "/api/dispatch/manual-draft"), ("POST", "/api/dispatch/launch"),
+        ("POST", "/api/dispatch/attempts/{attempt_id}/settle"),
         ("POST", "/api/dispatch/sessions/{session_id}/redraw")}
 
     sources = [*Path(view.__file__).parent.glob("*.py"), Path(dispatch_routes.__file__)]
-    assert len(sources) >= 7
+    assert len(sources) >= 8 and "launcher.py" in {source.name for source in sources}
     for source in sources:
         names = {node.attr if isinstance(node, ast.Attribute) else node.id
                  for node in ast.walk(ast.parse(source.read_text(encoding="utf-8")))
@@ -1862,7 +1870,7 @@ def test_all_routes_require_token(rig, monkeypatch):
     routes = _dispatch_routes() | {("PUT", "/api/config/dispatcher-project")}
     assert len(routes) >= 3
     for method, path in routes:
-        url = path.replace("{run_id}", "r1").replace("{session_id}", "s1")
+        url = path.replace("{run_id}", "r1").replace("{session_id}", "s1").replace("{attempt_id}", "a1")
         assert rig.client.request(method, url).status_code == 401, (method, path)
         allowed = rig.client.request(method, url, headers={"X-Fledge-Token": "secret"})
         assert allowed.status_code == 422, (method, path)      # 過了認證，缺參數

@@ -350,13 +350,24 @@ def build_state(lang: Lang) -> dict[str, Any]:
     }
 
 
+def _manual_request(request_id: str) -> Request:
+    return Request(request_id, "", "", "", None)
+
+
+def manual_draft(lang: Lang) -> dict[str, Any]:
+    """使用者自己要開的總調度，還沒同意的那一張卡片。每次都是新的一份。"""
+    reading = _Reading(lang, _read_config()[0], registry.view())
+    request = _manual_request(files.new_id())
+    return reading._card(reading.judge(("manual", "", request.id), request, None))
+
+
 def load_launch(kind: RequestKind, run_id: str, request_id: str, lang: Lang) -> LoadedLaunch | None:
     """重新讀檔、讀設定、掃專案，算出現在會開的內容。None＝請求不存在。
 
     `run_id` 只有提案用得到；inbox 與 manual 的編號以登記表配的為準。"""
     if kind == "manual":
         key: RequestKey = (kind, "", request_id)
-        request, stamp = Request(request_id, "", "", "", None), None
+        request, stamp = _manual_request(request_id), None
     else:
         raw = files.read_request("inbox" if kind == "inbox" else "proposals", request_id, run_id)
         if raw is None:

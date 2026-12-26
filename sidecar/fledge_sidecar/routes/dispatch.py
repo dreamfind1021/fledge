@@ -1,7 +1,9 @@
-"""調度面板的端點：讀狀態、結束一輪、讓重新掛上的分頁重畫。
+"""調度面板的端點：讀狀態、同意開工、查開工的結果、結束一輪、讓重新掛上的分頁重畫。
 
 每個回應都帶 `boot_id`，前端才分得出 sidecar 是不是重啟過。讀狀態會等進行中的開工，關閉會等程序結束，
 重畫中間要停一下，都不能占住事件迴圈：會等的都在執行緒裡做，可能等很久的另外用自己的名額。
+
+鎖的順序：設定檔的鎖 → 登記表的鎖 → 建立閘門。開工三把都會拿，不得反過來。
 """
 from __future__ import annotations
 
@@ -10,21 +12,22 @@ import logging
 import threading
 import time
 from collections.abc import Callable
-from typing import Any
+from dataclasses import asdict
+from typing import Annotated, Any, Literal, Protocol
 
 import anyio
 import anyio.to_thread
-from fastapi import APIRouter, BackgroundTasks, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Path, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from fledge_sidecar.dispatch import view
+from fledge_sidecar.dispatch import launcher, limits, view
 from fledge_sidecar.dispatch.compose import Lang
-from fledge_sidecar.dispatch.registry import registry
+from fledge_sidecar.dispatch.registry import Outcome, RequestKey, registry
 from fledge_sidecar.pty_bridge import ResizeFailed
-from fledge_sidecar.routes import sessions
+from fledge_sidecar.routes import config, sessions
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +53,19 @@ class _DispatchRoute(APIRoute):
 
 router = APIRouter(prefix="/api/dispatch", route_class=_DispatchRoute)
 
-_state_turn = threading.Lock()       # 正在讀狀態的人握著
+
+class _Turn(Protocol):
+    def acquire(self, blocking: bool = ...) -> bool: ...
+    def release(self) -> None: ...
+
+
+# 這幾種都可能等一筆卡住的開工很久，而前端 10 秒就放棄、之後再問；放棄的那次在這裡仍占著一條執行緒。
+# 都等下去的話會占滿所有同步端點共用的執行緒，其他分頁也跟著停住。所以各有上限，滿了立刻回 busy。
+# busy 一定代表「什麼都沒做」：拿到名額之前只能做不會等、也不留紀錄的檢查
+_state_turn = threading.Lock()
+_draft_turn = threading.Lock()
+_settle_turns = threading.BoundedSemaphore(4)
+_launch_turns = threading.BoundedSemaphore(6)
 
 _REDRAW_PAUSE_SECONDS = 0.1          # 改了大小之後停多久才放回：太快的話，程式看不到中間的變化
 _MAX_TERMINAL_SIDE = 2000            # 列數與欄數的上限：比任何螢幕都大，又不會讓程式畫出巨大的畫面
@@ -68,6 +83,25 @@ class BootBody(BaseModel):
     boot_id: str
 
 
+_Id = Annotated[str, StringConstraints(pattern=r"\A[a-z0-9-]{1,32}\z")]
+# 前端用 UUID。登記表會一直記著，所以要有長度上限
+_AttemptId = Annotated[str, StringConstraints(pattern=r"\A[a-z0-9-]{1,64}\z")]
+
+
+class LaunchItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    kind: Literal["proposal", "inbox", "manual"]
+    run_id: _Id
+    id: _Id
+    fingerprint: Annotated[str, StringConstraints(max_length=64)]
+    attempt_id: _AttemptId
+
+
+class LaunchBody(BootBody):
+    lang: Lang
+    items: list[LaunchItem] = Field(min_length=1, max_length=limits.LAUNCH_BATCH_MAX)
+
+
 class RedrawBody(BootBody):
     rows: int = Field(ge=1, le=_MAX_TERMINAL_SIDE)
     cols: int = Field(ge=1, le=_MAX_TERMINAL_SIDE)
@@ -75,18 +109,18 @@ class RedrawBody(BootBody):
 
 # 以下用到的 bridge 每次都從 `sessions` 重新取：測試會換掉它
 
-@router.get("/state")
-def get_state(lang: Lang) -> JSONResponse:
-    """同一時間只跑一個，其他的立刻回 busy。
-
-    讀狀態會等進行中的開工。前端等太久會放棄、之後再問，但放棄的那次在這裡仍占著一條執行緒；
-    都等下去的話會占滿所有同步端點共用的執行緒池，其他分頁也跟著停住。"""
-    if not _state_turn.acquire(blocking=False):
+def _in_turn(turn: _Turn, work: Callable[[], JSONResponse]) -> JSONResponse:
+    if not turn.acquire(blocking=False):
         return _error(503, "busy")
     try:
-        return _read_state(lang)
+        return work()
     finally:
-        _state_turn.release()
+        turn.release()
+
+
+@router.get("/state")
+def get_state(lang: Lang) -> JSONResponse:
+    return _in_turn(_state_turn, lambda: _read_state(lang))
 
 
 def _read_state(lang: Lang) -> _AsciiJSON:
@@ -100,6 +134,65 @@ def _read_state(lang: Lang) -> _AsciiJSON:
         except Exception:
             logger.exception("調度的 session %s 已經結束，但收尾失敗", session_id)
     return _AsciiJSON(view.build_state(lang))
+
+
+@router.get("/manual-draft")
+def get_manual_draft(lang: Lang) -> JSONResponse:
+    def work() -> JSONResponse:
+        if not view.is_enabled():
+            return _error(400, "disabled")
+        return _AsciiJSON({"boot_id": registry.boot_id, "item": view.manual_draft(lang)})
+    return _in_turn(_draft_turn, work)
+
+
+@router.post("/launch")
+def launch(body: LaunchBody) -> JSONResponse:
+    """使用者按下同意才會叫這裡；調度的分頁只從這裡開。每一筆各有結果，順序和送來的相同。"""
+    if body.boot_id != registry.boot_id:
+        return _error(409, "boot_changed")
+
+    def work() -> JSONResponse:
+        if not view.is_enabled():
+            return _error(400, "disabled")
+        results = [asdict(_launch_one(item, body.lang)) for item in body.items]
+        return _AsciiJSON({"boot_id": registry.boot_id, "results": results})
+    return _in_turn(_launch_turns, work)
+
+
+def _launch_one(item: LaunchItem, lang: Lang) -> Outcome:
+    try:
+        # 從重讀設定到登記完都握著：設定的變更只會整個發生在之前（指紋不同）或之後（有活著的分頁）
+        with config._config_lock:
+            return _launch_if_unchanged(item, lang)
+    except Exception as e:           # 一筆出錯不影響後面的
+        # 只記類別：訊息裡會有路徑
+        logger.error("調度開工出錯：%s", type(e).__name__)
+        # 可能已經開出來了，只有登記表知道。還沒交給它的會記成沒有執行過
+        return registry.settle(item.attempt_id)
+
+
+def _launch_if_unchanged(item: LaunchItem, lang: Lang) -> Outcome:
+    """重新算一次，和使用者看到的完全相同才開。要握著設定檔的鎖。"""
+    run_id = item.run_id if item.kind == "proposal" else ""      # 其他兩種的編號以登記表配的為準
+    key: RequestKey = (item.kind, run_id, item.id)
+    loaded = view.load_launch(item.kind, run_id, item.id, lang)
+    if loaded is None:
+        return registry.reject(key, item.attempt_id, "", "gone")
+    if loaded.blocked is not None:
+        return registry.reject(key, item.attempt_id, loaded.title, loaded.blocked)
+    if loaded.snapshot is None or loaded.fingerprint != item.fingerprint:
+        return registry.reject(key, item.attempt_id, loaded.title, "stale")
+    return registry.launch(key, item.attempt_id, loaded.snapshot, loaded.title, loaded.digest, loaded.stamp,
+                           launcher.spawn)
+
+
+@router.post("/attempts/{attempt_id}/settle")
+def settle_attempt(attempt_id: Annotated[_AttemptId, Path()], body: BootBody) -> JSONResponse:
+    """沒收到開工的回應時來問結果；還在進行就等它。沒執行過的就此作廢，晚到的也不會執行。"""
+    if body.boot_id != registry.boot_id:
+        return _error(409, "boot_changed")
+    return _in_turn(_settle_turns, lambda: _AsciiJSON(
+        {"boot_id": registry.boot_id, "result": asdict(registry.settle(attempt_id))}))
 
 
 # 結束一輪要等建立閘門，關程序最久約 8 秒：各用自己的名額，不占同步端點共用的那 40 個，也不互相擠。
