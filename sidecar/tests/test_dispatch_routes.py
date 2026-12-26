@@ -8,12 +8,14 @@
 import ast
 import asyncio
 import contextlib
+import errno
 import json
 import logging
 import os
 import signal
 import threading
 import time
+import weakref
 from dataclasses import asdict
 from pathlib import Path
 
@@ -25,6 +27,7 @@ from fledge_sidecar import project_scanner, pty_bridge
 from fledge_sidecar.app import create_app
 from fledge_sidecar.app_config import AppConfig
 from fledge_sidecar.dispatch import files, limits, view
+from fledge_sidecar.dispatch.compose import fingerprint
 from fledge_sidecar.dispatch.registry import Outcome, registry
 from fledge_sidecar.paths import dir_identity
 from fledge_sidecar.pty_bridge import PtyBridge
@@ -598,6 +601,101 @@ def test_launch_finishing_midway_does_not_hide_the_card(rig, monkeypatch, kind):
     assert (rig.proposals(run_id)["x1"]["state"] == "created") if run_id else (rig.inbox() == {})
 
 
+@pytest.mark.parametrize("step", ["_snapshot", "_loaded"])
+def test_card_uses_one_run_id_even_if_launched_midway(rig, monkeypatch, step):
+    """組卡片的途中剛好開好一筆：外層、前言、指紋要用同一個編號，不能前面用舊的、後面用新配的。"""
+    rig.write("i1")
+    real, pending = getattr(view._Reading, step), [1]
+
+    def then_launch(self, key, *args):
+        made = real(self, key, *args)
+        if pending and key == ("inbox", "", "i1"):
+            pending.pop()
+            rig.agree("inbox", "i1")
+        return made
+
+    monkeypatch.setattr(view._Reading, step, then_launch)
+    card = rig.inbox()["i1"]
+    assert pending == [] and card["state"] == "pending"
+    assert f"/runs/{card['run_id']}" in card["snapshot"]["preamble"]
+    assert card["snapshot"]["session_name"] == f"dispatcher-{card['run_id']}"
+    snap = next(run for run in registry.view().runs).snapshot        # 剛剛開好的那一筆就是同一份內容
+    assert card["fingerprint"] == fingerprint("inbox", card["run_id"], "i1", card["title"], snap)
+
+
+@pytest.mark.parametrize("others", [2_000, 2_001])
+def test_deleted_proposal_stays_gone_in_a_huge_folder(rig, others):
+    """檔案多到拿不到完整清單時，也要看得出處理過的那個已經刪了。"""
+    run = rig.open_run()
+    deleted, kept = rig.write("p1", run.run_id), rig.write("p2", run.run_id)
+    rig.agree("proposal", "p1", run.run_id)
+    rig.agree("proposal", "p2", run.run_id)
+    for i in range(others):
+        (kept.parent / f"x{i:04d}.json").touch()
+    deleted.unlink()
+    created = {i: card for i, card in rig.proposals(run.run_id).items() if card["state"] == "created"}
+    assert set(created) == {"p2"}
+
+
+def test_ended_runs_do_not_pile_up_candidates(rig, monkeypatch):
+    """結束的輪次每次也都要列：每一輪各自只留最新的幾筆，不是全部輪次的檔案一起留著。"""
+    for number in range(4):
+        run = rig.open_run(f"m{number}")
+        for i in range(300):
+            rig.write(f"p{i:03d}", run.run_id, mtime=1_000_000 + i)
+        assert rig.end(run.run_id).status_code == 200
+
+    class _Stat:
+        def __init__(self, st):
+            for name in ("st_dev", "st_ino", "st_size", "st_mtime", "st_mtime_ns", "st_mode"):
+                setattr(self, name, getattr(st, name))
+
+    real, kept, most = files._lstat_entry, weakref.WeakSet(), [0, 0]
+
+    def lstat_entry(*args):
+        st = _Stat(real(*args))
+        kept.add(st)
+        most[:] = max(most[0], len(kept)), most[1] + 1
+        return st
+
+    monkeypatch.setattr(files, "_lstat_entry", lstat_entry)
+    runs = rig.state()["runs"]
+    assert [(r["active"], len(r["proposals"]["items"]), r["proposals"]["truncated"]) for r in runs] == [(False, 50, True)] * 4
+    assert most[1] == 1_200 and most[0] <= limits.PROPOSALS_MAX + 3
+
+
+def test_numbers_of_vanished_requests_are_given_back(rig):
+    run = rig.open_run()
+    rig.write("done", run.run_id)
+    created = rig.agree("proposal", "done", run.run_id)
+    lost_file = rig.write("gone")
+    rig.lose("inbox", "gone")
+    lost_file.unlink()                     # 失聯的占著名額，檔案沒了也還要列
+    draft = view.load_launch("manual", "", "draft", ZH).snapshot.run_id
+    for i in range(200):
+        paths = rig.write(f"i{i}"), rig.write(f"p{i}", run.run_id)
+        rig.state()
+        for path in paths:
+            path.unlink()
+    rig.state()
+    assert set(registry._run_ids) == {("manual", "draft"), ("inbox", "gone")}
+    assert set(registry._ws) == {(run.run_id, "done")}
+    assert view.load_launch("manual", "", "draft", ZH).snapshot.run_id == draft
+    assert rig.proposals(run.run_id)["done"]["result"] == asdict(created)
+    lost = rig.inbox()["gone"]
+    assert lost["blocked"] == "start_lost" and rig.inbox()["gone"] == lost      # 每次讀都是同一張卡片
+
+
+def test_relative_dispatch_folder_is_the_same_place_for_everyone(rig, monkeypatch):
+    """前言裡的位置會由總調度在別的資料夾裡解讀，要和真正建立的是同一個。"""
+    monkeypatch.chdir(rig.tmp)
+    monkeypatch.setenv("FLEDGE_DISPATCH_DIR", "dispatch")
+    loaded = view.load_launch("manual", "", "m1", ZH)
+    made = files.create_run_dir(loaded.snapshot.run_id)
+    assert made.is_absolute() and str(made) in loaded.snapshot.preamble
+    assert (rig.dispatch / "runs" / loaded.snapshot.run_id / "proposals").is_dir()
+
+
 def test_total_active_is_not_clipped(rig):
     """失聯的總調度也占名額，可能超過上限；照實回傳。"""
     run = rig.open_run()
@@ -628,6 +726,23 @@ def test_inbox_present_at_first_listing_is_maybe_processed(rig):
     rig.write("new")
     seen = rig.inbox()
     assert seen["old"]["maybe_processed"] is True and seen["new"]["maybe_processed"] is False
+
+
+def test_old_request_put_back_later_is_maybe_processed(rig):
+    """Fledge 開著時才放回來的舊檔案（還原備份、同步晚到）：修改時間比這次啟動早，不能說成新的。"""
+    assert rig.inbox() == {}
+    rig.write("old", mtime=time.time() - 30 * 86_400)
+    rig.write("new")
+    assert {i: c["maybe_processed"] for i, c in rig.inbox().items()} == {"old": True, "new": False}
+
+
+def test_files_dated_in_the_future_do_not_hide_real_requests(rig):
+    later = time.time() + 90_000_000
+    for i in range(limits.INBOX_MAX):
+        rig.write(f"future{i}", title="", mtime=later + i)
+    rig.write("real")
+    state = rig.state()["inbox"]
+    assert state["items"][0]["id"] == "real" and state["truncated"] is True
 
 
 def test_inbox_unreadable_first_then_recovers(rig):
@@ -1181,6 +1296,35 @@ def test_state_recovers_after_an_error(rig, monkeypatch):
 
 # --- 沒有人在看的時候 ---
 
+@pytest.mark.parametrize("dies_at", [1, 2, 3], ids=["first-look", "second-look", "third-look"])
+def test_one_state_never_contradicts_itself_when_things_die_midway(rig, dies_at):
+    """讀狀態的途中總調度與工作結束：同一個回應裡，每一處都要說同一件事；背景服務自己已經知道結束的，不能還說在進行。"""
+    run = rig.open_run()
+    for name in ("p1", "p2"):
+        rig.write(name, run.run_id)
+    worker = rig.agree("proposal", "p1", run.run_id)
+    looks = {}
+
+    def dying(session_id):
+        def alive() -> bool:
+            looks[session_id] = looks.get(session_id, 0) + 1
+            return looks[session_id] < dies_at
+        return alive
+
+    for session_id in (run.session_id, worker.session_id):
+        rig.fakes[session_id].alive = dying(session_id)
+    state = rig.state()
+    [seen] = state["runs"]
+
+    knew_dead = registry._runs[run.run_id].ended_reason is not None
+    assert seen["active"] is (not knew_dead) and seen["dispatcher"]["alive"] is (not knew_dead)
+    assert (seen["ended_reason"] is not None) is knew_dead
+    assert {i["id"]: i["blocked"] for i in seen["proposals"]["items"]}["p2"] == ("run_ended" if knew_dead else None)
+    assert state["total_active"] == len(seen["workers"])
+    assert bool(seen["workers"]) is (dies_at == 3)       # 收尾看一次、組狀態看一次；第三次之後才結束的還不知道
+    assert knew_dead is (dies_at != 3)
+
+
 def test_dead_unmounted_worker_is_reaped(rig, monkeypatch):
     monkeypatch.setattr(pty_bridge, "_UNATTENDED_SECONDS", 0)
     run = rig.open_run()
@@ -1344,6 +1488,40 @@ def test_redraw_checks_boot_id_and_size(rig, sizes):
         _assert_invalid(rig.redraw(run.session_id, rows, cols))
     assert sizes == []
     assert rig.redraw(run.session_id, 2000, 2000).status_code == 200
+
+
+@pytest.fixture
+def broken_size(rig, monkeypatch):
+    """回一個開關：開著的時候，底層改大小會失敗。只對 `rig.real` 的第一個有用。"""
+    run = rig.open_run(spawn=rig.start("cat\n"))
+    real, broken = rig.real[0].pty.setwinsize, [False]
+
+    def setwinsize(rows, cols):
+        if broken[0]:
+            raise OSError(errno.EIO, "改不了")
+        real(rows, cols)
+    monkeypatch.setattr(rig.real[0].pty, "setwinsize", setwinsize, raising=False)
+    return run.session_id, broken
+
+
+def test_failed_resize_is_not_reported_as_done(rig, broken_size):
+    """說成成功的話，前端記得「已經報過這個大小」，之後不會再送。"""
+    session_id, broken = broken_size
+    broken[0] = True
+    response = _resize(rig, session_id, 50, 132)
+    assert (response.status_code, response.json()) == (503, {"error": "resize_failed"})
+    broken[0] = False
+    assert _resize(rig, session_id, 50, 132).status_code == 200
+    assert rig.real[0].pty.getwinsize() == (50, 132)
+
+
+def test_failed_redraw_is_not_reported_as_done(rig, broken_size):
+    session_id, broken = broken_size
+    broken[0] = True
+    response = rig.redraw(session_id)
+    assert (response.status_code, response.json()) == (503, {"boot_id": registry.boot_id, "error": "resize_failed"})
+    broken[0] = False
+    assert rig.redraw(session_id).status_code == 200
 
 
 def test_redraw_while_closing_is_skipped_without_error(rig, sizes):

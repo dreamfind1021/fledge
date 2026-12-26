@@ -1385,17 +1385,52 @@ def test_refresh_stamp_only_for_settled(rig):
 
 
 def test_inbox_newness_needs_complete_baseline(rig):
-    registry = rig.registry
-    assert registry.is_new_inbox("i1") is False
+    registry, now = rig.registry, time.time_ns()
+    assert registry.is_new_inbox("i1", now) is False
 
     registry.note_inbox(None)
-    assert registry.is_new_inbox("i1") is False
+    assert registry.is_new_inbox("i1", now) is False
 
     registry.note_inbox(frozenset({"i1"}))
     registry.note_inbox(frozenset({"i1", "i2"}))      # 之後的清單不改變基準
     registry.note_inbox(None)
-    assert registry.is_new_inbox("i1") is False
-    assert registry.is_new_inbox("i2") is True
+    assert registry.is_new_inbox("i1", now) is False
+    assert registry.is_new_inbox("i2", now) is True
+    assert registry.is_new_inbox("i2", now - 3_600_000_000_000) is False      # 比這次啟動還早：之後才放回來的舊檔案
+    assert registry.is_new_inbox("i2", None) is False
+
+
+def test_unlisted_requests_give_back_their_numbers(rig):
+    """只看過、沒開工的請求消失之後，預先配的編號要收回，不然記憶體只增不減。"""
+    registry, run_id = rig.registry, rig.open_run().run_id
+    numbers = {("inbox", "i1"): registry.run_id_for("inbox", "i1"),
+               ("manual", "draft"): registry.run_id_for("manual", "draft")}
+    ws = {(run_id, "p1"): registry.ws_for(run_id, "p1"), ("other", "p2"): registry.ws_for("other", "p2")}
+    for i in range(200):
+        registry.run_id_for("inbox", f"x{i}")
+        registry.ws_for(run_id, f"x{i}")
+        registry.forget_unlisted("inbox", "", frozenset({"i1"}))
+        registry.forget_unlisted("proposal", run_id, frozenset({"p1"}))
+    assert registry._run_ids == numbers          # 還在確認的手動草稿沒有檔案，不能當成消失了
+    assert registry._ws == ws                    # 別輪的不歸這個資料夾管
+
+
+def test_forgetting_never_touches_what_was_handled(rig):
+    registry, run_id = rig.registry, rig.open_run(request_id="i1").run_id
+
+    def lose():
+        raise OSError("no pty")
+    created = rig.launch(run_id, "p1", attempt_id="a1")
+    lost = rig.launch(run_id, "p2", attempt_id="a2", spawn=rig.spawn(before_fork=lose))
+    assert _answer(lost) == ("failed", "start_lost")
+    before = registry.view(), dict(registry._ws)
+
+    registry.forget_unlisted("inbox", "", frozenset())
+    registry.forget_unlisted("proposal", run_id, frozenset())
+
+    assert (registry.view(), registry._ws) == before
+    assert (registry.settle("a1"), registry.settle("a2")) == (created, lost)
+    assert _answer(rig.launch(run_id, "p1")) == ("rejected", "already_handled")
 
 
 # ---- 模組層單例 ----

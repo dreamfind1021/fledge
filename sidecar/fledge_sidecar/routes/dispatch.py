@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from fledge_sidecar.dispatch import view
 from fledge_sidecar.dispatch.compose import Lang
 from fledge_sidecar.dispatch.registry import registry
+from fledge_sidecar.pty_bridge import ResizeFailed
 from fledge_sidecar.routes import sessions
 
 logger = logging.getLogger(__name__)
@@ -90,13 +91,13 @@ def _read_state(lang: Lang) -> _AsciiJSON:
     sessions._bridge.reap_pending()
     # 沒有人掛著的分頁由這裡讀掉輸出：不讀的話程序結束不了，登記表也查不出它結束
     sessions._bridge.drain_unattended()
-    state = view.build_state(lang)
+    # 先收尾再組狀態：反過來的話，收尾時才發現結束的，回應裡還會說它在進行
     for session_id in registry.take_dead_sessions():
         try:                         # 每個只交出一次，前面的出錯不能讓後面的沒收到
             sessions._bridge.close_session(session_id)
         except Exception:
             logger.exception("調度的 session %s 已經結束，但收尾失敗", session_id)
-    return _AsciiJSON(state)
+    return _AsciiJSON(view.build_state(lang))
 
 
 @router.post("/runs/{run_id}/end")
@@ -134,7 +135,10 @@ def redraw_session(session_id: str, body: RedrawBody) -> JSONResponse:
     if not (sessions._is_tracked(session_id) and sessions._bridge.is_alive(session_id)):
         return _error(404, "not_found")
     nudged = body.rows - 1 if body.rows > 1 else body.rows + 1      # 不能縮成 0 列
-    version = sessions._bridge.setwinsize(session_id, nudged, body.cols)
-    time.sleep(_REDRAW_PAUSE_SECONDS)
-    sessions._bridge.setwinsize(session_id, body.rows, body.cols, if_version=version)
+    try:
+        version = sessions._bridge.setwinsize(session_id, nudged, body.cols)
+        time.sleep(_REDRAW_PAUSE_SECONDS)
+        sessions._bridge.setwinsize(session_id, body.rows, body.cols, if_version=version)
+    except ResizeFailed:
+        return _error(503, "resize_failed")
     return JSONResponse({"boot_id": registry.boot_id})

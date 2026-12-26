@@ -27,6 +27,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import threading
+import time
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
@@ -169,6 +170,7 @@ class DispatchRegistry:
 
     def _reset(self) -> None:
         self.boot_id = str(uuid.uuid4())
+        self._started_ns = time.time_ns()
         self._is_shutting_down = False
 
         self._lock = threading.Lock()
@@ -200,10 +202,31 @@ class DispatchRegistry:
             if self._inbox_baseline is None:
                 self._inbox_baseline = names
 
-    def is_new_inbox(self, request_id: str) -> bool:
-        """能證明是這次啟動之後才出現的才回 True。"""
+    def is_new_inbox(self, request_id: str, mtime_ns: int | None) -> bool:
+        """能證明是這次啟動之後才出現的才回 True。
+
+        只看「第一次列舉時不在」不夠：還原備份或同步晚到的舊檔案，也是之後才放進來的。
+        修改時間可以偽造，所以只拿來提醒，不拿來擋。"""
         with self._lock:
-            return self._inbox_baseline is not None and request_id not in self._inbox_baseline
+            return (self._inbox_baseline is not None and request_id not in self._inbox_baseline
+                    and mtime_ns is not None and mtime_ns >= self._started_ns)
+
+    def forget_unlisted(self, kind: Literal["inbox", "proposal"], run_id: str, names: frozenset[str]) -> None:
+        """`names` 是那個資料夾現在完整的清單：不在裡面、也沒處理過的，收回預先配的編號。
+
+        編號是看到請求就配的，不收的話，只看不開也會一直增加。永久紀錄與手動草稿不動。
+        收回之後檔案又出現，會配新的編號，等於換一張新卡片。"""
+        with self._lock:
+            if kind == "inbox":        # 失聯的檔案不在了也還要列出，收回的話它的編號每次都不一樣
+                gone = [key for key in self._run_ids if key[0] == "inbox" and key[1] not in names
+                        and ("inbox", "", key[1]) not in self._settled]
+                for key in gone:
+                    del self._run_ids[key]
+            else:
+                gone = [key for key in self._ws if key[0] == run_id and key[1] not in names
+                        and ("proposal", *key) not in self._settled]
+                for key in gone:
+                    del self._ws[key]
 
     def settled(self, kind: RequestKind, run_id: str) -> Mapping[str, FileStamp]:
         with self._lock:

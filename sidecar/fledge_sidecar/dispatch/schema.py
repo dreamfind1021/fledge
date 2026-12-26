@@ -9,6 +9,7 @@ import json
 import re
 import unicodedata
 from dataclasses import dataclass
+from functools import lru_cache
 
 from fledge_sidecar.dispatch import limits
 
@@ -49,6 +50,7 @@ def _is_blank(text: str) -> bool:
     return _SHOWN.search(text) is None
 
 
+@lru_cache(maxsize=16_384)
 def _is_banned(char: str) -> bool:
     if unicodedata.category(char) in _BANNED_CATEGORIES:
         return True
@@ -122,7 +124,9 @@ def _brief_problem(brief: str) -> str | None:
         return "brief_empty"
     if len(brief) > limits.BRIEF_MAX:
         return "brief_too_long"
-    if any(char not in "\n\t" and _is_banned_at(brief, index) for index, char in enumerate(brief)):
+    # 先看用到哪些字：每次輪詢都會重讀，一份長內容逐字看位置要好幾毫秒，而幾乎每一份都沒有禁用字元
+    suspects = {char for char in set(brief) - {"\n", "\t"} if _is_banned(char)}
+    if suspects and any(char in suspects and _is_banned_at(brief, index) for index, char in enumerate(brief)):
         return "brief_has_control"
     return None
 

@@ -31,7 +31,7 @@ from fledge_sidecar.backup.script import (
 )
 from fledge_sidecar.dispatch.registry import Gate, registry
 from fledge_sidecar.paths import expand_and_validate, probe_dir
-from fledge_sidecar.pty_bridge import PtyBridge, Session
+from fledge_sidecar.pty_bridge import PtyBridge, ResizeFailed, Session
 from fledge_sidecar.routes.pi import judge_error_response
 from fledge_sidecar.setup.install_specs import get_install_command
 from fledge_sidecar.usage import account_activity
@@ -525,7 +525,10 @@ def delete_session(session_id: str):
 
 @router.post("/api/sessions/{session_id}/resize")
 def resize_session(session_id: str, req: ResizeRequest):
-    _bridge.setwinsize(session_id, req.rows, req.cols)
+    try:
+        _bridge.setwinsize(session_id, req.rows, req.cols)
+    except ResizeFailed:             # 只有調度分頁會：前端收到失敗，下次量到同樣的大小才會再送
+        return JSONResponse(status_code=503, content={"error": "resize_failed"})
     return {"resized": session_id, "rows": req.rows, "cols": req.cols}
 
 

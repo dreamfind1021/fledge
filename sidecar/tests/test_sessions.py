@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import errno
 import itertools
 import json
 import os
@@ -144,6 +145,18 @@ def test_resize_session(tmp_path: Path, monkeypatch):
     assert resp.json() == {"resized": sid, "rows": 40, "cols": 120}
 
     client.delete(f"/api/sessions/{sid}")
+
+
+def test_plain_resize_failure_is_still_quiet(tracked, monkeypatch):
+    """一般分頁改大小失敗照舊回 200：前端沒有重送的機制，改了反而多一種錯誤。"""
+    session = tracked.plain()
+
+    def broken(_rows, _cols):
+        raise OSError(errno.EIO, "改不了")
+    monkeypatch.setattr(session.pty, "setwinsize", broken, raising=False)
+    with tracked.serve() as client:
+        resp = client.post(f"/api/sessions/{session.session_id}/resize", json={"rows": 40, "cols": 120})
+    assert (resp.status_code, resp.json()) == (200, {"resized": session.session_id, "rows": 40, "cols": 120})
 
 
 def test_ws_pty_eof_closes_4001_and_cleans_session(tmp_path: Path, monkeypatch):

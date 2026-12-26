@@ -20,7 +20,7 @@ import types
 import ptyprocess.ptyprocess as pp
 import pytest
 
-from fledge_sidecar.pty_bridge import PtyBridge
+from fledge_sidecar.pty_bridge import PtyBridge, ResizeFailed
 
 
 def test_create_and_echo_roundtrip(tmp_path):
@@ -1563,7 +1563,8 @@ def test_skipped_or_failed_resize_is_not_a_newer_one(rig, monkeypatch):
         raise OSError(errno.EIO, "x")
     with monkeypatch.context() as m:
         m.setattr(session.pty, "setwinsize", broken, raising=False)
-        assert resize(50, 132) == version
+        with pytest.raises(ResizeFailed):        # 略過和失敗要分得出來
+            resize(50, 132)
     assert resize(33, 100, if_version=version) == version + 1
     assert rig.bridge.close_session(session.session_id) is True
     assert resize(50, 132) is None               # 已經不在了

@@ -4,6 +4,8 @@ import json
 import os
 import re
 import threading
+import time
+import weakref
 from pathlib import Path
 
 import pytest
@@ -40,6 +42,10 @@ def _put(folder: Path, name: str, data: bytes = b"{}", mtime: int | None = None)
 
 def _listing(**kwargs):
     return files.list_requests("proposals", "r1", **kwargs)
+
+
+def _then(fn, change):
+    return lambda *args: change(fn(*args))
 
 
 def _by_id(listing):
@@ -184,8 +190,7 @@ def test_illegal_id_arguments_touch_nothing(bad, root, monkeypatch):
                                         ("inbox", limits.INBOX_MAX)])
 def test_listing_stops_at_limit_and_says_truncated(where, cap, root, monkeypatch):
     # 列舉順序倒過來：檔案系統剛好照檔名回的話，「同時間依檔名」等於沒測
-    real_listdir = os.listdir
-    monkeypatch.setattr(files.os, "listdir", lambda fd: sorted(real_listdir(fd), reverse=True))
+    monkeypatch.setattr(files, "_entry_names", _then(files._entry_names, lambda names: sorted(names, reverse=True)))
     folder = _proposals(root) if where == "proposals" else _inbox(root)
     run_id = "r1" if where == "proposals" else None
     for i in range(cap - 1):
@@ -257,19 +262,78 @@ def test_entry_removed_while_listing_is_left_out(root, monkeypatch):
     folder = _proposals(root)
     _put(folder, "stays.json")
     _put(folder, "goes.json")
-    real_listdir = os.listdir
 
-    def listdir_then_remove(fd):
-        names = real_listdir(fd)
+    def remove(names):
+        names = list(names)
         (folder / "goes.json").unlink()
         return names
 
-    monkeypatch.setattr(files.os, "listdir", listdir_then_remove)
+    monkeypatch.setattr(files, "_entry_names", _then(files._entry_names, remove))
     listing = _listing()
     assert listing.status == "ok"
     assert [f.id for f in listing.files] == ["stays"]
     # 看過的就要算數：漏掉它，檔案再出現時會被誤當成新的
     assert listing.names == {"stays", "goes"}
+
+
+def test_only_a_few_candidates_are_kept_while_listing(root, monkeypatch):
+    """檔案再多，手上同時留著的也只有最新的那幾筆。數個數，不看時間。"""
+    folder = _proposals(root)
+    for i in range(5_000):
+        (folder / f"p{i:04d}.json").touch()
+        os.utime(folder / f"p{i:04d}.json", (1_000_000 + i, 1_000_000 + i))
+
+    class _Stat:
+        def __init__(self, st):
+            for name in ("st_dev", "st_ino", "st_size", "st_mtime", "st_mtime_ns", "st_mode"):
+                setattr(self, name, getattr(st, name))
+
+    kept, most = weakref.WeakSet(), [0]
+
+    def remember(st):
+        wrapped = _Stat(st)
+        kept.add(wrapped)
+        most[0] = max(most[0], len(kept))
+        return wrapped
+
+    monkeypatch.setattr(files, "_lstat_entry", _then(files._lstat_entry, remember))
+    listing = _listing()
+    assert [f.id for f in listing.files] == [f"p{i:04d}" for i in range(4_999, 4_949, -1)]
+    assert listing.truncated is True and listing.names is None
+    assert limits.PROPOSALS_MAX <= most[0] <= limits.PROPOSALS_MAX + 3
+
+
+def test_files_dated_in_the_future_come_last(root):
+    """時鐘不準或蓄意設成未來的檔案，不能把真的請求擠掉。"""
+    folder = _inbox(root)
+    later = int(time.time()) + 90_000_000
+    for i in range(limits.INBOX_MAX):
+        _put(folder, f"future{i:02d}.json", mtime=later + i)
+    _put(folder, "real.json", mtime=1_000_000)
+    listing = files.list_requests("inbox")
+    assert listing.files[0].id == "real"
+    assert len(listing.files) == limits.INBOX_MAX and listing.truncated is True
+
+
+@pytest.mark.parametrize("others", [2_000, 2_001])
+def test_watched_names_are_reported_even_without_the_full_list(root, others):
+    folder = _proposals(root)
+    for i in range(others - 1):
+        (folder / f"p{i:04d}.json").touch()
+    (folder / "here.json").touch()
+    listing = _listing(watched={"here", "gone"})
+    assert (listing.names is None) is (others > limits.NAMES_MAX)
+    assert listing.seen == {"here"}
+
+
+def test_watched_names_are_unknown_when_the_folder_cannot_be_read(root):
+    assert _listing(watched={"x"}).seen == frozenset()         # 沒有資料夾＝確定都不在
+    folder = _proposals(root)
+    folder.chmod(0)
+    try:
+        assert _listing(watched={"x"}).seen is None
+    finally:
+        folder.chmod(0o755)
 
 
 def test_create_run_dir_makes_the_whole_path(root):
@@ -387,6 +451,10 @@ def test_dispatch_root_defaults_next_to_config(tmp_path, monkeypatch):
     assert files.dispatch_root() == tmp_path / "cfg" / "dispatch"
     monkeypatch.setenv("FLEDGE_DISPATCH_DIR", str(tmp_path / "other"))
     assert files.dispatch_root() == tmp_path / "other"
+    # 相對路徑：總調度在別的資料夾裡跑，寫進前言的要是同一個地方
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FLEDGE_DISPATCH_DIR", "nearby/dispatch")
+    assert files.dispatch_root() == Path.cwd() / "nearby" / "dispatch" and files.dispatch_root().is_absolute()
 
 
 def test_new_id_is_a_legal_id():

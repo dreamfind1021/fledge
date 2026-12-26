@@ -1,9 +1,12 @@
 """調度請求的文字規則與解析：輸入由別的程式寫，任何內容都只能得到判別碼，不能拋例外。"""
 import json
+import random
+import unicodedata
+from collections import Counter
 
 import pytest
 
-from fledge_sidecar.dispatch import schema
+from fledge_sidecar.dispatch import limits, schema
 
 GOOD = {"id": "p1", "project": "/work/demo", "title": "票 03 可以合入嗎？", "brief": "第一行\n第二行"}
 
@@ -246,3 +249,56 @@ def test_display_text_marks_every_cut():
     assert schema.display_text("\x00" * 5000 + "字", 80) == "…"
     # 剛好切在組合表情中間：連接符後面接的不再是表情
     assert schema.display_text("字" * 77 + "\U0001F468\u200d\U0001F469字", 80) == "字" * 77 + "\U0001F468…"
+
+
+def _was_banned(char: str) -> bool:
+    return (unicodedata.category(char) in schema._BANNED_CATEGORIES
+            or any(first <= ord(char) <= last for first, last in schema._INVISIBLE_RANGES))
+
+
+def _was_brief_problem(brief: str) -> str | None:
+    """原本逐個位置檢查的寫法，留著當對照：換快的寫法之後，判定要完全一樣。"""
+    if schema._is_blank(brief):
+        return "brief_empty"
+    if len(brief) > limits.BRIEF_MAX:
+        return "brief_too_long"
+    if any(char not in "\n\t" and _was_banned(char) and not schema._is_emoji_joiner(brief, index)
+           for index, char in enumerate(brief)):
+        return "brief_has_control"
+    return None
+
+
+def test_fast_brief_check_agrees_with_the_plain_one_on_every_character():
+    banned = 0
+    for code in range(0x110000):
+        char = chr(code)
+        assert schema._is_banned(char) is _was_banned(char), hex(code)
+        text = f"a{char}b"
+        want = _was_brief_problem(text)
+        assert schema._brief_problem(text) == want, hex(code)
+        banned += want is not None
+    assert 6_000 < banned < 7_000                # 兩邊都全放行或全擋，也會「一樣」
+
+
+def test_fast_brief_check_agrees_with_the_plain_one_on_mixtures():
+    """連接符、彩色樣式、雙向控制字、換行混在一起：能不能放行要看前後的字。"""
+    special = "\u200d\ufe0f\u20e3\U0001f468\U0001f469\u2764\u202e\x00\t\n\r\xad\u3000\u2800\ud800\uf860\u0378" + "1#"
+    rnd, seen = random.Random(69), Counter()
+    for _ in range(100_000):
+        text = "".join(rnd.choice(special) if rnd.random() < 0.6 else chr(rnd.randrange(0x110000))
+                       for _ in range(rnd.randint(1, 8)))
+        want = _was_brief_problem(text)
+        assert schema._brief_problem(text) == want, ascii(text)
+        seen[want] += "\u200d" in text or "\ufe0f" in text
+    assert seen[None] > 100 and seen["brief_has_control"] > 100      # 放行與擋下的都真的比到了
+
+
+def test_clean_brief_is_not_checked_position_by_position(monkeypatch):
+    """每次輪詢都重讀全部請求：正常的長內容不能再逐個位置檢查。數次數，不看時間。"""
+    calls = []
+    real = schema._is_banned_at
+    monkeypatch.setattr(schema, "_is_banned_at", lambda *args: calls.append(args) or real(*args))
+    assert schema._brief_problem("第一行\n第二行\t" * 800) is None
+    assert calls == []
+    assert schema._brief_problem("字" * 7_000 + "\u202e") == "brief_has_control"
+    assert len(calls) == 1

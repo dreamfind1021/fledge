@@ -15,7 +15,9 @@ import os
 import re
 import secrets
 import stat as stat_module
-from collections.abc import Mapping
+import time
+from bisect import insort
+from collections.abc import Collection, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -48,13 +50,15 @@ class Listing:
     truncated: bool
     skipped: int                         # 檔名不合格的數量
     names: frozenset[str] | None         # 全部合格編號；超過 NAMES_MAX 或讀不到 → None
+    seen: frozenset[str] | None          # `watched` 裡這次真的看到的，檔案再多都算得出來；讀不到 → None
 
 
 def dispatch_root() -> Path:
     # 呼叫時才算，測試改環境變數就跟著變
     override = os.environ.get("FLEDGE_DISPATCH_DIR")
     if override:
-        return Path(override)
+        # 一律絕對路徑：這個位置會寫進總調度的前言，它在別的資料夾裡跑，相對的會指到別處
+        return Path(override).absolute()
     return default_config_path().with_name("dispatch")
 
 
@@ -136,63 +140,88 @@ def _lstat_entry(folder_fd: int, request_id: str) -> os.stat_result:
     return os.stat(request_id + _SUFFIX, dir_fd=folder_fd, follow_symlinks=False)
 
 
-def list_requests(where: Where, run_id: str | None = None, *,
-                  settled: Mapping[str, FileStamp] = {}) -> Listing:
-    """列出並讀取一個資料夾裡的請求檔，新的在前。
+def _is_misnamed_file(folder_fd: int, entry: str) -> bool:
+    """檔名不合格的檔案。子資料夾不算，已經不見的也不算。"""
+    try:
+        st = os.stat(entry, dir_fd=folder_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return not stat_module.S_ISDIR(st.st_mode)
 
-    `settled` 是已建立過的編號與當時的檔案戳記：戳記沒變的不讀內容、不占名額。"""
-    absent = Listing("absent", [], False, 0, frozenset())
+
+def newest_first(mtime_ns: int, request_id: str) -> tuple[bool, int, str]:
+    """排序的鍵：新的在前，同時間的依檔名。
+
+    修改時間在未來的一律排最後：時鐘不準、從別處複製來、或蓄意設的，都不能把真的請求擠掉。"""
+    return (mtime_ns > time.time_ns(), -mtime_ns, request_id)
+
+
+def _entry_names(folder_fd: int) -> Iterator[str]:
+    """逐項給，不先收成一整份：資料夾只增不減，用久了會有很多檔。"""
+    with os.scandir(folder_fd) as entries:
+        for entry in entries:
+            yield entry.name
+
+
+def list_requests(where: Where, run_id: str | None = None, *,
+                  settled: Mapping[str, FileStamp] = {}, watched: Collection[str] = ()) -> Listing:
+    """列出並讀取一個資料夾裡的請求檔，新的在前。手上同時留著的只有要讀的那幾筆。
+
+    `settled` 是已建立過的編號與當時的檔案戳記：戳記沒變的不讀內容、不占名額。
+    `watched` 是要另外回答「還在不在」的編號。"""
+    absent = Listing("absent", [], False, 0, frozenset(), frozenset())
     parts = _folder_parts(where, run_id)
     if parts is None:
         return absent
     cap = limits.INBOX_MAX if where == "inbox" else limits.PROPOSALS_MAX
     try:
         with _walk(*parts) as folder_fd:
-            names: list[str] = []
-            skipped = 0
-            for entry in os.listdir(folder_fd):
+            names: set[str] | None = set()       # None＝太多了，不再記
+            seen: set[str] = set()
+            skipped = total = 0
+            best: list[tuple[tuple[bool, int, str], str, os.stat_result | None]] = []   # 照順序排好
+            for entry in _entry_names(folder_fd):
                 if not entry.endswith(_SUFFIX):
                     continue
                 request_id = entry[:-len(_SUFFIX)]
-                if ID_RE.fullmatch(request_id):
-                    names.append(request_id)
+                if not ID_RE.fullmatch(request_id):
+                    skipped += _is_misnamed_file(folder_fd, entry)
                     continue
-                try:
-                    st = os.stat(entry, dir_fd=folder_fd, follow_symlinks=False)
-                except FileNotFoundError:
-                    continue
-                except OSError:
-                    skipped += 1
-                    continue
-                if not stat_module.S_ISDIR(st.st_mode):   # 子資料夾不算「檔名不合格的檔案」
-                    skipped += 1
-
-            candidates: list[tuple[int, str, os.stat_result | None]] = []
-            for request_id in names:
+                if names is not None:
+                    names.add(request_id)      # 之後才不見的也算看過
+                    if len(names) > limits.NAMES_MAX:
+                        names = None
+                if request_id in watched:
+                    seen.add(request_id)
+                st: os.stat_result | None = None
                 try:
                     st = _lstat_entry(folder_fd, request_id)
                 except FileNotFoundError:
-                    continue                   # 列舉之後就不見了：不列出，但仍算看過（留在 names）
+                    continue
                 except OSError:
-                    candidates.append((0, request_id, None))
+                    pass                       # 照樣列出，標成讀不到
+                if st is not None and settled.get(request_id) == _stamp(st):
                     continue
-                if settled.get(request_id) == _stamp(st):
-                    continue
-                candidates.append((st.st_mtime_ns, request_id, st))
-            candidates.sort(key=lambda c: (-c[0], c[1]))
+                total += 1
+                # 鍵裡有檔名，不會相同，比不到後面的東西
+                insort(best, (newest_first(st.st_mtime_ns if st else 0, request_id), request_id, st))
+                del best[cap:]
 
             found = [_read_entry(folder_fd, request_id, st)
-                     for _, request_id, st in candidates[:cap]]
+                     for _, request_id, st in best]
     except FileNotFoundError:
         return absent
     except OSError:
-        return Listing("unreadable", [], False, 0, None)
+        return Listing("unreadable", [], False, 0, None, None)
     return Listing(
         "ok",
         [f for f in found if f is not None],
-        len(candidates) > cap,
+        total > cap,
         skipped,
-        frozenset(names) if len(names) <= limits.NAMES_MAX else None,
+        None if names is None else frozenset(names),
+        frozenset(seen),
     )
 
 

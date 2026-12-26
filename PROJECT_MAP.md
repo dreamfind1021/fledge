@@ -423,7 +423,7 @@ React UI                           → src/         Zustand store + Sidebar/TabB
 | `src/components/Tasks.css` 的 `.tasks-col-detail`（待辦抽屜卡片的底色、圓角、陰影變更） | `src/components/Memory.css` 的 `.mem-detail`——記憶右欄卡片刻意同值、測試不跨檔比對（spec §3.7），要人工同步；`src/components/Memory.style.test.ts` 的卡片值斷言跟著改 |
 | `src/components/Sidebar.css` 的 `.sidebar` `margin`、`src/components/Workspace.css` 的 `.ws-main` `padding-left`（第一批的 5px 縫變更） | `src/components/Dashboard.css` 的 `.dash-kpi`／`.dash-row`（`gap`、`margin-bottom`）與 `.dash-table`（`border-spacing`）——觀測面板卡片之間、專案表列與列之間的縫刻意同值（spec §4.7），測試不斷言，要人工同步 |
 | `sidecar/.../dispatch/view.py` 的回應欄位、`routes/dispatch.py` 的端點 | `src/lib/dispatchApi.ts`（型別與 `isUsableState`）、`src/store/useDispatchStore.ts`、`src/components/Dispatch.tsx`、`test_dispatch_routes.py`（同時比對前端用的樣本 `src/lib/__fixtures__/dispatch-states.json`，形狀變了要重產） |
-| `src/components/Terminal.tsx` 的調度重畫與改大小 | `sidecar/.../routes/dispatch.py` 的 `redraw`、`sidecar/.../pty_bridge.py` 的大小版本（`setwinsize` 的 `if_version`）、`src/lib/terminalRegistry.ts` 的 `redraw` |
+| `src/components/Terminal.tsx` 的調度重畫與改大小 | `sidecar/.../routes/dispatch.py` 的 `redraw`、`sidecar/.../pty_bridge.py` 的大小版本（`setwinsize` 的 `if_version`；改不了拋 `ResizeFailed`，兩個端點回 503 `resize_failed`）、`src/lib/terminalRegistry.ts` 的 `redraw` |
 | `sidecar/.../dispatch/registry.py`（介面變更） | `routes/dispatch.py`、`routes/sessions.py`、`routes/config.py`（`PUT /api/config/dispatcher-project`）、`app.py`、`test_dispatch_registry.py` |
 | `src/locales/*/dispatch.json`（key 增刪） | 另一語言同步（`dispatch-parity.test.ts` 會擋）、`Dispatch.tsx`／`Sidebar.tsx`／`TabBar.tsx`／`Workspace.tsx`／`App.tsx` 的引用 |
 | `src/store/useAppStore.ts` 的 `isPanelKind`（純前端分頁的判斷） | `closeTab`／`restartTab`／`markAllTabsEnded` 三處共用；新增面板種類要加進來 |

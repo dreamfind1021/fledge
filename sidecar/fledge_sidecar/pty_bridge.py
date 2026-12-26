@@ -234,6 +234,10 @@ class _TrackedPty(PtyProcess):
             os.close(fd)
 
 
+class ResizeFailed(Exception):
+    """調度分頁的終端機大小改不了。"""
+
+
 class _TrackedControl:
     """調度 session 的回收、讀寫與關閉都由這裡統一管。在開子程序之前就建好。
 
@@ -348,14 +352,17 @@ class _TrackedControl:
             logger.debug("close terminal of %s failed: %s", self.pty.pid, e)
 
     def resize(self, rows: int, cols: int, if_version: int | None) -> int:
-        """改大小，回目前的版本。有給 `if_version` 就只在版本沒變時才改；已關或正在關閉就略過。
+        """改大小，回目前的版本。有給 `if_version` 就只在版本沒變時才改；已關或正在關閉就略過，
+        底層改不了才拋 `ResizeFailed`：當成成功的話，呼叫的人不會再試。
 
         比版本、不比大小：較新的那次可能剛好改成同樣的大小。比完到改完在同一把鎖內，中間才插不進較新的。"""
         with self.using_fd() as fd, self._size_lock:
             if fd is not None and if_version in (None, self._size_version):
-                with contextlib.suppress(OSError, ValueError):
+                try:
                     self.pty.setwinsize(rows, cols)
-                    self._size_version += 1
+                except (OSError, ValueError) as e:
+                    raise ResizeFailed(str(e)) from e
+                self._size_version += 1
             return self._size_version
 
     # --- 讀寫 ---
@@ -741,7 +748,8 @@ class PtyBridge:
         return session._io.read(size, poll_timeout)
 
     def setwinsize(self, session_id: str, rows: int, cols: int, *, if_version: int | None = None) -> int | None:
-        """tracked 回大小的版本，`if_version` 也只對它有用（見 `_TrackedControl.resize`）；其他一律回 None。"""
+        """tracked 回大小的版本，`if_version` 也只對它有用，改不了會拋 `ResizeFailed`（見 `_TrackedControl.resize`）；
+        其他一律回 None、不拋錯。"""
         session = self._get(session_id)
         if session is None:
             return

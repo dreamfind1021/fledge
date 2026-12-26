@@ -151,6 +151,7 @@ class _Reading:
         self._known = known
         self._runs = {run.run_id: run for run in known.runs}
         self._projects = _Projects(config) if config is not None else None
+        self._run_ids: dict[RequestKey, str] = {}
 
     @cached_property
     def _dispatcher_identities(self) -> frozenset[tuple[int, int] | None]:
@@ -158,6 +159,13 @@ class _Reading:
         return self._known.dispatcher_identities | {_folder_identity(self._config.dispatcher_project)}
 
     def _run_id_of(self, key: RequestKey) -> str:
+        """這一次回應裡，同一筆請求只決定一次：途中剛好開好的話，登記表會換新的編號，
+        卡片外層、前言與指紋就會各說各的。"""
+        if key not in self._run_ids:
+            self._run_ids[key] = self._pick_run_id(key)
+        return self._run_ids[key]
+
+    def _pick_run_id(self, key: RequestKey) -> str:
         kind, run_id, request_id = key
         if kind == "proposal":
             return run_id
@@ -252,9 +260,11 @@ class _Reading:
         # 只略過手上查得到紀錄的：剛剛才開好的還不在這份紀錄裡，略過的話這次就兩邊都沒有它
         stamps = {i: stamp for i, stamp in registry.settled(kind, run_id).items() if i in handled}
         listing = files.list_requests(
-            "inbox" if kind == "inbox" else "proposals", run_id or None, settled=stamps)
+            "inbox" if kind == "inbox" else "proposals", run_id or None, settled=stamps, watched=handled)
         if kind == "inbox":
             registry.note_inbox(listing.names)          # 要在問 `is_new_inbox` 之前
+        if listing.names is not None:
+            registry.forget_unlisted(kind, run_id, listing.names)
 
         found: list[LoadedLaunch] = []
         for raw in listing.files:
@@ -270,24 +280,25 @@ class _Reading:
         for request_id in handled:
             loaded = self._recorded((kind, run_id, request_id), stamps.get(request_id))
             is_lost = loaded.blocked is not None
-            has_file = listing.names is None or request_id in listing.names   # None＝看不出來，當成還在
+            has_file = listing.seen is None or request_id in listing.seen     # None＝資料夾讀不到，當成還在
             # 失聯的占著名額直到重啟，檔案刪了也要列，不然看不出名額被誰占著。開好的：提案跟著檔案走，
             # inbox 不再列出
             if is_lost or (kind == "proposal" and has_file):
                 found.append(loaded)
-        found.sort(key=lambda item: (-(item.stamp[3] if item.stamp else 0), item.key[2]))
+        found.sort(key=lambda item: files.newest_first(item.stamp[3] if item.stamp else 0, item.key[2]))
         return {"status": listing.status, "truncated": listing.truncated, "skipped": listing.skipped,
                 "items": [self._card(loaded) for loaded in found]}
 
     def _card(self, loaded: LoadedLaunch) -> dict[str, Any]:
         kind, _, request_id = loaded.key
         outcome = self._known.outcomes.get(loaded.key)
+        mtime_ns = loaded.stamp[3] if loaded.stamp else None
         return {
             "kind": kind, "run_id": self._run_id_of(loaded.key), "id": request_id, "title": loaded.title,
-            "mtime": loaded.stamp[3] / 1e9 if loaded.stamp and loaded.stamp[3] else None,
+            "mtime": mtime_ns / 1e9 if mtime_ns else None,
             "state": "created" if outcome is not None and outcome.outcome == "created" else "pending",
             "blocked": loaded.blocked,
-            "maybe_processed": kind == "inbox" and not registry.is_new_inbox(request_id),
+            "maybe_processed": kind == "inbox" and not registry.is_new_inbox(request_id, mtime_ns),
             "fingerprint": loaded.fingerprint,
             "snapshot": None if loaded.snapshot is None else {
                 name: getattr(loaded.snapshot, name) for name in _SNAPSHOT_SHOWN},
