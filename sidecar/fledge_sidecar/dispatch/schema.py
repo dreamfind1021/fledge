@@ -27,8 +27,13 @@ _INVISIBLE_RANGES = (
 )
 # 組成表情符號要用的兩個，單獨看也是看不見的字，只在表情裡放行
 _JOINER, _COLOR_STYLE = "\u200d", "\ufe0f"
-# 類別不是符號、但有彩色樣式的那幾個
-_EMOJI_BY_NAME = frozenset("\u2139\u203c\u2049\u3030\u303d")
+# 前後可以有上面兩個字的：一般符號與表情所在的區塊，含留給以後新表情的位置。寫死範圍、不問字元類別：
+# 不同 Python 版本的 Unicode 資料不同，同一份請求會一版合格、一版被擋
+_EMOJI_RANGES = (
+    (0x00A9, 0x00A9), (0x00AE, 0x00AE), (0x203C, 0x203C), (0x2049, 0x2049), (0x2122, 0x2122),
+    (0x2139, 0x2139), (0x2190, 0x27BF), (0x2900, 0x297F), (0x2B00, 0x2BFF), (0x3030, 0x3030),
+    (0x303D, 0x303D), (0x3297, 0x3297), (0x3299, 0x3299), (0x1F000, 0x1FAFF), (0x1FC00, 0x1FFFD),
+)
 _BRAILLE_BLANK = "\u2800"          # 類別是符號，畫面上卻是空白
 _SHOWN = re.compile(rf"[^\s{_JOINER}{_COLOR_STYLE}{_BRAILLE_BLANK}]")
 _LINE_BREAKS = frozenset("\n\r\u2028\u2029")
@@ -58,11 +63,7 @@ def _is_banned(char: str) -> bool:
 
 
 def _is_emoji_base(char: str) -> bool:
-    if char in _EMOJI_BY_NAME:
-        return True
-    # Cn（尚未指定）也算：舊版 Python 不認得的新表情。它包含一些看不見的碼位，要排除
-    return (not char.isascii() and char != _BRAILLE_BLANK
-            and unicodedata.category(char) in {"So", "Sk", "Sm", "Cn"} and not _is_banned(char))
+    return any(first <= ord(char) <= last for first, last in _EMOJI_RANGES)
 
 
 def _is_emoji_joiner(text: str, index: int) -> bool:
@@ -84,6 +85,10 @@ def _is_banned_at(text: str, index: int) -> bool:
     return _is_banned(text[index]) and not _is_emoji_joiner(text, index)
 
 
+def has_banned(text: str) -> bool:
+    return any(_is_banned_at(text, index) for index in range(len(text)))
+
+
 def _without_banned(text: str) -> str:
     return "".join(char for index, char in enumerate(text) if not _is_banned_at(text, index))
 
@@ -97,7 +102,7 @@ def line_problem(value: object, max_len: int) -> str | None:
     # 換行本身也是控制字元，要先判，回報才分得出來
     if any(char in _LINE_BREAKS for char in value):
         return "multiline"
-    if any(_is_banned_at(value, index) for index in range(len(value))):
+    if has_banned(value):
         return "control"
     # 標題會進工作分頁的名稱：開頭像指令、或含檔案引用與指令語法的一律不收
     if "@" in value or "`" in value or value.lstrip().startswith(("/", "!", "#")):

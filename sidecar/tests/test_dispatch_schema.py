@@ -1,4 +1,5 @@
 """調度請求的文字規則與解析：輸入由別的程式寫，任何內容都只能得到判別碼，不能拋例外。"""
+import hashlib
 import json
 import random
 import unicodedata
@@ -180,6 +181,30 @@ def test_emoji_is_allowed(name, text):
     assert _parse(_data(brief=text)).problem is None
     assert _parse(_data(brief=text)).brief == text
     assert schema.display_text(text, 80) == text
+
+
+def test_character_rules_do_not_depend_on_the_python_version():
+    """發行版是 3.12、開發用 3.14，內建的 Unicode 資料不同。每個字元的判定都要一樣，所以寫死結果，兩版都跑。
+
+    改了規則或換了 Python 版本才會不同：確認差在哪些字，再更新這裡。"""
+    def result(rule) -> str:
+        return hashlib.sha256(bytes(rule(chr(code)) for code in range(0x110000))).hexdigest()[:16]
+    assert {"banned": result(schema._is_banned), "emoji": result(schema._is_emoji_base),
+            "shown": result(lambda char: not schema._is_blank(char))} == {
+        "banned": "372de32c92a9ad31", "emoji": "29dfa4628b7fd8fa", "shown": "d77ff116c4a5f935"}
+
+
+@pytest.mark.parametrize("text", ["\U0002EBF0\ufe0f", "\U0002EBF0\u200d\U0002EBF1", "\u1c89\ufe0f", "字\ufe0f"],
+                         ids=["new-han-vs16", "new-han-zwj", "new-cyrillic-vs16", "han-vs16"])
+def test_letters_new_to_python_are_not_emoji(text):
+    assert schema.line_problem(text, 80) == "control"
+    assert _parse(_data(brief=text)).problem == "brief_has_control"
+
+
+@pytest.mark.parametrize("text", ["\u2192\ufe0f", "\u2265\ufe0f", "\u2713\ufe0f", "\u2605\ufe0f", "\u2611\ufe0f"],
+                         ids=["arrow", "math", "check", "star", "ballot"])
+def test_ordinary_symbols_may_carry_the_color_style(text):
+    assert schema.line_problem(text, 80) is None
 
 
 # 後兩個緊鄰看不見的那幾段，但畫面上看得見：Apple 標誌、替代字元

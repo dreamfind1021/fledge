@@ -15,6 +15,7 @@ import os
 import signal
 import threading
 import time
+import unicodedata
 import weakref
 from dataclasses import asdict
 from pathlib import Path
@@ -887,6 +888,62 @@ def test_blocked_reasons(rig, monkeypatch, mutate, code):
     assert loaded.fingerprint == card["fingerprint"]
 
 
+HIDDEN = {"right-to-left": "safe\u202egnp.exe", "newline": "a\nb", "zero-width": "a\u200bb",
+          "joiner-between-letters": "a\u200db", "tag": "a\U000e0041b"}
+VISIBLE = {"chinese": "專案 資料夾", "emoji": "\U0001f468\u200d\U0001f469\u200d\U0001f467 家", "heart": "\u2764\ufe0f"}
+
+
+def _with_name(rig: Rig, field: str, name: str) -> str:
+    """把 `name` 放進指定的欄位，回提案要寫的專案。"""
+    if field == "project":
+        (rig.root / name).mkdir()
+        return rig.path(name)
+    account = name if field == "account" else "work"
+    config_dir = str(rig.tmp / (name if field == "config_dir" else "claude-work"))
+    rig.save_config(accounts={account: {"config_dir": config_dir, "label": ""}},
+                    roots=[{"path": str(rig.root), "default_account": account}])
+    return rig.path("app-a")
+
+
+@pytest.mark.parametrize("field", ["project", "account", "config_dir"])
+@pytest.mark.parametrize("name", HIDDEN)
+def test_invisible_characters_in_paths_and_account_are_blocked(rig, field, name):
+    """卡片上看到的路徑或帳號，順序或內容會跟實際的不一樣。"""
+    run = rig.open_run()
+    rig.write("p1", run.run_id, project=_with_name(rig, field, HIDDEN[name]))
+    card = rig.proposals(run.run_id)["p1"]
+    assert (card["blocked"], card["snapshot"]) == ("path_unsupported", None)
+    assert view.load_launch("proposal", run.run_id, "p1", ZH).blocked == "path_unsupported"
+
+
+@pytest.mark.parametrize("field", ["project", "account", "config_dir"])
+@pytest.mark.parametrize("name", VISIBLE)
+def test_ordinary_names_in_paths_and_account_still_work(rig, field, name):
+    run = rig.open_run()
+    rig.write("p1", run.run_id, project=_with_name(rig, field, VISIBLE[name]))
+    card = rig.proposals(run.run_id)["p1"]
+    assert card["blocked"] is None
+    shown = {"project": "project_path"}.get(field, field)
+    assert unicodedata.normalize("NFC", card["snapshot"][shown]).endswith(VISIBLE[name])
+
+
+def test_invisible_characters_in_the_dispatch_folder_are_blocked(rig, monkeypatch):
+    """調度資料夾的位置會寫進總調度的前言。"""
+    rig.dispatch = rig.tmp / "dis\u202epatch"
+    rig.dispatch.mkdir()
+    monkeypatch.setenv("FLEDGE_DISPATCH_DIR", str(rig.dispatch))
+    rig.write("x1")
+    assert rig.inbox()["x1"]["blocked"] == "path_unsupported"
+
+
+def test_folder_others_can_write_shows_nothing_to_agree_to(rig):
+    rig.write("i1")
+    rig.folder().chmod(0o777)
+    state = rig.state()["inbox"]
+    assert (state["status"], state["items"]) == ("unreadable", [])
+    assert view.load_launch("inbox", "", "i1", ZH).blocked == "unreadable"
+
+
 def test_two_rows_with_the_same_account_are_fine(rig):
     run = rig.open_run()
     _two_rows(rig, "work")
@@ -946,7 +1003,7 @@ def test_lone_surrogate_never_breaks_state(rig):
     rig.write("good", run.run_id)                         # 設定檔裡的帳號代號也可能帶著
     rig.save_config(accounts={bad: rig.config["accounts"]["work"]},
                     roots=[{"path": str(rig.root), "default_account": bad}])
-    assert rig.proposals(run.run_id)["good"]["snapshot"]["account"] == bad
+    assert rig.proposals(run.run_id)["good"]["blocked"] == "path_unsupported"
 
 
 @pytest.mark.parametrize("has_override", [False, True], ids=["plain", "override"])

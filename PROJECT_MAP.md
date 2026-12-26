@@ -52,7 +52,7 @@ React UI                           → src/         Zustand store + Sidebar/TabB
 | `routes/pi.py` | Pi 鈕問路：`POST /api/pi/route`（回 `{route:"normal"}` 或 `{route:"vault", session_id, workspace}`；用 `def`＝在 threadpool 跑狀態指令；只接 `RouteError`，其他例外一律 500、不當成普通 Pi）、`POST /api/pi/workspace-suggestion`（設定對話框預填）、`GET /api/pi/panel-paths`（讀 `WorkstationPanel` 的 `Info.plist` 帶入三個路徑，找不到 404 `panel_not_found`）；`JUDGE_ERROR_STATUS` 是判別碼→HTTP 狀態表，`routes/sessions.py` 開分頁的守門共用 | `router`, `JUDGE_ERROR_STATUS`, `judge_error_response()` |
 | `routes/dispatch.py` | 調度面板端點：`GET /api/dispatch/state?lang=`（前一個還沒做完就回 503 `busy`）、`POST /api/dispatch/runs/{run_id}/end`（撤銷角色後於背景關程序）、`POST /api/dispatch/sessions/{session_id}/redraw`；這些端點自己產生的回應（含參數錯誤）都帶 `boot_id`，認證失敗與框架產生的錯誤沒有；錯誤只回英文判別碼 | — |
 | `dispatch/limits.py` | 調度的請求與名額上限（重畫的大小上限在 `routes/dispatch.py`，前端請求的時限在 `lib/dispatchApi.ts`） | `MAX_PER_RUN`, `MAX_TOTAL` 等 |
-| `dispatch/files.py` | 調度資料夾（`inbox/`、`runs/<run_id>/proposals/`）的開啟與讀取：逐層 `O_NOFOLLOW`、只讀一般檔案、有大小上限；唯一的寫入是建 run 資料夾 | `dispatch_root()`, `list_requests()`, `read_request()`, `create_run_dir()` |
+| `dispatch/files.py` | 調度資料夾（`inbox/`、`runs/<run_id>/proposals/`）的開啟與讀取：逐層 `O_NOFOLLOW`、每一層都要是自己的且別人寫不進去、只讀一般檔案、有大小上限；唯一的寫入是建 run 資料夾（0o700） | `dispatch_root()`, `list_requests()`, `read_request()`, `create_run_dir()` |
 | `dispatch/schema.py` | 請求檔的文字規則與解析；不拋例外，問題用判別碼回報 | `parse_request()` |
 | `dispatch/compose.py` | 啟動快照、開工前言（中英）、指紋；純函式 | `LaunchSnapshot`, `fingerprint()`, `content_digest()` |
 | `dispatch/registry.py` | 記憶體登記表：同一筆請求只開一次、名額、撤銷與建立程序的先後（鎖序：登記表 → 建立閘門 → `Session` → `PtyBridge`） | `registry`, `DispatchRegistry` |

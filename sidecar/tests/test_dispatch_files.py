@@ -344,6 +344,76 @@ def test_create_run_dir_makes_the_whole_path(root):
     assert _listing().status == "ok"
 
 
+LEVELS = {"root": "", "runs": "runs", "run": "runs/r1", "proposals": "runs/r1/proposals"}
+
+
+@pytest.mark.parametrize("umask", [0o000, 0o022], ids=["umask-0", "umask-022"])
+def test_created_folders_are_private(root, umask):
+    old = os.umask(umask)
+    try:
+        files.create_run_dir("r1")
+    finally:
+        os.umask(old)
+    assert {name: oct((root / path).stat().st_mode & 0o777) for name, path in LEVELS.items()} == dict.fromkeys(LEVELS, "0o700")
+    assert _listing().status == "ok"
+
+
+@pytest.mark.parametrize("mode", [0o720, 0o702], ids=["group", "others"])
+@pytest.mark.parametrize("level", [*LEVELS, "inbox"])
+def test_folder_others_can_write_is_unreadable(root, level, mode):
+    """別人寫得進去，裡面的請求就不一定是自己這邊寫的。"""
+    folder = _inbox(root) if level == "inbox" else _proposals(root)
+    where, run_id = ("inbox", None) if level == "inbox" else ("proposals", "r1")
+    _put(folder, "p1.json")
+    (folder if level == "inbox" else root / LEVELS[level]).chmod(mode)
+    listing = files.list_requests(where, run_id)
+    assert (listing.status, listing.files, listing.names) == ("unreadable", [], None)
+    assert files.read_request(where, "p1", run_id).status == "unreadable"
+
+
+@pytest.mark.parametrize("level", LEVELS)
+def test_folder_of_someone_else_is_unreadable(root, level, monkeypatch):
+    _put(_proposals(root), "p1.json")
+    target = (root / LEVELS[level]).stat().st_ino
+    real = os.fstat
+
+    def fstat(fd):
+        st = real(fd)
+        return os.stat_result([*st[:4], st.st_uid + 1, *st[5:10]]) if st.st_ino == target else st
+
+    monkeypatch.setattr(files.os, "fstat", fstat)
+    assert _listing().status == "unreadable"
+    assert files.read_request("proposals", "p1", "r1").status == "unreadable"
+
+
+def test_refused_folder_is_closed_again(root):
+    """每次輪詢都會再試一次：沒關的話，開著的資料夾會一直累積到開不了任何東西。"""
+    _put(_inbox(root), "p1.json")
+    (root / "inbox").chmod(0o777)
+    before = len(os.listdir("/dev/fd"))
+    for _ in range(50):
+        assert files.list_requests("inbox").status == "unreadable"
+    assert len(os.listdir("/dev/fd")) <= before + 5
+
+
+def test_folder_others_can_only_read_is_accepted(root):
+    """inbox 多半由別的程式建，常見的權限是 755。"""
+    _put(_inbox(root), "p1.json")
+    for folder in (root, root / "inbox"):
+        folder.chmod(0o755)
+    assert [f.status for f in files.list_requests("inbox").files] == ["ok"]
+
+
+@pytest.mark.parametrize("level", ["root", "runs"])
+def test_nothing_is_created_inside_a_folder_others_can_write(root, level):
+    (root / "runs").mkdir(parents=True)
+    (root / LEVELS[level]).chmod(0o777)
+    with pytest.raises(OSError) as caught:
+        files.create_run_dir("r1")
+    assert not isinstance(caught.value, FileExistsError)
+    assert os.listdir(root / "runs") == []
+
+
 def test_create_run_dir_does_not_create_parents(tmp_path, monkeypatch):
     monkeypatch.setenv("FLEDGE_DISPATCH_DIR", str(tmp_path / "missing" / "dispatch"))
     with pytest.raises(FileNotFoundError):

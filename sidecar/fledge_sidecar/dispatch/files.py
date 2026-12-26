@@ -5,7 +5,7 @@
 
 這個資料夾由別的程式寫入，內容與目錄項目都不可信（比照 `tasks/scanner.py`）：`<root>` 的
 上層照常解析，`<root>` 本身以下每一層都用 `O_DIRECTORY|O_NOFOLLOW` 加 `dir_fd` 逐層開啟，
-只讀一般檔案、有大小上限。
+而且要是自己的、別人寫不進去；只讀一般檔案、有大小上限。
 
 本模組唯一的寫入是建資料夾，**不刪除、不搬移任何東西**。
 """
@@ -32,6 +32,7 @@ _SUFFIX = ".json"
 Where = Literal["inbox", "proposals"]
 FileStamp = tuple[int, int, int, int]    # (st_dev, st_ino, size, mtime_ns)
 _NO_STAMP: FileStamp = (0, 0, 0, 0)      # 連 stat 都失敗時用
+_PRIVATE = 0o700                         # 交接內容只有自己讀得到
 
 
 @dataclass(frozen=True)
@@ -68,7 +69,18 @@ def new_id(prefix: str = "", length: int = 12) -> str:
 
 
 def _open_dir(name: str | Path, dir_fd: int | None = None) -> int:
-    return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    """開一層資料夾。不是自己的、或別人寫得進去的就拋 PermissionError：裡面的東西可能不是自己這邊寫的。
+
+    只看開到的那一個，不看路徑：看完再開的話，中間可以被換掉。"""
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    try:
+        st = os.fstat(fd)
+        if st.st_uid != os.geteuid() or st.st_mode & (stat_module.S_IWGRP | stat_module.S_IWOTH):
+            raise PermissionError("dispatch folder is not private to this user")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 @contextmanager
@@ -246,7 +258,7 @@ def read_request(where: Where, request_id: str, run_id: str | None = None) -> Ra
 def _open_or_make(name: str, dir_fd: int) -> int:
     """建一層（已存在就沿用）再開。已存在的是 symlink 時由 `O_NOFOLLOW` 擋下。"""
     try:
-        os.mkdir(name, dir_fd=dir_fd)
+        os.mkdir(name, _PRIVATE, dir_fd=dir_fd)
     except FileExistsError:
         pass
     return _open_dir(name, dir_fd)
@@ -265,7 +277,7 @@ def create_run_dir(run_id: str) -> Path:
         raise ValueError("invalid run_id")
     root = dispatch_root()
     try:
-        os.mkdir(root)
+        os.mkdir(root, _PRIVATE)
     except FileExistsError:
         pass
 
@@ -274,9 +286,9 @@ def create_run_dir(run_id: str) -> Path:
     try:
         fds.append(_open_dir(root))
         fds.append(_open_or_make("runs", fds[-1]))
-        os.mkdir(run_id, dir_fd=fds[-1])            # 不容許已存在
+        os.mkdir(run_id, _PRIVATE, dir_fd=fds[-1])  # 不容許已存在
         fds.append(_open_dir(run_id, fds[-1]))
-        os.mkdir("proposals", dir_fd=fds[-1])
+        os.mkdir("proposals", _PRIVATE, dir_fd=fds[-1])
         fds.append(_open_dir("proposals", fds[-1]))
         made = _identity(fds[-1])
     finally:

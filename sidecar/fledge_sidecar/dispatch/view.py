@@ -21,7 +21,7 @@ from fledge_sidecar.dispatch.compose import (
 )
 from fledge_sidecar.dispatch.files import FileStamp, RawFile
 from fledge_sidecar.dispatch.registry import RegistryView, RequestKey, RequestKind, RunRecord, registry
-from fledge_sidecar.dispatch.schema import Request, parse_request
+from fledge_sidecar.dispatch.schema import Request, has_banned, parse_request
 from fledge_sidecar.paths import dir_identity, probe_dir
 from fledge_sidecar.project_scanner import scan_all
 
@@ -220,10 +220,14 @@ class _Reading:
                                        dispatcher_name=self._runs[run_id].snapshot.session_name)
         else:
             role, ws = "dispatcher", None
-            preamble = dispatcher_preamble(
-                self._lang, run_id=run_id, run_dir=str(files.dispatch_root() / "runs" / run_id),
-                has_brief=bool(brief))
+            run_dir = str(files.dispatch_root() / "runs" / run_id)
+            if has_banned(run_dir):
+                return "path_unsupported"
+            preamble = dispatcher_preamble(self._lang, run_id=run_id, run_dir=run_dir, has_brief=bool(brief))
         if "@" in preamble:          # 會被當成檔案引用；路徑又不能替換，換掉就指到別的地方
+            return "path_unsupported"
+        # 看不見的字或改變文字方向的字：卡片上看到的路徑、帳號會跟實際用的不一樣
+        if any(map(has_banned, (project.path, project.account, project.config_dir))):
             return "path_unsupported"
         return LaunchSnapshot(
             role=role, run_id=run_id, ws=ws, project_path=project.path,
