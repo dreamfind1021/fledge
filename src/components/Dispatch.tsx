@@ -4,6 +4,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import type { DispatchState, LaunchItem, ReadStatus, RunView } from "../lib/dispatchApi";
 import { readDispatcherProject } from "../lib/appConfigGuard";
+import { useListMoves } from "../lib/dispatchLaunch";
 import { useAppStore } from "../store/useAppStore";
 import { MAX_OPERABLE_AGE_MS, READ_FAILED_AFTER, useDispatchStore } from "../store/useDispatchStore";
 import { InboxCards, NewDispatcherButton, ProposalCards } from "./DispatchLaunch";
@@ -83,6 +84,8 @@ function Runs({ data }: { data: DispatchState }) {
   const runs = [...data.runs].sort((a, b) => Number(isEnded(a, localEnded)) - Number(isEnded(b, localEnded)));
   const selected = runs.find((r) => r.run_id === selectedId) ?? runs[0];
   const shownId = selected?.run_id;
+
+  useListMoves(shownId ?? "", [...data.inbox.items, ...(selected?.proposals.items ?? [])]);
 
   // 沒點過時顯示的那一個也記下來，之後排序變了才不會自己跳走
   useEffect(() => {

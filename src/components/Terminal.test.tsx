@@ -9,6 +9,9 @@ import { getTerminal } from "../lib/terminalRegistry";
 import { MAX_RECONNECT_ATTEMPTS } from "../lib/wsReconnect";
 import { useAppStore, type Tab } from "../store/useAppStore";
 import { useDispatchStore } from "../store/useDispatchStore";
+import { pasteAs } from "../testing/xtermPaste";
+import en from "../locales/en/dispatch.json";
+import { Dispatch } from "./Dispatch";
 import { Terminal } from "./Terminal";
 
 // 字級（票 50，spec docs/superpowers/specs/2026-11-02-terminal-font-zoom-design.md §4.2）的行為測試。
@@ -60,7 +63,10 @@ vi.mock("@xterm/xterm", () => ({
     }
     registerLinkProvider(...a: unknown[]) { return h.links(...a); }
     onData(cb: (data: string) => void) { h.input = cb; return { dispose() {} }; }
+    isBracketed = false;
+    paste(text: string) { h.input!(pasteAs(text, this.isBracketed)); }
     write(data: string | Uint8Array, cb?: () => void) {
+      if (typeof data === "string" && data.includes("\x1b[?2004h")) this.isBracketed = true;
       h.events.push(`write ${JSON.stringify(typeof data === "string" ? data : new TextDecoder().decode(data))}`);
       if (h.heldWrites && cb) h.heldWrites.push(cb);
       else cb?.();
@@ -581,14 +587,21 @@ describe("調度分頁", () => {
 
   it.each([["boot_changed", true], ["resize_failed", false]])("重畫收到 %s：面板上那次啟動的內容作廢 → %s", async (code, isGone) => {
     // 自己的啟動編號：確認不在的會一直記著，不能影響別的測試
-    useDispatchStore.setState((s) => ({ data: { ...s.data!, boot_id: `boot-${code}` },
+    const data: DispatchState = {
+      enabled: true, boot_id: `boot-${code}`, config_readable: true, limits: { per_run: 3, total: 6 }, total_active: 0,
+      inbox: { status: "absent", truncated: false, skipped: 0, items: [] }, runs: [] };
+    useDispatchStore.setState((s) => ({ data,
       sent: { port: 1, link: s.link, seq: 1, lang: "en", wall: Date.now(), mono: performance.now() } }));
     respond = (path) => (path.endsWith("redraw")
       ? { ok: false, status: 409, json: async () => ({ boot_id: "b2", error: code }) } as unknown as Response : reply(200));
     await mount(true);
+    const panel = render(<Dispatch isActive />);
+    const says = () => panel.getByTestId("dispatch-panel").textContent;
+    expect(says()).not.toContain(en.loading);
     await open();
     await settle();
     expect(useDispatchStore.getState().data === null).toBe(isGone);
+    expect(says()!.includes(en.loading)).toBe(isGone);      // 面板上那次啟動的東西都收掉了
   });
 
   it("redraw 進行中視窗改變大小：最後送出的是最新的大小", async () => {
@@ -811,12 +824,12 @@ describe("調度分頁", () => {
     await settle();
     expect(posts().filter((e) => e.includes("/redraw"))).toEqual([]);
     await open();
+    getTerminal("t1")!.paste("a\r\nb");                 // 一連上就貼
     await settle();
-    h.input!("a\r\nb");
     const redraws = () => posts().filter((e) => e.includes("/redraw"));
     expect(redraws()).toEqual(isRedrawn ? [redrawPost(40, 120)] : []);
     expect(h.events[0]).toBe(OPEN_PASTE_MODE);
-    expect(typed()).toEqual(["a\r\nb"]);
+    expect(typed()).toEqual(["\x1b[200~a\rb\x1b[201~"]);
     await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
     await refocus();
     expect(redraws()).toHaveLength(isRedrawn ? 1 : 0);

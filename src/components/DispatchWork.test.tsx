@@ -237,17 +237,16 @@ describe("關閉工作", () => {
       ["200 但內容讀不懂", () => reply(200, null)],
       ["200 但關的是別個", () => closedOne("s9")],
       ["伺服器出錯", () => reply(500, {})],
-    ])("%s：先說正在確認，讀到它還在才說不確定、重畫一次", async (_name, answer) => {
+    ])("%s：先說正在確認；送出 10 秒之後的狀態仍說它還在，才說不確定、重畫一次、可以再試", async (_name, answer) => {
       await open(state({ workers: [worker(1), worker(2)] }));
       onDelete = answer;
-      onState = () => reply(503, { boot_id: "b1", error: "busy" });
       await close();
-      await wait(4000);
+      await wait(9900);                               // 一直讀得到，也一直說它還在：可能只是還在關
       expect(row().textContent).toContain(en.work.checking);
-      expect(button(en.work.close)).toBeNull();
+      expect(names()).toEqual([en.work.goto]);
+      await act(async () => { expect([attachWorker("s1"), closeFromList("s1")]).toEqual([false, false]); });
       expect(redraws).toEqual([]);
-      onState = null;
-      await wait(2000);
+      await wait(2200);
       expect(row().textContent).toContain(en.work.unsure);
       expect(redraws).toEqual(["t1"]);
       expect(names()).toEqual([en.work.goto, en.work.close]);
@@ -268,10 +267,28 @@ describe("關閉工作", () => {
         expect(row().textContent).toContain(en.work.checking);
         expect(redraws).toEqual([]);
         onState = null;
-        await wait(4000);
+        await wait(12_000);
         expect(row().textContent).toContain(en.work.unsure);
         expect(redraws).toEqual(["t1"]);
       });
+
+    it("等夠久之後讀到的那一份在路上太久、已經不能操作：不算數，等下一份", async () => {
+      await open(state({ workers: [worker(1), worker(2)] }));
+      onDelete = () => Promise.reject(new TypeError("x"));
+      onState = () => reply(503, { boot_id: "b1", error: "busy" });
+      await close();
+      await wait(12_000);
+      onState = () => new Promise((r) => { setTimeout(() => r(reply(200, current)), 8000); });
+      await wait(2000);
+      onState = () => new Promise(() => {});
+      await wait(8000);
+      expect(row().textContent).toContain(en.work.checking);
+      expect(redraws).toEqual([]);
+      onState = null;
+      await wait(14_000);
+      expect(row().textContent).toContain(en.work.unsure);
+      expect(redraws).toEqual(["t1"]);
+    });
 
     it("沒收到回應，但其實關掉了：那一列消失，不重畫", async () => {
       onDelete = () => Promise.reject(new TypeError("x"));
@@ -295,6 +312,17 @@ describe("關閉工作", () => {
       expect(row().textContent).toContain(en.work.checking);
       expect(redraws).toEqual([]);
     });
+  });
+
+  it("已經確認關掉，關掉之前送出的讀取才回來說它還在：不會又能掛上", async () => {
+    await open(state({ workers: [worker(1), worker(2)] }));
+    let early!: (r: Response) => void;
+    onState = () => new Promise((r) => { early = r; });
+    await wait(2000);
+    await close();
+    onState = () => new Promise(() => {});
+    await act(async () => { early(reply(200, state({ workers: [worker(1), worker(2)] }))); });
+    await act(async () => { expect([attachWorker("s1"), closeFromList("s1")]).toEqual([false, false]); });
   });
 
   it("從分頁關：清單也知道正在關，不能又掛上去", async () => {

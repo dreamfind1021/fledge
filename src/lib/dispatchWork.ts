@@ -1,10 +1,14 @@
 // 已經在跑的總調度與工作：掛上分頁、關閉、確認關掉了沒。
 // 和分頁的 store 是循環匯入：模組頂層不能用到它。
 import { isDispatchMounted, useAppStore } from "../store/useAppStore";
-import { useDispatchStore, type Closing } from "../store/useDispatchStore";
+import { now, useDispatchStore, type Closing } from "../store/useDispatchStore";
 import { closeDispatchWorker, DispatchError, type RunView, type WorkerView } from "./dispatchApi";
 import { countReads, readAgain } from "./dispatchPoll";
 import { getTerminal } from "./terminalRegistry";
+
+/** 沒收到關閉的回應時，要等到這麼久之後才送出的狀態仍說它還在，才算沒關掉。更早的可能只是還在關：
+ *  背景服務關一個程式最久約 3.5 秒，自己再試也是這麼久。等的時候不能掛上，免得掛到正要結束的程式。 */
+const CLOSE_SETTLE_MS = 10_000;
 
 const findWorker = (sessionId: string): [RunView, WorkerView] | null => {
   for (const run of useDispatchStore.getState().data?.runs ?? []) {
@@ -35,7 +39,7 @@ function redraw(sessionId: string): void {
 export async function closeWorker(port: number, sessionId: string): Promise<void> {
   const { closings, data, link } = useDispatchStore.getState();
   if (isClosing(closings[sessionId])) return;
-  const mine: Closing = { bootId: data?.boot_id ?? null, phase: "sending", afterSeq: 0 };
+  const mine: Closing = { bootId: data?.boot_id ?? null, phase: "sending", afterSeq: 0, sentAt: now() };
   setClosing(sessionId, mine);
   let phase: Closing["phase"] = "closed";
   try {
@@ -44,9 +48,9 @@ export async function closeWorker(port: number, sessionId: string): Promise<void
     console.error(`關閉工作 ${sessionId} 失敗`, e);
     phase = e instanceof DispatchError && e.code === "still_running" ? "failed" : "unknown";
   }
-  const now = useDispatchStore.getState();
-  if (now.closings[sessionId] !== mine) return;      // 背景服務換過了
-  if (now.link !== link) phase = "unknown";          // 途中斷過線或換過 port：這個請求沒有帶啟動編號，不知道是誰答的
+  const latest = useDispatchStore.getState();
+  if (latest.closings[sessionId] !== mine) return;   // 背景服務換過了
+  if (latest.link !== link) phase = "unknown";          // 途中斷過線或換過 port：這個請求沒有帶啟動編號，不知道是誰答的
   setClosing(sessionId, { ...mine, phase, afterSeq: countReads() });
   if (phase === "failed") redraw(sessionId);
   readAgain();
@@ -54,12 +58,12 @@ export async function closeWorker(port: number, sessionId: string): Promise<void
 
 /** 讀到新狀態時，看要關的關掉了沒。 */
 export function settleClosings(): void {
-  const { closings, sent } = useDispatchStore.getState();
+  const { closings, sent, canAct } = useDispatchStore.getState();
   for (const [sessionId, closing] of Object.entries(closings)) {
     if (closing.phase === "sending" || sent === null || sent.seq <= closing.afterSeq) continue;
     if (findWorker(sessionId) === null || closing.phase === "closed") {
       setClosing(sessionId, null);
-    } else if (closing.phase === "unknown") {
+    } else if (closing.phase === "unknown" && canAct() && sent.mono - closing.sentAt.mono >= CLOSE_SETTLE_MS) {
       setClosing(sessionId, { ...closing, phase: "unsure" });
       redraw(sessionId);
     }

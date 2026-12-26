@@ -154,13 +154,27 @@ const isSessionId = (value: unknown): value is string => typeof value === "strin
 
 const READ_STATUSES: readonly unknown[] = ["ok", "absent", "unreadable"] satisfies ReadStatus[];
 
+const KINDS: readonly unknown[] = ["proposal", "inbox", "manual"] satisfies LaunchItem["kind"][];
+const isText = (value: unknown): value is string => typeof value === "string";
+const isTextOrNull = (value: unknown) => value === null || isText(value);
+
+/** 卡片上會用到的每一欄。少了的不能猜：`snapshot` 沒給和 null 是兩回事，照著畫會整個面板出錯。 */
+function isUsableItem(item: LaunchItem | null | undefined): item is LaunchItem {
+  const { snapshot, result } = item ?? {};
+  return KINDS.includes(item?.kind)
+    && [item?.run_id, item?.id, item?.title, item?.fingerprint, item?.state].every(isText)
+    && (item?.mtime === null || Number.isFinite(item?.mtime))
+    && isTextOrNull(item?.blocked)
+    && typeof item?.maybe_processed === "boolean"
+    && (snapshot === null || (isTextOrNull(snapshot?.ws)
+      && [snapshot?.project_path, snapshot?.account, snapshot?.config_dir, snapshot?.preamble, snapshot?.brief].every(isText)))
+    && (result === null || (isText(result?.outcome) && isTextOrNull(result?.code)));
+}
+
 function isUsableFolder(folder: RunView["proposals"] | undefined): boolean {
   return READ_STATUSES.includes(folder?.status)
     && Array.isArray(folder?.items)
-    && folder.items.every((i: LaunchItem | null) =>
-      typeof i?.state === "string"
-      && (i.blocked === null || typeof i.blocked === "string")
-      && typeof i.maybe_processed === "boolean");
+    && folder.items.every(isUsableItem);
 }
 
 /** 只檢查面板與側欄直接會讀、少了會出錯或算錯的欄位。不合的當成讀取失敗，上一次的內容照樣留著。
@@ -195,7 +209,9 @@ export async function endDispatchRun(
 }
 
 export async function fetchManualDraft(port: number, lang: DispatchLang): Promise<{ boot_id: string; item: LaunchItem }> {
-  return request(port, "GET", `/api/dispatch/manual-draft?lang=${lang}`);
+  const draft = await request<{ boot_id: string; item: LaunchItem } | null>(port, "GET", `/api/dispatch/manual-draft?lang=${lang}`);
+  if (!isText(draft?.boot_id) || !isUsableItem(draft?.item) || draft?.item.kind !== "manual") throw new DispatchError(null, 200);
+  return draft;
 }
 
 export async function postLaunch(

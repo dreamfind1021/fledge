@@ -119,6 +119,12 @@ describe("Dispatch.css 的規矩", () => {
     expect(css).not.toMatch(/\.dispatch-card(-body)? \{[^}]*(max-height|overflow: auto)/);
   });
 
+  it("名稱與路徑裡的連續空白看得出來，不會和只差空白的另一個一樣", () => {
+    for (const selector of [".dispatch-facts dd", ".dispatch-card-body h3", ".dispatch-work h3", ".dispatch-work-meta"]) {
+      expect(decl(base, selector, "white-space"), selector).toBe("break-spaces");
+    }
+  });
+
   it("鍵盤走到時看得到外框", () => {
     for (const selector of [".dispatch-root :focus-visible", ".dispatch-entry:focus-visible"]) {
       expect(decl(base, selector, "outline")).toBe("2px solid var(--focus)");

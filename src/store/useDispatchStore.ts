@@ -64,12 +64,16 @@ export interface Sent extends Moment { port: number; link: number; seq: number; 
 export interface Attempt extends Moment {
   attemptId: string;
   item: Pick<LaunchItem, "kind" | "run_id" | "id">;
+  fingerprint: string;
   port: number;
   bootId: string;
   link: number;
   /** sending＝還在等回應；unknown＝沒收到回應，要去問結果。 */
   phase: "sending" | "unknown";
 }
+
+/** 這個畫面得到的結果，和它是哪一版內容的。 */
+export interface OwnResult { result: LaunchResult; fingerprint: string }
 
 /** 開好了、還沒第一次掛上分頁的程序。 */
 export interface Arrival {
@@ -85,11 +89,12 @@ export interface Arrival {
 
 /** 正在關、或關了還沒確認的工作。
  *  sending＝等回應；closed＝說關掉了，等它從狀態裡消失；unknown＝沒收到回應，等下一份狀態；
- *  unsure＝下一份狀態說它還在；failed＝sidecar 說沒關掉。後兩種可以再試。 */
+ *  unsure＝等了一段時間，狀態仍說它還在；failed＝sidecar 說沒關掉。後兩種可以再試。 */
 export interface Closing {
   bootId: string | null;
   phase: "sending" | "closed" | "unknown" | "unsure" | "failed";
   afterSeq: number;      // 比這一次晚的讀取才算數
+  sentAt: Moment;        // 關閉是什麼時候送出的
 }
 
 /** 回應超過這麼久才回來就不採用（和請求的時限相同）。 */
@@ -138,9 +143,12 @@ interface DispatchStore {
   epoch: number;
   /** 以 `cardKey` 為鍵。結果是這個畫面最近一次按下得到的；重新載入後看伺服器給的 `item.result`。 */
   attempts: Record<string, Attempt>;
-  results: Record<string, LaunchResult>;
+  results: Record<string, OwnResult>;
   arrivals: Arrival[];
   closings: Record<string, Closing>;      // 以 session_id 為鍵
+  /** 使用者看過每張卡片的哪一版（指紋），鍵帶著啟動編號。放在這裡而不是卡片裡：卡片從清單消失一輪再回來也要記得。 */
+  seen: Record<string, string>;
+  isMoving: boolean;                      // 卡片的位置剛變過：這時按下的不算
   resetForSidecar: () => void;
   /** `asked`＝送出這次讀取的當下的 `pendingEnds`（同一個陣列）：回來的內容可能比之後發生的事還舊。
    *  回傳有沒有採用。 */
@@ -172,6 +180,8 @@ export const useDispatchStore = create<DispatchStore>((set, get) => ({
   results: {},
   arrivals: [],
   closings: {},
+  seen: {},
+  isMoving: false,
 
   bootIsGone: (port, bootId) => {
     goneBoots.add(bootKey(port, bootId));

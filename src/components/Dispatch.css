@@ -43,12 +43,17 @@
 .dispatch-pick { display: inline-flex; align-items: center; gap: 5px; font-weight: 600; cursor: pointer; }
 .dispatch-pick input { margin: 0; accent-color: var(--primary); }
 .dispatch-card-body { display: flex; flex-direction: column; gap: 9px; min-width: 0; padding: 11px 14px 12px; }
-.dispatch-card-body h3 { margin: 0; font-size: 14.5px; font-weight: 700; line-height: 1.45; overflow-wrap: anywhere; color: var(--text); }
+/* 名稱與路徑一律 break-spaces：連續空白要看得出來，不然分不出兩個只差空白的資料夾 */
+.dispatch-card-body h3 { margin: 0; white-space: break-spaces; font-size: 14.5px; font-weight: 700; line-height: 1.45; overflow-wrap: anywhere; color: var(--text); }
 
 .dispatch-facts { display: grid; gap: 3px; margin: 0; font-size: 12px; }
 .dispatch-facts > div { display: grid; grid-template-columns: 76px minmax(0, 1fr); gap: 8px; }
 .dispatch-facts dt { color: var(--dim); }
-.dispatch-facts dd { margin: 0; font-family: var(--font-mono); overflow-wrap: anywhere; color: var(--text-2); }
+.dispatch-facts dd { margin: 0; white-space: break-spaces; font-family: var(--font-mono); overflow-wrap: anywhere; color: var(--text-2); }
+
+/* 內容換掉了：說明和「看過了」放在標題下面，離「同意」遠一點，連按兩下不會一路按到同意 */
+.dispatch-renewed { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.dispatch-renewed .dispatch-warn { flex: 1 1 160px; }
 
 /* 只有這一格會捲：再長的內容，同意按鈕也不會被推走 */
 .dispatch-brief { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
@@ -72,8 +77,8 @@
 
 /* ── 工作清單 ── */
 .dispatch-work { display: flex; flex-direction: column; gap: 6px; min-width: 0; padding: 10px 13px; border-radius: 6px; background: var(--surface); }
-.dispatch-work h3 { margin: 0; font-size: 13px; font-weight: 700; overflow-wrap: anywhere; color: var(--text); }
-.dispatch-work-meta { display: flex; flex-wrap: wrap; gap: 3px 12px; margin: 0; font-family: var(--font-mono); font-size: 11.5px; overflow-wrap: anywhere; color: var(--dim); }
+.dispatch-work h3 { margin: 0; white-space: break-spaces; font-size: 13px; font-weight: 700; overflow-wrap: anywhere; color: var(--text); }
+.dispatch-work-meta { white-space: break-spaces; display: flex; flex-wrap: wrap; gap: 3px 12px; margin: 0; font-family: var(--font-mono); font-size: 11.5px; overflow-wrap: anywhere; color: var(--dim); }
 
 /* ── 側欄入口 ──
    展開時自成一列：搜尋那一列已經有三顆按鈕，再擠一顆搜尋框會只剩圖示寬 */

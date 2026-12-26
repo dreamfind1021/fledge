@@ -62,7 +62,7 @@
     "brief_label": "交接內容",
     "more_below": "下面還有，往下捲看完",
     "no_brief": "沒有交接內容，開好後直接在分頁裡交代。",
-    "preamble": "Fledge 加在前面的說明",
+    "preamble": "Fledge 加在前面的說明（會一起送出）",
     "trust": "專案還沒在 Claude Code 信任過的話，新分頁會先問要不要信任。",
     "waited_now": "剛剛",
     "waited_minutes": "{{n}} 分鐘前",
@@ -71,7 +71,10 @@
     "agree": "同意",
     "agree_picked": "同意勾選的 {{n}} 件",
     "pick_max": "一次最多 {{n}} 件。",
-    "cancel": "取消"
+    "cancel": "取消",
+    "renewed": "內容已更新，請重新看過。",
+    "seen": "看過了",
+    "moved": "清單剛變動"
   },
   "status": {
     "sending": "正在開工…",
@@ -85,7 +88,7 @@
   },
   "earlier": {
     "title": "較早的請求（{{n}}）",
-    "desc": "這些可能已經處理過。Fledge 不會刪除檔案；不需要的可以自己刪，檔案在設定檔旁邊的 dispatch/inbox 資料夾（預設是 ~/.fledge/dispatch/inbox）。",
+    "desc": "這些可能已經處理過。Fledge 不會刪除檔案；不需要的可以自己刪，預設在 ~/.fledge/dispatch/inbox。",
     "ask": "這一筆可能處理過，確定要再開一次？",
     "confirm": "確定開工"
   },
@@ -93,7 +96,8 @@
     "button": "新的總調度",
     "confirm": "開始",
     "failed": "現在拿不到內容，等狀態更新後再試一次。",
-    "busy": "正在忙，請再試一次。"
+    "busy": "正在忙，請再試一次。",
+    "dismiss": "知道了"
   },
   "code": {
     "unreadable": "這個檔案讀不出來。",

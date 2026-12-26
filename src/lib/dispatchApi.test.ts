@@ -22,7 +22,10 @@ const sent = (mock: ReturnType<typeof stubFetch>) => {
     headers: init?.headers as Record<string, string> };
 };
 
-const item = { state: "pending", blocked: null, maybe_processed: false };
+const snapshot = { project_path: "/p", account: "a", config_dir: "/c", ws: null, session_name: "n", preamble: "前言", brief: "" };
+const item = { kind: "proposal", run_id: "r1", id: "p1", title: "t", mtime: null, state: "pending", blocked: null,
+  maybe_processed: false, fingerprint: "f", snapshot, result: null };
+const draft = { boot_id: "b1", item: { ...item, kind: "manual" } };
 const folder = { status: "ok", items: [item] };
 const run = { run_id: "r1", active: true, dispatcher: { session_id: "s1", alive: true }, workers: [], proposals: folder };
 const state = { boot_id: "b1", enabled: false, config_readable: true, limits: { per_run: 3 }, runs: [run],
@@ -49,7 +52,7 @@ describe("端點的請求形狀", () => {
       "GET", "/api/dispatch/state?lang=zh-TW", undefined],
     ["end", () => endDispatchRun(1234, "r1", "b1"), { boot_id: "b1", run_id: "r1", ended: true },
       "POST", "/api/dispatch/runs/r1/end", { boot_id: "b1" }],
-    ["manual", () => fetchManualDraft(1234, "en"), { boot_id: "b1", item: {} },
+    ["manual", () => fetchManualDraft(1234, "en"), draft,
       "GET", "/api/dispatch/manual-draft?lang=en", undefined],
     ["launch", () => postLaunch(1234, "b1", "en", [{ kind: "inbox", run_id: "r1", id: "p1", fingerprint: "f", attempt_id: "a" }]),
       { boot_id: "b1", results: [] }, "POST", "/api/dispatch/launch",
@@ -141,6 +144,38 @@ describe("失敗一律拋 DispatchError", () => {
       stubFetch(200, whole);
       expect(await fetchDispatchState(1234, "en").catch((e) => e)).toEqual(whole);
     }
+  });
+
+  // 照著畫會讓整個面板出錯，或顯示出和實際不同的東西
+  const { snapshot: _snapshot, ...withoutSnapshot } = item;
+  const brokenItems: [string, object][] = [
+    ["沒有 snapshot", withoutSnapshot],
+    ...["project_path", "account", "config_dir", "preamble", "brief"].map((key): [string, object] => (
+      [`snapshot 少了 ${key}`, { ...item, snapshot: { ...snapshot, [key]: undefined } }])),
+    ["ws 不是文字", { ...item, snapshot: { ...snapshot, ws: 5 } }],
+    ...["kind", "run_id", "id", "title", "fingerprint", "mtime", "result"].map((key): [string, object] => (
+      [`少了 ${key}`, { ...item, [key]: undefined }])),
+    ["沒見過的 kind", { ...item, kind: "other" }],
+    ["result 少了 outcome", { ...item, result: { code: null } }],
+  ];
+  it.each(brokenItems)("卡片%s：狀態與草稿都整份不採用", async (_name, broken) => {
+    for (const whole of [{ ...state, inbox: { ...folder, items: [item, broken] } }, { ...state, runs: [{ ...run, proposals: { ...folder, items: [broken] } }] }]) {
+      stubFetch(200, whole);
+      expect(await fetchDispatchState(1234, "en").catch((e) => e)).toBeInstanceOf(DispatchError);
+    }
+    const { kind } = broken as { kind?: string };
+    stubFetch(200, { boot_id: "b1", item: { ...broken, kind: kind === "proposal" ? "manual" : kind } });
+    expect(await fetchManualDraft(1234, "en").catch((e) => e)).toBeInstanceOf(DispatchError);
+  });
+
+  it("草稿：不是手動的、沒有啟動編號的不採用；被擋下的（沒有快照）照收", async () => {
+    for (const whole of [{ boot_id: "b1", item }, { item: draft.item }, null, { boot_id: "b1" }]) {
+      stubFetch(200, whole);
+      expect(await fetchManualDraft(1234, "en").catch((e) => e)).toBeInstanceOf(DispatchError);
+    }
+    const blocked = { boot_id: "b1", item: { ...draft.item, blocked: "config_unreadable", snapshot: null } };
+    stubFetch(200, blocked);
+    expect(await fetchManualDraft(1234, "en")).toEqual(blocked);
   });
 
   it("sidecar 真的會回的每一種狀態都收得下", async () => {

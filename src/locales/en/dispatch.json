@@ -62,7 +62,7 @@
     "brief_label": "Brief",
     "more_below": "There's more below. Scroll to read it all.",
     "no_brief": "There's no brief. Tell it what to do in its tab once it's open.",
-    "preamble": "What Fledge adds at the start",
+    "preamble": "What Fledge adds at the start (sent along with the brief)",
     "trust": "If the project hasn't been trusted in Claude Code yet, the new tab asks about that first.",
     "waited_now": "Just now",
     "waited_minutes": "{{n}} min ago",
@@ -71,7 +71,10 @@
     "agree": "Approve",
     "agree_picked": "Approve selected: {{n}}",
     "pick_max": "Up to {{n}} at a time.",
-    "cancel": "Cancel"
+    "cancel": "Cancel",
+    "renewed": "The content has changed. Please read it again.",
+    "seen": "I've read it",
+    "moved": "The list just changed"
   },
   "status": {
     "sending": "Starting…",
@@ -85,7 +88,7 @@
   },
   "earlier": {
     "title": "Earlier requests ({{n}})",
-    "desc": "These may have been handled already. Fledge never deletes the files; you can delete the ones you don't need. They're in the dispatch/inbox folder next to the settings file (~/.fledge/dispatch/inbox by default).",
+    "desc": "These may have been handled already. Fledge never deletes the files; you can delete the ones you don't need. By default they're in ~/.fledge/dispatch/inbox.",
     "ask": "This one may have been handled already. Start it again?",
     "confirm": "Yes, start it"
   },
@@ -93,7 +96,8 @@
     "button": "New dispatcher",
     "confirm": "Start",
     "failed": "Can't get the content right now. Wait for the status to update, then try again.",
-    "busy": "Busy right now. Please try again."
+    "busy": "Busy right now. Please try again.",
+    "dismiss": "Got it"
   },
   "code": {
     "unreadable": "This file can't be read.",

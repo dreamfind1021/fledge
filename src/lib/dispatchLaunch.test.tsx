@@ -206,6 +206,21 @@ describe("結果", () => {
     expect(status(cards[2])).toBe("unknown");
   });
 
+  it("內容換了一版：上一版的結果不再算數；失聯的仍然不能按", async () => {
+    onLaunch = (body) => reply(200, { boot_id: "b1", results: [
+      refused(body.items[0].attempt_id, "gone"), refused(body.items[1].attempt_id, "start_lost", "failed")] });
+    await agree(item(), item({ id: "p2" }));
+    expect(status()).toMatchObject({ code: "gone" });
+    expect(status(item({ fingerprint: "new" }))).toBe("none");
+    expect(status(item({ fingerprint: "new", result: refused("old", "gone") }))).toBe("none");
+    expect(launch.isOffered(item({ id: "p2", fingerprint: "new" }))).toBe(false);
+  });
+
+  it("伺服器記得的「檔案不見了」「內容變了」：檔案現在明明在，就不說", () => {
+    for (const code of ["gone", "stale"]) expect(status(item({ result: refused("old", code) }))).toBe("none");
+    expect(status(item({ result: refused("old", "gone"), snapshot: null }))).toMatchObject({ code: "gone" });
+  });
+
   it("重新載入之後看伺服器記得的結果", () => {
     expect(status(item({ result: refused("old", "run_quota") }))).toMatchObject({ code: "run_quota" });
     expect(launch.isOffered(item({ result: refused("old", "start_lost", "failed") }))).toBe(false);
@@ -232,10 +247,17 @@ describe("沒收到回應", () => {
       expect([settles.length, launches.length]).toEqual([before, 1]);
     });
 
-  it("問結果時帶送出當下的卡片，不是現在的", async () => {
+  it("問結果時帶送出當下的卡片，不是現在的：預先配的編號已經換了也一樣", async () => {
     onLaunch = lost;
     const card = item({ kind: "inbox", run_id: "r9", id: "i1" });
+    const inbox = (over: Partial<LaunchItem>) => state({ inbox: { status: "ok", truncated: false, skipped: 0, items: [{ ...card, ...over }] } });
+    onState = () => reply(200, inbox({}));
+    await wait(2000);
     await agree(card);
+    onState = () => reply(200, inbox({ run_id: "changed" }));
+    await wait(2000);
+    expect(store().data!.inbox.items[0].run_id).toBe("changed");
+    settles.length = 0;                                // 只看換了編號之後才問的
     await wait(2000);
     expect(settles[0]).toEqual({ attemptId: launches[0].items[0].attempt_id,
       body: { boot_id: "b1", kind: "inbox", run_id: "r9", id: "i1" } });
@@ -292,13 +314,22 @@ describe("背景服務重啟", () => {
   });
 
   it.each(["launch", "settle"])("%s 收到 boot_changed：舊內容立刻不能操作、不再問，不說成開好或沒開成", async (where) => {
-    onState = busy;
+    const seen: { isTrying: boolean; canAct: boolean }[] = [];
+    let hasTried = false;
+    dispatch.subscribe((s) => {
+      const isTrying = Object.keys(s.attempts).length > 0;
+      hasTried ||= isTrying;
+      if (hasTried) seen.push({ isTrying, canAct: s.canAct() });
+    });
+    onState = where === "launch" ? busy : () => new Promise(() => {});
     onLaunch = where === "launch" ? bootChanged : lost;
     onSettle = bootChanged;
     await agree(item());
     if (where === "settle") await wait(2000);
     expect(store().data).toBeNull();
     expect(store().canAct()).toBe(false);
+    // 從頭到尾的每一次通知：嘗試一移除，內容就已經不能操作了
+    expect(seen.filter((s) => !s.isTrying && s.canAct)).toEqual([]);
     const before = settles.length;
     await wait(6000);
     expect(settles.length).toBe(before);
@@ -433,12 +464,47 @@ describe("第一次掛上分頁", () => {
       app.getState().attachSession({ sessionId: "s1", projectPath: "/p", account: "work", title: "t", role: "worker",
         runId: "r1", ws: "w1", reattach: true, activate: false });
     });
+    const attach = vi.fn(app.getState().attachSession);
+    app.setState({ attachSession: attach });
     onState = () => reply(200, withWorker());
     await wait(4000);
+    expect(attach).not.toHaveBeenCalled();
     expect(tabs()).toHaveLength(1);
     expect(tabs()[0].dispatch?.reattached).toBe(true);
     expect(app.getState().activeTabId).toBeNull();
     expect(store().arrivals).toEqual([]);
+  });
+
+  it.each(["worker", "dispatcher"] as const)("使用者掛過、那個分頁已經結束，之後才收到「已建立」：不自動恢復，也不切過去（%s）", async (role) => {
+    const late = held<[LaunchCall]>();
+    onLaunch = late.reply;
+    const card = role === "worker" ? item() : item({ kind: "manual", run_id: "r1", id: "m1" });
+    const sessionId = role === "worker" ? "s1" : "d-r1";
+    await agree(card);
+    onState = () => reply(200, withWorker());
+    await wait(2000);
+    await act(async () => {
+      const id = app.getState().attachSession({ sessionId, projectPath: "/p", account: "work", title: "t", role, runId: "r1", ws: null, reattach: true, activate: true });
+      app.getState().setTabStatus(id, "ended");
+      app.setState({ activeTabId: "elsewhere" });
+    });
+    late.release(await created(sessionId)(late.args()[0]));
+    await wait(4000);
+    expect(tabs().map((t) => t.status)).toEqual(["ended"]);
+    expect(app.getState().activeTabId).toBe("elsewhere");
+    expect(store().arrivals).toEqual([]);
+  });
+
+  it("移除等待紀錄的那一刻連線斷了：不掛上", async () => {
+    onState = busy;
+    await agree(item());
+    dispatch.subscribe((s, before) => {
+      if (before.arrivals.length > 0 && s.arrivals.length === 0) app.setState({ backendStatus: "suspect" });
+    });
+    onState = () => reply(200, withWorker());
+    await wait(4000);
+    expect(app.getState().backendStatus).toBe("suspect");
+    expect(tabs()).toEqual([]);
   });
 
   it("所屬的一輪已經結束、工作還活著：照樣掛上，那一輪不恢復", async () => {
