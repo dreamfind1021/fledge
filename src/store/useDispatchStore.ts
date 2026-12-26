@@ -28,13 +28,16 @@ function loadPendingEnds(): PendingEnd[] {
   }
 }
 
-function savePendingEnds(entries: PendingEnd[]): PendingEnd[] {
+/** 換掉待送清單要改的欄位。存不進去也照樣放在記憶體裡繼續送，只是重新載入就會遺失，畫面要說明。 */
+function withPendingEnds(entries: PendingEnd[]): Pick<DispatchStore, "pendingEnds" | "isEndUnsaved"> {
+  let isSaved = true;
   try {
     localStorage.setItem(PENDING_ENDS_KEY, JSON.stringify(entries));
   } catch (e) {
     console.error("寫不進待送的關閉（重新載入後會遺失）", e);
+    isSaved = false;
   }
-  return entries;
+  return { pendingEnds: entries, isEndUnsaved: !isSaved && entries.length > 0 };
 }
 
 /** 讀到狀態之後還要送的：啟動編號不同的不用送；還不知道編號的，狀態裡有那一輪就補上。`run_id` 是隨機的，不會認錯。
@@ -47,23 +50,55 @@ function settlePending(entries: PendingEnd[], state: DispatchState, asked: Pendi
     return asked.includes(e) ? [] : [e];
   });
   const isSame = settled.length === entries.length && settled.every((e, i) => e === entries[i]);
-  return isSame ? entries : savePendingEnds(settled);
+  return isSame ? entries : settled;
 }
+
+/** 一次讀取送出的當下：問的是哪個 port、屬於哪一段連線、什麼時候送的。
+ *  兩種時鐘都記：`wall` 在電腦睡眠時照走，但會被校時改動；`mono` 不受校時影響，但睡眠時可能停住。 */
+export interface Sent { port: number; link: number; wall: number; mono: number }
+
+/** 回應超過這麼久才回來就不採用（和請求的時限相同）。 */
+export const MAX_FLIGHT_MS = 10_000;
+/** 內容超過這麼舊就不能操作。 */
+export const MAX_OPERABLE_AGE_MS = 6_000;
+
+/** 送出到現在多久，取兩種時鐘裡比較久的。牆上時間倒退就當成無限久。 */
+function elapsed(sent: Sent): number {
+  const wall = Date.now() - sent.wall;
+  return wall < 0 ? Infinity : Math.max(wall, performance.now() - sent.mono);
+}
+
+// 確認已經不在的啟動，記成「port:啟動編號」。編號是隨機的，同一個 port 上不在了就不會再回來，所以只加不減、
+// 不必管是哪一段連線、哪一個先到。只有重新載入才清掉
+const goneBoots = new Set<string>();
+const bootKey = (port: number, bootId: string) => `${port}:${bootId}`;
+export const isBootGone = (port: number, bootId: string) => goneBoots.has(bootKey(port, bootId));
+
+// 判定過太舊的那一次讀取：之後時鐘又調回來，也不會變新
+let expired: Sent | null = null;
 
 const union = (a: string[], b: string[]) => [...new Set([...a, ...b])];
 
 interface DispatchStore {
   data: DispatchState | null;       // null＝這次連上的 sidecar 還沒成功回過
-  receivedAt: number | null;
+  sent: Sent | null;                // 目前這份內容是哪一次讀取拿到的
+  portChanges: number;              // port 變過幾次：同一次畫面更新內換走又換回來，也算變過
+  link: number;                     // 連線世代：連線狀態或 port 一變、或重設，就加一
   failures: number;                 // 連續失敗次數
   localEnded: string[];
   pendingEnds: PendingEnd[];
+  isEndUnsaved: boolean;            // 有待送的關閉存不進去：重新載入就會遺失
   lastBootId: string | null;        // 重設後仍記得，用來判斷本地結束的紀錄還算不算數
   epoch: number;
   resetForSidecar: () => void;
-  /** `asked`＝送出這次讀取的當下的 `pendingEnds`（同一個陣列）：回來的內容可能比之後發生的事還舊。 */
-  applyState: (epoch: number, s: DispatchState, asked: PendingEnd[]) => void;
-  recordFailure: (epoch: number) => void;
+  /** `asked`＝送出這次讀取的當下的 `pendingEnds`（同一個陣列）：回來的內容可能比之後發生的事還舊。
+   *  回傳有沒有採用。 */
+  applyState: (epoch: number, s: DispatchState, asked: PendingEnd[], sent: Sent) => boolean;
+  recordFailure: (epoch: number, link: number) => void;
+  /** 目前的內容是多久以前（毫秒），從送出讀取算起。null＝說不準：時鐘倒退過，或判定太舊之後時鐘又調回來。 */
+  contentAge: () => number | null;
+  /** 有請求確認了：`port` 上 `bootId` 那次啟動已經不在。什麼時候收到都算數。 */
+  bootIsGone: (port: number, bootId: string) => void;
   endRunLocally: (runId: string) => void;
   confirmEnd: (entry: PendingEnd) => void;
   canAct: () => boolean;
@@ -73,23 +108,40 @@ interface DispatchStore {
 
 export const useDispatchStore = create<DispatchStore>((set, get) => ({
   data: null,
-  receivedAt: null,
   failures: 0,
   localEnded: [],
   pendingEnds: loadPendingEnds(),
+  isEndUnsaved: false,
   lastBootId: null,
   epoch: 0,
+  sent: null,
+  link: 0,
+  portChanges: 0,
+
+  bootIsGone: (port, bootId) => {
+    goneBoots.add(bootKey(port, bootId));
+    const { data, sent } = get();
+    if (data?.boot_id === bootId && sent?.port === port) get().resetForSidecar();
+  },
 
   // 本地結束與待送的關閉不在這裡清：重啟不一定真的換了 sidecar，要等下一次回應的 boot_id 才知道
-  resetForSidecar: () => set((s) => ({ epoch: s.epoch + 1, data: null, receivedAt: null, failures: 0 })),
+  resetForSidecar: () => set((s) => ({
+    epoch: s.epoch + 1, link: s.link + 1, data: null, sent: null, failures: 0,
+  })),
 
-  applyState: (epoch, next, asked) => {
+  applyState: (epoch, next, asked, sent) => {
     const s = get();
-    if (epoch !== s.epoch) return;
+    if (epoch !== s.epoch || sent.link !== s.link || isBootGone(sent.port, next.boot_id)) return false;
+    const age = elapsed(sent);
+    if (age > MAX_FLIGHT_MS) {      // 睡了一覺才回來的：不是「剛剛」的內容
+      s.recordFailure(epoch, sent.link);
+      return false;
+    }
     if (s.data && s.data.boot_id !== next.boot_id) {
       s.resetForSidecar();          // sidecar 在不知情的時候重啟過
-      return;
+      return false;
     }
+    if (age > MAX_OPERABLE_AGE_MS) expired = sent;      // 現在就記：等到有人問的時候，時鐘可能已經調回來
     const pendingEnds = settlePending(s.pendingEnds, next, asked);
     // 送出讀取時還在等的，中間可能已經確認、移出清單了，這份內容卻還說它在進行
     const ended = [...pendingEnds, ...asked.filter((e) => e.boot_id === next.boot_id)];
@@ -97,15 +149,17 @@ export const useDispatchStore = create<DispatchStore>((set, get) => ({
     // 本地結束與內容在同一次 set：畫面不會有一刻看到「還能操作」
     set({
       data: next,
-      receivedAt: Date.now(),
+      sent,
       failures: 0,
       lastBootId: next.boot_id,
-      pendingEnds,
+      ...(pendingEnds === s.pendingEnds ? {} : withPendingEnds(pendingEnds)),
       localEnded: union(isNewBoot ? [] : s.localEnded, ended.map((e) => e.run_id)),
     });
+    return true;
   },
 
-  recordFailure: (epoch) => set((s) => (epoch === s.epoch ? { failures: s.failures + 1 } : s)),
+  recordFailure: (epoch, link) =>
+    set((s) => (epoch === s.epoch && link === s.link ? { failures: s.failures + 1 } : s)),
 
   endRunLocally: (runId) =>
     set((s) => {
@@ -113,22 +167,28 @@ export const useDispatchStore = create<DispatchStore>((set, get) => ({
       const isQueued = s.pendingEnds.some((e) => e.run_id === runId && e.boot_id === bootId);
       return {
         localEnded: union(s.localEnded, [runId]),
-        pendingEnds: isQueued
-          ? s.pendingEnds
-          : savePendingEnds([...s.pendingEnds, { run_id: runId, boot_id: bootId }]),
+        ...(isQueued ? {} : withPendingEnds([...s.pendingEnds, { run_id: runId, boot_id: bootId }])),
       };
     }),
 
   // 只移出重送清單；本地結束留著，確認之前送出的讀取仍可能回 active: true
   confirmEnd: (entry) =>
-    set((s) => ({
-      pendingEnds: savePendingEnds(
-        s.pendingEnds.filter((e) => e.run_id !== entry.run_id || e.boot_id !== entry.boot_id)),
-    })),
+    set((s) => withPendingEnds(
+      s.pendingEnds.filter((e) => e.run_id !== entry.run_id || e.boot_id !== entry.boot_id))),
+
+  contentAge: () => {
+    const { sent } = get();
+    if (sent === null) return null;
+    const age = elapsed(sent);
+    return age === Infinity || (sent === expired && age <= MAX_OPERABLE_AGE_MS) ? null : age;
+  },
 
   canAct: () => {
     const s = get();
-    return s.data !== null && s.failures === 0 && useAppStore.getState().backendStatus === "up";
+    if (s.data === null || s.sent === null) return false;
+    if (elapsed(s.sent) > MAX_OPERABLE_AGE_MS) expired = s.sent;
+    return s.sent !== expired && s.sent.link === s.link      // 換了一段連線，就要讀到新的才行
+      && s.failures === 0 && useAppStore.getState().backendStatus === "up";
   },
 
   isRunOperable: (runId) => {

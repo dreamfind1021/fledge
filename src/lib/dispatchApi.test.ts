@@ -24,7 +24,7 @@ const sent = (mock: ReturnType<typeof stubFetch>) => {
 
 const item = { state: "pending", blocked: null, maybe_processed: false };
 const folder = { status: "ok", items: [item] };
-const run = { run_id: "r1", active: true, dispatcher: { alive: true }, workers: [], proposals: folder };
+const run = { run_id: "r1", active: true, dispatcher: { session_id: "s1", alive: true }, workers: [], proposals: folder };
 const state = { boot_id: "b1", enabled: false, config_readable: true, limits: { per_run: 3 }, runs: [run],
   inbox: { status: "absent", items: [] } };
 /** 同一個壞掉的資料夾，放在收件匣與提案各一次。 */
@@ -106,7 +106,11 @@ describe("失敗一律拋 DispatchError", () => {
     ["run 是 null", { ...state, runs: [run, null] }],
     ["run 沒有 run_id", { ...state, runs: [{ ...run, run_id: undefined }] }],
     ["run 沒有 dispatcher", { ...state, runs: [run, { ...run, dispatcher: undefined }] }],
-    ["dispatcher 沒有 alive", { ...state, runs: [{ ...run, dispatcher: {} }] }],
+    ["dispatcher 沒有 alive", { ...state, runs: [{ ...run, dispatcher: { session_id: "s1" } }] }],
+    ["dispatcher 沒有 session_id", { ...state, runs: [{ ...run, dispatcher: { alive: true } }] }],
+    ["dispatcher 的 session_id 是空的", { ...state, runs: [{ ...run, dispatcher: { alive: true, session_id: "" } }] }],
+    ["有一個工作是 null", { ...state, runs: [{ ...run, workers: [null] }] }],
+    ["有一個工作沒有 session_id", { ...state, runs: [{ ...run, workers: [{ session_id: "s2" }, { ws: "w1" }] }] }],
     ["run 沒有 workers", { ...state, runs: [{ ...run, workers: undefined }] }],
     ["沒有 enabled", { ...state, enabled: undefined }],
     ["enabled 不是布林", { ...state, enabled: "false" }],

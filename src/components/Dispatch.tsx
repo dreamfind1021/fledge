@@ -5,7 +5,7 @@ import { useTranslation } from "react-i18next";
 import type { DispatchState, LaunchItem, ReadStatus, RunView } from "../lib/dispatchApi";
 import { readDispatcherProject } from "../lib/appConfigGuard";
 import { useAppStore } from "../store/useAppStore";
-import { READ_FAILED_AFTER, useDispatchStore } from "../store/useDispatchStore";
+import { MAX_OPERABLE_AGE_MS, READ_FAILED_AFTER, useDispatchStore } from "../store/useDispatchStore";
 import "./Dispatch.css";
 
 /** 本地結束的那幾輪，回來的內容可能還說它在進行，一樣當已結束。 */
@@ -23,7 +23,7 @@ export function dispatchPendingTotal(data: DispatchState | null, localEnded: str
   return data.runs.reduce((sum, run) => sum + runPending(run, localEnded), countPending(data.inbox.items));
 }
 
-/** 正在顯示舊內容的期間，每秒重畫一次。讀不到時 store 不會再變，沒有它「幾秒前」會凍住。 */
+/** 每秒重畫一次。內容放久了變成太舊，store 不會變，沒有它提示不會出現，「幾秒前」也會凍住。 */
 function useTicking(isOn: boolean): void {
   const [, setTick] = useState(0);
   useEffect(() => {
@@ -35,8 +35,8 @@ function useTicking(isOn: boolean): void {
 
 type T = (key: string, vars?: Record<string, string | number>) => string;
 
-function ageText(t: T, receivedAt: number): string {
-  const seconds = Math.max(0, Math.floor((Date.now() - receivedAt) / 1000));
+function ageText(t: T, age: number): string {
+  const seconds = Math.floor(age / 1000);
   if (seconds < 60) return t("age.seconds", { n: seconds });
   if (seconds < 3600) return t("age.minutes", { n: Math.floor(seconds / 60) });
   return t("age.hours", { n: Math.floor(seconds / 3600) });
@@ -128,14 +128,19 @@ function Runs({ data }: { data: DispatchState }) {
 export function Dispatch({ isActive }: { isActive: boolean }) {
   const { t } = useTranslation("dispatch");
   const data = useDispatchStore((s) => s.data);
-  const receivedAt = useDispatchStore((s) => s.receivedAt);
+  const isUnreadLink = useDispatchStore((s) => s.sent?.link !== s.link);
+  const isEndUnsaved = useDispatchStore((s) => s.isEndUnsaved);
   const failures = useDispatchStore((s) => s.failures);
   const backendStatus = useAppStore((s) => s.backendStatus);
   const hasDispatcher = useAppStore((s) => readDispatcherProject(s.config) !== "");
   // sidecar 連不上時輪詢整個暫停、failures 不會增加，所以兩個都要看。一次失敗（suspect）不提示；
   // 重啟中內容已經清空，照「讀取中」顯示
-  const isStale = failures >= READ_FAILED_AFTER || backendStatus === "down";
-  useTicking(isActive && isStale && receivedAt !== null);
+  const age = useDispatchStore.getState().contentAge();
+  // 沒啟用時問到一次就不再問，內容放久了不代表讀不到
+  const isOutdated = data?.enabled === true
+    && ((backendStatus === "up" && isUnreadLink) || age === null || age > MAX_OPERABLE_AGE_MS);
+  const isStale = failures >= READ_FAILED_AFTER || backendStatus === "down" || isOutdated;
+  useTicking(isActive && data !== null && (data.enabled || isStale));
 
   return (
     <div className="dispatch-root" data-testid="dispatch-panel">
@@ -146,9 +151,10 @@ export function Dispatch({ isActive }: { isActive: boolean }) {
         </header>
         {isStale && (
           <p className="dispatch-warn">
-            {receivedAt === null ? t("read_failed") : t("stale", { age: ageText(t, receivedAt) })}
+            {data === null ? t("read_failed") : age === null ? t("stale_unknown") : t("stale", { age: ageText(t, age) })}
           </p>
         )}
+        {isEndUnsaved && <p className="dispatch-warn">{t("end_unsaved")}</p>}
         {data === null ? (
           !isStale && <p className="dispatch-note">{t("loading")}</p>
         ) : (

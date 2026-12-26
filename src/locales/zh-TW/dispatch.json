@@ -15,6 +15,8 @@
   "loading": "讀取中…",
   "read_failed": "讀不到調度狀態。",
   "stale": "讀不到最新狀態，以下是 {{age}}的內容。",
+  "stale_unknown": "讀不到最新狀態，以下是先前的內容。",
+  "end_unsaved": "總調度還沒確認結束，先不要重新載入畫面。",
   "age": {
     "seconds": "{{n}} 秒前",
     "minutes": "{{n}} 分鐘前",

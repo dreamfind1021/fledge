@@ -47,8 +47,11 @@ const configWith = (dispatcher: string) => ({
 });
 
 const NOW = new Date("2026-01-01T00:00:00Z").getTime();
+/** 這麼久以前送出的讀取。 */
+const sentAgo = (ms = 0) => (
+  { port: 1234, link: useDispatchStore.getState().link, wall: Date.now() - ms, mono: performance.now() - ms });
 const show = (data: DispatchState | null, over: Partial<ReturnType<typeof useDispatchStore.getState>> = {}) =>
-  act(() => { useDispatchStore.setState({ data, receivedAt: data ? Date.now() : null, failures: 0, ...over }); });
+  act(() => { useDispatchStore.setState({ data, sent: data ? sentAgo() : null, failures: 0, ...over }); });
 const text = () => screen.getByTestId("dispatch-panel").textContent ?? "";
 const section = (name: string) => screen.queryByRole("region", { name });
 const sectionText = (name: string) => section(name)?.textContent ?? null;
@@ -61,7 +64,7 @@ beforeEach(async () => {
   await i18n.changeLanguage("en");
   vi.useFakeTimers({ now: NOW });
   useAppStore.setState({ backendStatus: "up", tabs: [], activeTabId: null, config: configWith("/p/dispatch"), projects: [], port: 1234 });
-  useDispatchStore.setState({ data: null, receivedAt: null, failures: 0, localEnded: [] });
+  useDispatchStore.setState({ data: null, sent: null, failures: 0, localEnded: [], isEndUnsaved: false });
 });
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); });
 
@@ -193,7 +196,7 @@ describe("調度面板外殼", () => {
     const unreadable = text();
     show(state({ runs: [run("aaaa1111")] }), { failures: 1 });
     expect(text()).toBe(absent);                                       // 失敗一次還不說
-    show(state({ runs: [run("aaaa1111")] }), { failures: 2, receivedAt: Date.now() - 42_000 });
+    show(state({ runs: [run("aaaa1111")] }), { failures: 2, sent: sentAgo(42_000) });
     expect(text()).toContain(fill(en.stale, { age: fill(en.age.seconds, { n: 42 }) }));
     expect(sectionText(en.inbox.title)).toContain(en.inbox.empty);      // 舊內容留著
     expect(new Set([absent, unreadable, text()]).size).toBe(3);
@@ -228,31 +231,83 @@ describe("調度面板外殼", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("讀得到時不計時", () => {
+  it("沒有新內容進來：超過 6 秒自己出現提示，讀到新的就消失", () => {
     render(panel());
     show(state({ runs: [run("aaaa1111")] }));
+    const fresh = text();
+    act(() => { vi.advanceTimersByTime(6_000); });
+    expect(text()).toBe(fresh);
+    act(() => { vi.advanceTimersByTime(1_000); });
+    expect(text()).toContain(fill(en.stale, { age: fill(en.age.seconds, { n: 7 }) }));
+    show(state({ runs: [run("aaaa1111")] }));
+    expect(text()).toBe(fresh);
+  });
+
+  it("功能沒啟用時問到一次就不再問：內容放久了不提示，也不計時", () => {
+    render(panel());
+    show(state({ enabled: false }));
     expect(vi.getTimerCount()).toBe(0);
+    act(() => { vi.advanceTimersByTime(3600_000); });
+    act(() => { useAppStore.setState({ backendStatus: "suspect" }); });
+    act(() => { useAppStore.setState({ backendStatus: "up" }); });
+    expect(document.querySelector(".dispatch-warn")).toBeNull();
+  });
+
+  it("時間從送出讀取算起，不是收到的時候", () => {
+    render(panel());
+    show(state(), { sent: sentAgo(8_000) });
+    expect(text()).toContain(fill(en.stale, { age: fill(en.age.seconds, { n: 8 }) }));
+  });
+
+  it("時鐘被往回調：不能說成剛更新，改說是先前的內容", () => {
+    render(panel());
+    show(state());
+    vi.setSystemTime(Date.now() - 60_000);
+    act(() => { vi.advanceTimersByTime(1_000); });
+    expect(text()).toContain(en.stale_unknown);
+    // 已經判定太舊，時鐘才調回來
+    show(state());
+    vi.setSystemTime(Date.now() + 30_000);
+    act(() => { vi.advanceTimersByTime(1_000); });
+    expect(useDispatchStore.getState().canAct()).toBe(false);
+    vi.setSystemTime(Date.now() - 30_000);
+    act(() => { vi.advanceTimersByTime(1_000); });
+    expect(text()).toContain(en.stale_unknown);
+  });
+
+  it("有待送的結束存不進去時提醒先不要重新載入，確認之後消失", () => {
+    render(panel());
+    show(state());
+    expect(text()).not.toContain(en.end_unsaved);
+    act(() => { useDispatchStore.setState({ isEndUnsaved: true }); });
+    expect(text()).toContain(en.end_unsaved);
+    act(() => { useDispatchStore.setState({ isEndUnsaved: false }); });
+    expect(text()).not.toContain(en.end_unsaved);
   });
 
   it("一次健康檢查失敗不提示，內容照舊", () => {
     render(panel());
-    show(state({ runs: [run("aaaa1111")] }), { receivedAt: Date.now() - 10_000 });
+    show(state({ runs: [run("aaaa1111")] }));
     const before = text();
     act(() => { useAppStore.setState({ backendStatus: "suspect" }); });
     expect(text()).toBe(before);
-    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("sidecar 連不上（輪詢暫停、failures 不增加）要標明內容是多久以前的，時間會走", () => {
     render(panel());
-    show(state(), { receivedAt: Date.now() - 10_000 });
+    show(state(), { sent: sentAgo(10_000) });
     const stale = (n: number) => fill(en.stale, { age: fill(en.age.seconds, { n }) });
     act(() => { useAppStore.setState({ backendStatus: "down" }); });
     expect(text()).toContain(stale(10));
     act(() => { vi.advanceTimersByTime(5_000); });
     expect(text()).toContain(stale(15));
     act(() => { useAppStore.setState({ backendStatus: "up" }); });
+    expect(text()).toContain(stale(15));          // 恢復了，但還沒讀到新的
+    show(state());
     expect(text()).not.toContain(stale(15));
+    act(() => { useAppStore.setState({ backendStatus: "down" }); });
+    act(() => { useAppStore.setState({ backendStatus: "up" }); });
+    expect(text()).toContain(stale(0));           // 內容再新，換了一段連線也要重讀
   });
 
   it("sidecar 重啟中（內容已清空）顯示讀取中，不說讀不到", () => {
@@ -371,7 +426,7 @@ describe("調度分頁的接線", () => {
       { id: "c", projectPath: "/w/demo", account: "work", title: "demo", sessionId: null, status: "creating", kind: "claude" },
       { id: "d", projectPath: "", account: "", title: "", sessionId: null, status: "ready", kind: "dispatch" },
     ] });
-    useDispatchStore.setState({ data: state(), receivedAt: Date.now(), failures: 2 });
+    useDispatchStore.setState({ data: state(), sent: sentAgo(), failures: 2 });
     render(<DndContext><Workspace /></DndContext>);
     expect(screen.queryByTestId("dispatch-panel")).not.toBeNull();
     expect(vi.getTimerCount()).toBe(0);

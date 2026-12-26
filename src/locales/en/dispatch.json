@@ -15,6 +15,8 @@
   "loading": "Loading…",
   "read_failed": "Can't read the dispatch status.",
   "stale": "Can't get the latest status. What you see was read {{age}}.",
+  "stale_unknown": "Can't get the latest status. What you see is from earlier.",
+  "end_unsaved": "A dispatcher hasn't been confirmed as closed yet. Don't reload the window for now.",
   "age": {
     "seconds": "{{n}}s ago",
     "minutes": "{{n}} min ago",

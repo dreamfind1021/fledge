@@ -224,7 +224,7 @@ describe("Sidebar 的調度入口", () => {
   beforeEach(async () => {
     await i18n.changeLanguage("en");
     useAppStore.setState({ port: 1234, projects: [], tabs: [], activeTabId: null, config: config() });
-    useDispatchStore.setState({ data: null, receivedAt: null, failures: 0, localEnded: [] });
+    useDispatchStore.setState({ data: null, sent: null, failures: 0, localEnded: [] });
   });
   afterEach(() => { cleanup(); useDispatchStore.setState({ data: null }); });
 

@@ -2,7 +2,7 @@
 import { useEffect, useRef } from "react";
 import i18n from "../i18n";
 import { useAppStore } from "../store/useAppStore";
-import { useDispatchStore, type PendingEnd } from "../store/useDispatchStore";
+import { isBootGone, useDispatchStore, type PendingEnd } from "../store/useDispatchStore";
 import { DispatchError, endDispatchRun, fetchDispatchState, readDispatcherProject } from "./dispatchApi";
 
 export const POLL_INTERVAL_MS = 2000;
@@ -29,6 +29,11 @@ export function notifyDispatcherClosed(runId: string): void {
   dispatcherClosedHandler?.(runId);
 }
 
+/** 連線狀態或 port 一變就呼叫，不等畫面更新：很快切走又切回來時，畫面可能一次都沒有重畫。 */
+export function notifyConnectionChanged(isPortChanged: boolean): void {
+  useDispatchStore.setState((s) => ({ link: s.link + 1, portChanges: s.portChanges + (isPortChanged ? 1 : 0) }));
+}
+
 /** 就算這個 sidecar 已經回過，還要不要繼續問。 */
 function hasWork(): boolean {
   const { data, pendingEnds } = useDispatchStore.getState();
@@ -41,8 +46,8 @@ export function useDispatchPoller(): void {
   const port = useAppStore((s) => s.port);
   const backendStatus = useAppStore((s) => s.backendStatus);
   const epoch = useDispatchStore((s) => s.epoch);   // 重設後立刻重問
-  // 進行中的請求以「哪個 epoch、哪個 port」記：換了之後，舊的不擋新的
-  const stateInFlight = useRef<string | null>(null);
+  const link = useDispatchStore((s) => s.link);
+  const stateInFlight = useRef<number | null>(null);      // 屬於哪一段連線：換了之後，舊的不擋新的
   const endsInFlight = useRef(new Set<string>());
   // 成功回過的那一次連線。剛連上一定要問到成功：設定不見了、但還有活著的工作時才找得回來
   const answered = useRef<string | null>(null);
@@ -54,44 +59,48 @@ export function useDispatchPoller(): void {
 
   useEffect(() => {
     if (port === null || backendStatus !== "up") return;
-    const generation = `${epoch}:${port}`;
-    const isStale = () =>
-      useDispatchStore.getState().epoch !== epoch || useAppStore.getState().port !== port;
+    const generation = `${epoch}:${useDispatchStore.getState().portChanges}`;   // 換過 port，先前問到過的不算數
+    const isStale = () => useDispatchStore.getState().link !== link;      // 換 port、斷線、重設都會加一
 
     const askState = () => {
-      if (stateInFlight.current === generation) return;
-      stateInFlight.current = generation;
+      if (stateInFlight.current === link) return;
+      stateInFlight.current = link;
+      // 身分用這個 effect 的，不問 store：它可能剛換走
+      const sent = { port, link, wall: Date.now(), mono: performance.now() };
       const asked = useDispatchStore.getState().pendingEnds;
       fetchDispatchState(port, i18n.language === "zh-TW" ? "zh-TW" : "en")
         .then((state) => {
-          if (isStale()) return;
-          answered.current = generation;      // 先記：套用內容時的通知會重新判斷要不要繼續問
-          useDispatchStore.getState().applyState(epoch, state, asked);
+          // 舊連線的、太晚的都由 store 擋下
+          if (useDispatchStore.getState().applyState(epoch, state, asked, sent)) answered.current = generation;
+          update();      // 採用了才算問到過；沒採用就繼續問
         })
         .catch(() => {
           // 只記在 store：初次使用時還沒有東西可讀，不該跳提示打斷初始設定
-          if (!isStale()) useDispatchStore.getState().recordFailure(epoch);
+          useDispatchStore.getState().recordFailure(epoch, link);
         })
         .finally(() => {
-          if (stateInFlight.current === generation) stateInFlight.current = null;
+          if (stateInFlight.current === link) stateInFlight.current = null;
         });
     };
 
     const sendEnd = (entry: PendingEnd) => {
-      if (entry.boot_id === null) return;   // 還不知道是哪一次啟動；讀到狀態時會補上或清掉
-      const key = `${generation}:${entry.run_id}`;
+      const bootId = entry.boot_id;
+      if (bootId === null) return;   // 還不知道是哪一次啟動；讀到狀態時會補上或清掉
+      // 這個 port 說過它不是那次啟動，再問也一樣。待送不在這裡移除：那次啟動可能還活在別的 port 上
+      if (isBootGone(port, bootId)) return;
+      // 結束要送到的是「哪個 port 的哪一次啟動」，和現在是哪一段連線無關：健康檢查抖一下不能重複送，也不能不認已經得到的答案
+      const key = `${port}:${bootId}:${entry.run_id}`;
       if (endsInFlight.current.has(key)) return;
       endsInFlight.current.add(key);
-      const confirm = () => {
-        if (!isStale()) useDispatchStore.getState().confirmEnd(entry);
-      };
-      endDispatchRun(port, entry.run_id, entry.boot_id)
+      const confirm = () => useDispatchStore.getState().confirmEnd(entry);
+      endDispatchRun(port, entry.run_id, bootId)
         .then((r) => {
-          if (r.ended === true && r.run_id === entry.run_id && r.boot_id === entry.boot_id) confirm();
+          if (r.ended === true && r.run_id === entry.run_id && r.boot_id === bootId) confirm();
         })
         .catch((e) => {
           // 404＝sidecar 沒有這一輪了。其他的下一輪再送
           if (e instanceof DispatchError && e.status === 404) confirm();
+          if (e instanceof DispatchError && e.code === "boot_changed") useDispatchStore.getState().bootIsGone(port, bootId);
         })
         .finally(() => endsInFlight.current.delete(key));
     };
@@ -106,6 +115,8 @@ export function useDispatchPoller(): void {
           console.error("調度輪詢的訂閱者出錯", e);
         }
       });
+      if (isStale()) return;      // 訂閱者可能剛換了連線
+      useDispatchStore.getState().canAct();      // 順便記下「已經太舊」，之後時鐘調回來也不算新
       useDispatchStore.getState().pendingEnds.forEach(sendEnd);
       askState();
     };
@@ -118,7 +129,9 @@ export function useDispatchPoller(): void {
       window.clearInterval(timers.every);
       timers = null;
     };
+    let isDisposed = false;
     const update = () => {
+      if (isDisposed) return;      // 這一段已經收掉了才回來的回應，不能再開一個沒人收的計時器
       const isNeeded = useAppStore.getState().startup === "ready"      // 啟動畫面還在換 sidecar，先不問
         && (answered.current !== generation || hasWork());
       if (!isNeeded) stop();
@@ -127,11 +140,19 @@ export function useDispatchPoller(): void {
         timers = { first: window.setTimeout(tick, 0), every: window.setInterval(tick, POLL_INTERVAL_MS) };
       }
     };
-    const unsubscribes = [useAppStore.subscribe(update), useDispatchStore.subscribe(update)];
+    const unsubscribes = [
+      useAppStore.subscribe(update),
+      useDispatchStore.subscribe(update),
+      // 存不進去的不等下一輪，現在就送：早一點確認，重新載入時少一點機會遺失
+      useDispatchStore.subscribe((now, before) => {
+        if (now.isEndUnsaved && now.pendingEnds !== before.pendingEnds && !isStale()) now.pendingEnds.forEach(sendEnd);
+      }),
+    ];
     update();
     return () => {
+      isDisposed = true;
       unsubscribes.forEach((off) => off());
       stop();
     };
-  }, [port, backendStatus, epoch]);
+  }, [port, backendStatus, epoch, link]);
 }

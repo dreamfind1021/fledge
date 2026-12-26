@@ -685,6 +685,8 @@ describe("useAppStore", () => {
 });
 
 describe("調度分頁", () => {
+  const justNow = () => (
+    { port: 1234, link: useDispatchStore.getState().link, wall: Date.now(), mono: performance.now() });
   const app = () => useAppStore.getState();
   const attach = (over: Partial<Parameters<ReturnType<typeof app>["attachSession"]>[0]> = {}) =>
     app().attachSession({
@@ -703,7 +705,7 @@ describe("調度分頁", () => {
       port: 1234, projects: [proj("/p/a")], tabs: [], activeTabId: null, backendStatus: "up", pendingCloseTabId: null,
     });
     useDispatchStore.setState({
-      failures: 0, localEnded: [], pendingEnds: [],
+      failures: 0, sent: justNow(), localEnded: [], pendingEnds: [],
       data: { enabled: true, boot_id: "b1", runs: [{ run_id: "r1", active: true }] } as unknown as DispatchState,
     });
     setDispatcherClosedHandler((runId) => useDispatchStore.getState().endRunLocally(runId));   // 平常由輪詢掛載時登記
@@ -816,7 +818,7 @@ describe("調度分頁", () => {
       return isAsking;
     };
     const setRuns = (runs: { run_id: string; alive: boolean }[] | null) => useDispatchStore.setState({
-      data: runs && { enabled: true, boot_id: "b1", runs: runs.map((r) => ({
+      sent: justNow(), data: runs && { enabled: true, boot_id: "b1", runs: runs.map((r) => ({
         run_id: r.run_id, active: r.alive, dispatcher: { alive: r.alive } })) } as unknown as DispatchState,
     });
 

@@ -149,6 +149,9 @@ function seg(id: string): string {
   }
 }
 
+/** 終端機的編號：掛上、關閉都靠它，少了就不知道是哪一個。 */
+const isSessionId = (value: unknown): value is string => typeof value === "string" && value !== "";
+
 const READ_STATUSES: readonly unknown[] = ["ok", "absent", "unreadable"] satisfies ReadStatus[];
 
 function isUsableFolder(folder: RunView["proposals"] | undefined): boolean {
@@ -173,7 +176,9 @@ function isUsableState(state: DispatchState | null): state is DispatchState {
       typeof r?.run_id === "string"
       && typeof r.active === "boolean"
       && typeof r.dispatcher?.alive === "boolean"
+      && isSessionId(r.dispatcher.session_id)
       && Array.isArray(r.workers)
+      && r.workers.every((w: WorkerView | null) => isSessionId(w?.session_id))
       && isUsableFolder(r.proposals));
 }
 

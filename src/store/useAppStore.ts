@@ -3,7 +3,7 @@ import { nextBackendState, type BackendStatus } from "../lib/backendStatus";
 import { dispatcherRunId, isDispatcherGone, needsCloseConfirm } from "../lib/liveTab";
 import { reorderTabs, insertTabAdjacent } from "../lib/tabOrder";
 import { findReusablePiTab, isPiErrorTab } from "../lib/piTabs";
-import { notifyDispatcherClosed } from "../lib/dispatchPoll";   // 這個與下一個是循環匯入：模組頂層都不能用到對方
+import { notifyConnectionChanged, notifyDispatcherClosed } from "../lib/dispatchPoll";   // 這個與下一個是循環匯入：模組頂層都不能用到對方
 import { useDispatchStore } from "./useDispatchStore";
 import {
   Project,
@@ -633,3 +633,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       ),
     })),
 }));
+
+useAppStore.subscribe((now, before) => {
+  if (now.port !== before.port || now.backendStatus !== before.backendStatus) notifyConnectionChanged(now.port !== before.port);
+});
