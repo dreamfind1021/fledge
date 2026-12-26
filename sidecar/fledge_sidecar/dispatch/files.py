@@ -128,7 +128,8 @@ def _read_entry(folder_fd: int, request_id: str, st: os.stat_result | None) -> R
         return unreadable
     try:
         opened = os.fstat(fd)
-        if not stat_module.S_ISREG(opened.st_mode):
+        # 別人的檔案也不收：資料夾只有自己寫得進去，但檔案可能是連同擁有者一起搬進來的，之後還能被改
+        if not stat_module.S_ISREG(opened.st_mode) or opened.st_uid != os.geteuid():
             return unreadable
         data = bytearray()
         # 多讀一個位元組，才分得出「剛好到上限」與「超過」

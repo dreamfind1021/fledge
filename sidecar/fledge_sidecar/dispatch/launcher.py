@@ -19,6 +19,9 @@ def dispatch_args(snap: LaunchSnapshot) -> list[str]:
 
 
 def dispatch_env(snap: LaunchSnapshot) -> dict[str, str]:
+    """只給總調度：工作分頁跑在別的專案裡，不該不小心把提案寫進這一輪。"""
+    if snap.role != "dispatcher":
+        return {}
     return {
         "FLEDGE_DISPATCH_RUN_ID": snap.run_id,
         "FLEDGE_DISPATCH_RUN_DIR": str(files.dispatch_root() / "runs" / snap.run_id),

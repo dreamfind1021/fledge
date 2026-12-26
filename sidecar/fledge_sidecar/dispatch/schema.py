@@ -24,6 +24,8 @@ _INVISIBLE_RANGES = (
     # 這一段不在那份清單裡：系統保留給字型轉換的提示字元。上面 0xFFF0 那段也多收了物件替代字元 U+FFFC。
     # 兩者在畫面上都沒有寬度、也沒有墨水
     (0xF850, 0xF87F),
+    # 永遠不會指定給任何字的碼位：這一段，加上每一面的最後兩個（在 `_is_banned` 裡判斷，列成範圍會變慢）
+    (0xFDD0, 0xFDEF),
 )
 # 組成表情符號要用的兩個，單獨看也是看不見的字，只在表情裡放行
 _JOINER, _COLOR_STYLE = "\u200d", "\ufe0f"
@@ -57,9 +59,10 @@ def _is_blank(text: str) -> bool:
 
 @lru_cache(maxsize=16_384)
 def _is_banned(char: str) -> bool:
-    if unicodedata.category(char) in _BANNED_CATEGORIES:
+    code = ord(char)
+    if unicodedata.category(char) in _BANNED_CATEGORIES or code & 0xFFFE == 0xFFFE:
         return True
-    return any(first <= ord(char) <= last for first, last in _INVISIBLE_RANGES)
+    return any(first <= code <= last for first, last in _INVISIBLE_RANGES)
 
 
 def _is_emoji_base(char: str) -> bool:
@@ -89,7 +92,8 @@ def has_banned(text: str) -> bool:
     return any(_is_banned_at(text, index) for index in range(len(text)))
 
 
-def _without_banned(text: str) -> str:
+def without_banned(text: str) -> str:
+    """拿掉看不見的字。切過的文字要再過一次：可能剛好切在組合表情中間。"""
     return "".join(char for index, char in enumerate(text) if not _is_banned_at(text, index))
 
 
@@ -117,11 +121,11 @@ def display_text(value: object, max_len: int) -> str:
     if not isinstance(value, str):
         return ""
     head = value[:max_len * 4]
-    cleaned = _without_banned(head)
+    cleaned = without_banned(head)
     if len(head) == len(value) and len(cleaned) <= max_len:
         return cleaned
     # 可能剛好切在組合表情中間，留下後面沒有東西的連接符，所以再過濾一次
-    return _without_banned(cleaned[:max_len - 1]) + "…"
+    return without_banned(cleaned[:max_len - 1]) + "…"
 
 
 def _brief_problem(brief: str) -> str | None:

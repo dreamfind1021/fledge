@@ -183,6 +183,17 @@ def test_emoji_is_allowed(name, text):
     assert schema.display_text(text, 80) == text
 
 
+def test_noncharacters_are_banned():
+    """Unicode 永遠不會指定的 66 個碼位：每一面的最後兩個，加上 U+FDD0 到 U+FDEF。"""
+    codes = [plane * 0x10000 + low for plane in range(17) for low in (0xFFFE, 0xFFFF)] + list(range(0xFDD0, 0xFDF0))
+    assert len(codes) == 66
+    assert [hex(code) for code in codes if not schema._is_banned(chr(code))] == []
+    assert schema.line_problem("a\uffffb", 80) == "control"
+    assert _parse(_data(brief="a\ufdd0b")).problem == "brief_has_control"
+    # 緊鄰的都是正常的字
+    assert [hex(code) for code in (0xFDCF, 0xFDF0, 0xFFFD, 0x1FFFD, 0x20000) if schema._is_banned(chr(code))] == []
+
+
 def test_character_rules_do_not_depend_on_the_python_version():
     """發行版是 3.12、開發用 3.14，內建的 Unicode 資料不同。每個字元的判定都要一樣，所以寫死結果，兩版都跑。
 
@@ -191,7 +202,7 @@ def test_character_rules_do_not_depend_on_the_python_version():
         return hashlib.sha256(bytes(rule(chr(code)) for code in range(0x110000))).hexdigest()[:16]
     assert {"banned": result(schema._is_banned), "emoji": result(schema._is_emoji_base),
             "shown": result(lambda char: not schema._is_blank(char))} == {
-        "banned": "372de32c92a9ad31", "emoji": "29dfa4628b7fd8fa", "shown": "d77ff116c4a5f935"}
+        "banned": "5e2d3140499645f2", "emoji": "29dfa4628b7fd8fa", "shown": "d77ff116c4a5f935"}
 
 
 @pytest.mark.parametrize("text", ["\U0002EBF0\ufe0f", "\U0002EBF0\u200d\U0002EBF1", "\u1c89\ufe0f", "字\ufe0f"],
@@ -277,7 +288,7 @@ def test_display_text_marks_every_cut():
 
 
 def _was_banned(char: str) -> bool:
-    return (unicodedata.category(char) in schema._BANNED_CATEGORIES
+    return (unicodedata.category(char) in schema._BANNED_CATEGORIES or ord(char) % 0x10000 >= 0xFFFE
             or any(first <= ord(char) <= last for first, last in schema._INVISIBLE_RANGES))
 
 

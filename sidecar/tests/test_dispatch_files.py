@@ -386,6 +386,23 @@ def test_folder_of_someone_else_is_unreadable(root, level, monkeypatch):
     assert files.read_request("proposals", "p1", "r1").status == "unreadable"
 
 
+def test_file_of_someone_else_is_unreadable(root, monkeypatch):
+    folder = _proposals(root)
+    _put(folder, "mine.json", b'{"id": "mine"}')
+    target = _put(folder, "theirs.json", b'{"id": "theirs"}').stat().st_ino
+    real = os.fstat
+
+    def fstat(fd):
+        st = real(fd)
+        return os.stat_result([*st[:4], st.st_uid + 1, *st[5:10]]) if st.st_ino == target else st
+
+    monkeypatch.setattr(files.os, "fstat", fstat)
+    got = _by_id(_listing())
+    assert (got["theirs"].status, got["theirs"].data) == ("unreadable", b"")
+    assert got["mine"].status == "ok"
+    assert files.read_request("proposals", "theirs", "r1").status == "unreadable"
+
+
 def test_refused_folder_is_closed_again(root):
     """每次輪詢都會再試一次：沒關的話，開著的資料夾會一直累積到開不了任何東西。"""
     _put(_inbox(root), "p1.json")
