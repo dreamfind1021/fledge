@@ -678,6 +678,78 @@ describe("按鈕的位置變了", () => {
     expect(ids()).toEqual([["p0"]]);
   });
 
+  describe("面板的寬高變了，內容沒有變", () => {
+    let observers: { check: () => void; targets: Element[] }[];
+    /** 真的瀏覽器在排版之後通知有在看的；一開始看的時候也會通知一次。 */
+    const resized = () => act(async () => { observers.forEach((o) => { if (o.targets.length > 0) o.check(); }); });
+    beforeEach(() => {
+      observers = [];
+      vi.stubGlobal("ResizeObserver", class {
+        me: { check: () => void; targets: Element[] };
+        constructor(check: () => void) { observers.push(this.me = { check, targets: [] }); }
+        observe(el: Element) { this.me.targets.push(el); }
+        disconnect() { this.me.targets = []; }
+      });
+    });
+
+    it("例如收合側欄後重新折行，按鈕移動了：停 1 秒", async () => {
+      await open(showing(two));
+      expect(observers.flatMap((o) => o.targets)).toEqual([screen.getByTestId("dispatch-panel")]);
+      await resized();
+      expect(isPaused()).toBe(false);                      // 按鈕沒有移動就不停
+      layout.shift = 40;
+      await resized();
+      expect(isPaused()).toBe(true);
+      await click(agree("第二張"));
+      expect(launched).toEqual([]);
+      await settle();
+      await click(agree("第二張"));
+      expect(ids()).toEqual([["p2"]]);
+    });
+
+    it("使用者改視窗大小：不停", async () => {
+      await open(showing(two));
+      layout.shift = 40;
+      await act(async () => { fireEvent(window, new Event("resize")); });      // 瀏覽器先送這個，再通知寬高變了
+      await resized();
+      expect(isPaused()).toBe(false);
+    });
+
+    it("面板關掉之後不再看", async () => {
+      const ui = await open(showing(two));
+      ui.unmount();
+      expect(observers.flatMap((o) => o.targets)).toEqual([]);
+    });
+  });
+
+  it("蓋在面板上的框一消失：1 秒內按不到，連按兩下的第二下不能同意底下的卡片", async () => {
+    await open(showing(two));
+    await act(async () => { useAppStore.setState({ modalOpen: true }); });
+    await wait(4000);
+    await act(async () => { useAppStore.setState({ modalOpen: false }); });
+    expect(isPaused()).toBe(true);
+    await click(agree("第一張"));
+    expect(launched).toEqual([]);
+    await settle();
+    await click(agree("第一張"));
+    expect(ids()).toEqual([["p1"]]);
+  });
+
+  it("在面板外面按一下：1 秒內按不到，按掉的東西底下可能就是別張卡片；在面板裡面按不算", async () => {
+    await open(showing(two));
+    const banner = document.body.appendChild(document.createElement("button"));
+    banner.addEventListener("click", (e) => { e.stopPropagation(); banner.remove(); });
+    await click(banner);
+    expect(isPaused()).toBe(true);
+    await click(agree("第一張"));
+    expect(launched).toEqual([]);
+    await settle();
+    await click(card("第一張").querySelector("dd"));
+    expect(isPaused()).toBe(false);
+    await click(agree("第一張"));
+    expect(ids()).toEqual([["p1"]]);
+  });
+
   it("按鈕剛移動過而沒送：不說是內容太舊", () => {
     const { result: hook } = renderHook(() => useOutdatedNotice());
     useDispatchStore.setState({ isMoving: true });
@@ -1001,6 +1073,11 @@ describe("新的總調度", () => {
     await click(button(en.new.button));                    // 收起新的草稿，兩句都還在
     expect(text()).toContain(earlier("start_lost"));
     expect(text()).toContain(en.code.spawn_failed);
+    const newest = screen.getAllByRole("button", { name: en.new.dismiss })[1];
+    expect(newest.parentElement!.textContent).toContain(en.code.spawn_failed);
+    await click(newest);                                   // 按掉較新的：剩下那句仍然是較早的一次，不能變成最近一次
+    expect(text()).not.toContain(en.code.spawn_failed);
+    expect(text()).toContain(earlier("start_lost"));
   });
 
   it("失聯的說明在草稿裡看過、按了知道了：不會又冒出來", async () => {

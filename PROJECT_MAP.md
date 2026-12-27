@@ -118,7 +118,7 @@ React UI                           → src/         Zustand store + Sidebar/TabB
 | `lib/dispatchApi.ts` | 調度面板的型別與全部 HTTP 呼叫（有時限；失敗一律拋 `DispatchError`） | `DispatchState`, `fetchDispatchState()`, `endDispatchRun()` |
 | `lib/dispatchPoll.ts` | 調度狀態的輪詢與待送關閉的重送，掛在 `App`、與面板開不開無關。每次連上 sidecar 問到成功為止；之後沒有設定總調度專案、沒有啟用、沒有待送的關閉、也沒有等著問結果或等著掛上的開工時，沒有計時器。連線狀態或 port 一變，由 `useAppStore` 的訂閱經這裡通知調度的 store | `useDispatchPoller()`, `onPoll()`, `readAgain()`, `notifyConnectionChanged()` |
 | `lib/dispatchLaunch.ts` | 開工流程，掛在 `App`、與面板開不開無關：送出同意的卡片（按下那一刻再判斷一次能不能送）、沒收到回應時每一輪問一次結果、開好後等到一份更晚送出的狀態才第一次掛上分頁。狀態放在 `useDispatchStore`（`attempts`／`results`／`arrivals`） | `launchItems()`, `canLaunch()`, `useAttemptStatus()`, `useDispatchLaunches()` |
-| `lib/useSteadyButtons.ts` | 會走向開工的按鈕（標 `data-guard` 的），在螢幕上的位置一變、或面板剛出現，就暫停 1 秒不能按：手可能是照變動前的畫面按的。內容變動時量，不管原因、也不管是誰造成的；只有捲動與改視窗大小不算 | `useSteadyButtons()` |
+| `lib/useSteadyButtons.ts` | 會走向開工的按鈕（標 `data-guard` 的），在螢幕上的位置一變、面板剛出現、蓋在上面的框開或關、或在面板外面按了一下，就暫停 1 秒不能按：手可能是照變動前的畫面按的。內容或面板寬高變動時量，不管原因、也不管是誰造成的；只有捲動與改視窗大小不算 | `useSteadyButtons()` |
 | `lib/dispatchWork.ts` | 已經在跑的總調度與工作：掛上分頁、切過去、關閉工作並確認關掉了沒（`closings`）。從清單關、從分頁關工作都走 `closeWorker()`，清單才知道正在關。和 `useAppStore` 循環匯入，模組頂層不能用到它 | `closeWorker()`, `settleClosings()`, `attachWorker()`, `attachDispatcher()` |
 | `store/useDispatchStore.ts` | 最近一次讀到的調度狀態、本地先結束的那幾輪、還沒被確認的關閉（存 localStorage；存不進去時 `isEndUnsaved`）、還沒有答案的開工、等著掛上的程序、正在關的工作（讀到別次啟動的狀態就丟掉）、使用者看過每張卡片的哪一版（`seen`）。能不能操作看內容是多久以前**送出**的讀取、是不是目前這段連線（`link`，換 port／斷線／重設就加一）、那次啟動有沒有被確認不在 | `useDispatchStore`, `isBootGone()`, `READ_FAILED_AFTER`, `MAX_OPERABLE_AGE_MS` |
 | `components/Dispatch.tsx` + `Dispatch.css` | 調度面板外殼（`kind: "dispatch"` 單例分頁）：收件匣、每一輪一個內層分頁、「等你」與「進行中」兩欄；容器寬度 900px 以上才兩欄。`Dispatch.css` 也放側欄入口的樣式，選擇器一律 `.dispatch-` 前綴。側欄入口在設定了總調度專案時出現；沒設定時要 `data.enabled`，且設定檔讀得出來、有任何一輪或收件匣不是 `absent` | `Dispatch`, `dispatchPendingTotal()` |
@@ -303,7 +303,7 @@ React UI                           → src/         Zustand store + Sidebar/TabB
 | `scripts/bump-version.sh` | 版號統一更新（`X.Y.Z`；prerelease 只放 git tag、不進這些檔）：自動改 5 處版本來源（`src-tauri/tauri.conf.json`／`package.json`／`src-tauri/Cargo.toml`／`sidecar/pyproject.toml`／`sidecar/fledge_sidecar/__init__.py`）＋同步兩個 lock 檔（`package-lock.json`／`src-tauri/Cargo.lock` 是生成物，交給 npm／cargo 自己寫；工具不在 PATH 只警告不中斷）。**每處改前驗匹配恰好 1 行、改後驗新值確實就位**——`sed -i` 未命中會靜默 exit 0，「腳本沒報錯」不等於「改到了」（0 行＝正則過時、2 行以上＝會改到別的欄位）；且 `bump_all` 跑兩輪（先全 check 再全 apply），少了這輪則中途失敗會留半套要人工回滾。**`sidecar/tests/test_health.py` 刻意只提醒不自動改**——那條硬編碼斷言的作用就是「版號變動時強迫有人看一眼」，自動改掉等於拆掉防線（同理見 `test_usage_pricing.py` 釘死 gpt-5.6 三 tier 定價）。CI 的 Version guard（`release.yml`）只比對 `tauri.conf.json` 一處，其餘幾處漂移它抓不到 | — |
 | `sidecar/pyproject.toml` | Python 依賴與測試設定 |
 | `vitest.config.ts` | 前端 vitest 設定（store lifecycle 測試）；掛 `setupFiles` |
-| `vitest.setup.ts` | 測試端環境 shim：Node 25 在 globalThis 放無方法的 `localStorage` 空殼並蓋掉 jsdom Storage，讓任何讀寫 localStorage 的模組一 import 就 TypeError；偵測到空殼才換上 in-memory Storage（正式執行環境不經過此檔） |
+| `vitest.setup.ts` | 測試端環境 shim：Node 25 在 globalThis 放無方法的 `localStorage` 空殼並蓋掉 jsdom Storage，讓任何讀寫 localStorage 的模組一 import 就 TypeError；偵測到空殼才換上 in-memory Storage。另補一個不會通知的 `ResizeObserver`，jsdom 沒有（正式執行環境不經過此檔） |
 
 ### admin/ — 維運腳本
 | 檔案 | 用途 |

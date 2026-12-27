@@ -95,13 +95,14 @@ export function launchItems(items: LaunchItem[], lang = useDispatchStore.getStat
     attemptId: crypto.randomUUID(), item: { kind, run_id, id }, fingerprint, port, bootId: data.boot_id, link, phase: "sending", ...now(),
   }));
   // 同一刻就記下：連按兩下時，第二下看得到第一下
+  const manual = attempts.find((a) => a.item.kind === "manual");
   useDispatchStore.setState((s) => {
     const results = { ...s.results };
     attempts.forEach((a) => delete results[cardKey(a.item)]);
     // 手動的每次都是新編號：又試一次，前一次「可以再試」的說明就過時了。可能開過的那種留著
     const isRetried = (key: string) => key.startsWith("manual:") && !isFinal(results[key].result);
-    if (attempts.some((a) => a.item.kind === "manual")) Object.keys(results).filter(isRetried).forEach((key) => delete results[key]);
-    return { results, attempts: { ...s.attempts, ...Object.fromEntries(attempts.map((a) => [cardKey(a.item), a])) } };
+    if (manual) Object.keys(results).filter(isRetried).forEach((key) => delete results[key]);
+    return { results, lastManualKey: manual ? cardKey(manual.item) : s.lastManualKey, attempts: { ...s.attempts, ...Object.fromEntries(attempts.map((a) => [cardKey(a.item), a])) } };
   });
 
   void postLaunch(port, data.boot_id, lang, ready.map(({ kind, run_id, id, fingerprint }, i) => (

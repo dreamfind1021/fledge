@@ -386,8 +386,7 @@ function EarlierDrafts({ shownKey }: { shownKey: string | null }) {
   const results = useDispatchStore((s) => s.results);
   const isHidden = (key: string) => key.startsWith("manual:") && key !== shownKey;
   // 照發生的順序。不是最近一次的要標出來：兩句話可能相反，一次可以再試，另一次可能開過
-  const latest = Object.keys(attempts).some((key) => key.startsWith("manual:")) ? undefined
-    : Object.keys(results).filter((key) => key.startsWith("manual:")).slice(-1)[0];
+  const latest = useDispatchStore((s) => s.lastManualKey);
   const failed = Object.entries(results).filter(([key, { result }]) => isHidden(key) && result.outcome !== "created");
   return (
     <>

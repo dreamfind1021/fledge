@@ -23,6 +23,9 @@ function createMemoryStorage(): Storage {
   } as Storage;
 }
 
+// jsdom 不排版，也沒有 ResizeObserver。給一個不會通知的；要通知的測試自己換掉
+globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} };
+
 const existing = globalThis.localStorage as Storage | undefined;
 if (typeof existing?.getItem !== "function") {
   const storage = createMemoryStorage();

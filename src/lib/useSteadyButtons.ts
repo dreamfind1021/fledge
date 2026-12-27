@@ -2,6 +2,7 @@
 //
 // 只看結果，不管原因，也不管是誰造成的。列舉「哪些事會推動版面」一定會漏：卡片增減、換順序、寫到一半、內容變長變短、提示出現……
 import { useLayoutEffect, type RefObject } from "react";
+import { useAppStore } from "../store/useAppStore";
 import { useDispatchStore } from "../store/useDispatchStore";
 
 /** 停多久。估計值：假設人看到畫面變動到停手不到半秒，再留一倍。 */
@@ -26,6 +27,7 @@ function hasMoved(before: Map<string, Box>, after: Map<string, Box>): boolean {
 }
 
 export function useSteadyButtons(ref: RefObject<HTMLElement | null>, isActive: boolean): void {
+  const isCovered = useAppStore((s) => s.modalOpen);
   useLayoutEffect(() => {                             // 在畫出來之前：畫出來之後才停的話，中間按得到
     const page = ref.current;
     if (!isActive || page === null) return;
@@ -44,17 +46,24 @@ export function useSteadyButtons(ref: RefObject<HTMLElement | null>, isActive: b
       known = moved ? next : new Map([...next.keys()].map((key) => [key, known.get(key)!]));
       if (moved) pause();
     };
-    if (known.size > 0) pause();                      // 面板剛出現：手可能是照上一個畫面按的，例如連按兩下關掉別的分頁
+    if (known.size > 0) pause();                      // 面板剛出現，或蓋在上面的框剛消失：手可能是照上一個畫面按的，例如連按兩下
     const observer = new MutationObserver(check);
     observer.observe(page, { subtree: true, childList: true, characterData: true, attributes: true });
+    const resizing = new ResizeObserver(check);       // 面板外的事也會讓內容重新折行，例如收合側欄
+    resizing.observe(page);
+    // 蓋在面板上的東西常常一按就消失，連按的第二下會落在底下的按鈕
+    const onClick = (e: Event) => { if (!page.contains(e.target as Node)) pause(); };
+    window.addEventListener("click", onClick, true);
     page.addEventListener("scroll", accept, true);    // 使用者自己捲的；內容變少造成的，在上面量的時候就已經算進去
-    window.addEventListener("resize", accept);
+    window.addEventListener("resize", accept);        // 比上面那個早通知，所以使用者改視窗大小不算移動
     return () => {
       observer.disconnect();
+      resizing.disconnect();
+      window.removeEventListener("click", onClick, true);
       page.removeEventListener("scroll", accept, true);
       window.removeEventListener("resize", accept);
       clearTimeout(timer);
       useDispatchStore.setState({ isMoving: false });
     };
-  }, [isActive]);
+  }, [isActive, isCovered]);
 }

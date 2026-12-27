@@ -144,6 +144,7 @@ interface DispatchStore {
   /** 以 `cardKey` 為鍵。結果是這個畫面最近一次按下得到的；重新載入後看伺服器給的 `item.result`。 */
   attempts: Record<string, Attempt>;
   results: Record<string, OwnResult>;
+  lastManualKey: string | null;           // 最近一次手動開工是哪一筆：它的結果按掉之後，才知道剩下的都是較早的
   arrivals: Arrival[];
   closings: Record<string, Closing>;      // 以 session_id 為鍵
   /** 使用者看過每張卡片的哪一版（指紋），鍵帶著啟動編號。放在這裡而不是卡片裡：卡片從清單消失一輪再回來也要記得。 */
@@ -178,6 +179,7 @@ export const useDispatchStore = create<DispatchStore>((set, get) => ({
   portChanges: 0,
   attempts: {},
   results: {},
+  lastManualKey: null,
   arrivals: [],
   closings: {},
   seen: {},
