@@ -20,11 +20,11 @@ jobs:
       # 兩個 secret、維護者筆記（docs/guides/signing-certificate.md）都要跟著換。
       EXPECTED_SIGNING_CERT_SHA1: '58fc82cf556c77f97577a6e040d8226b21f71029'
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with: { python-version: '3.12' }
-      - uses: actions/setup-node@v4
-        with: { node-version: '20', cache: 'npm' }
+      - uses: actions/setup-node@v7
+        with: { node-version: '26', cache: 'npm' }
       - uses: dtolnay/rust-toolchain@stable
         with: { targets: aarch64-apple-darwin }
 
