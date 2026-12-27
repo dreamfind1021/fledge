@@ -89,9 +89,9 @@
     "earlier_time": "較早的一次：{{reason}}"
   },
   "vanished": {
-    "waiting": "「{{title}}」已經不在清單上，還在確認有沒有開工。",
-    "failed": "「{{title}}」已經不在清單上：{{reason}}",
-    "never_ran": "「{{title}}」已經不在清單上，沒有開工。"
+    "waiting": "「<name/>」已經不在清單上，還在確認有沒有開工。",
+    "failed": "「<name/>」已經不在清單上：<reason/>",
+    "never_ran": "「<name/>」已經不在清單上，沒有開工。"
   },
   "earlier": {
     "title": "較早的請求（{{n}}）",

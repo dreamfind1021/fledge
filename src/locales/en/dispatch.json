@@ -89,9 +89,9 @@
     "earlier_time": "An earlier attempt: {{reason}}"
   },
   "vanished": {
-    "waiting": "“{{title}}” is no longer listed. Still checking whether it started.",
-    "failed": "“{{title}}” is no longer listed: {{reason}}",
-    "never_ran": "“{{title}}” is no longer listed, and it didn't start."
+    "waiting": "“<name/>” is no longer listed. Still checking whether it started.",
+    "failed": "“<name/>” is no longer listed: <reason/>",
+    "never_ran": "“<name/>” is no longer listed, and it didn't start."
   },
   "earlier": {
     "title": "Earlier requests ({{n}})",

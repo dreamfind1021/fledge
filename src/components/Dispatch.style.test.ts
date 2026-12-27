@@ -119,6 +119,10 @@ describe("Dispatch.css 的規矩", () => {
     expect(css).not.toMatch(/\.dispatch-card(-body)? \{[^}]*(max-height|overflow: auto)/);
   });
 
+  it("警告裡會放檔案寫的標題：很長又沒有空格也會折行，不撐寬畫面", () => {
+    expect(decl(base, ".dispatch-warn", "overflow-wrap")).toBe("anywhere");
+  });
+
   it("「清單剛變動」一直占著位置：出現和消失都不會再推動按鈕", () => {
     expect(hasDecl(base, ".dispatch-moved", "visibility")).toBe(true);
     expect(decl(base, ".dispatch-moved", "visibility")).toBe("hidden");

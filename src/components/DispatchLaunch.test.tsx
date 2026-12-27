@@ -19,7 +19,7 @@ import { Dispatch } from "./Dispatch";
 import { useOutdatedNotice } from "./DispatchLaunch";
 
 const fill = (s: string, vars: Record<string, string | number>) =>
-  s.replace(/\{\{(\w+)\}\}/g, (_, k: string) => String(vars[k]));
+  s.replace(/\{\{(\w+)\}\}|<(\w+)\/>/g, (_, k?: string, tag?: string) => String(vars[(k ?? tag)!]));
 
 const snapshot = (over: Partial<NonNullable<LaunchItem["snapshot"]>> = {}) => ({
   project_path: "/很長/的 路徑/app", account: "work", config_dir: "/Users/me/.claude-work", ws: "w1a2b3c4",
@@ -832,12 +832,12 @@ describe("按了同意之後，那張卡片從清單上消失", () => {
     await open(state({ runs: [run(two)] }));
     await click(agree("第一張"));
     await show(without());
-    expect(lines()).toEqual([fill(en.vanished.waiting, { title: "第一張" })]);
+    expect(lines()).toEqual([fill(en.vanished.waiting, { name: "第一張" })]);
     expect(button(en.new.dismiss)).toBeNull();
     const [[sent]] = launched;
     await act(async () => { answer(reply(200, { boot_id: "b1", results: [result(sent.attempt_id, failed("gone"))] })); });
     await wait(4000);
-    expect(lines()).toEqual([fill(en.vanished.failed, { title: "第一張", reason: en.code.gone })]);
+    expect(lines()).toEqual([fill(en.vanished.failed, { name: "第一張", reason: en.code.gone })]);
     await click(button(en.new.dismiss));
     expect(lines()).toEqual([]);
   });
@@ -849,7 +849,7 @@ describe("按了同意之後，那張卡片從清單上消失", () => {
       await click(agree("第一張"));
       await show(state({ runs: [run([])] }));
       expect(Object.values(useDispatchStore.getState().attempts).map((a) => a.phase)).toEqual([phase === "正在送" ? "sending" : "unknown"]);
-      expect(lines()).toEqual([fill(en.vanished.waiting, { title: "第一張" })]);
+      expect(lines()).toEqual([fill(en.vanished.waiting, { name: "第一張" })]);
       expect(button(en.new.dismiss)).toBeNull();
     });
 
@@ -882,7 +882,7 @@ describe("按了同意之後，那張卡片從清單上消失", () => {
     await open(state({ runs: [run(two)] }));
     await click(agree("第一張"));
     await show(without());
-    expect(lines()).toEqual([fill(en.vanished.never_ran, { title: "第一張" })]);
+    expect(lines()).toEqual([fill(en.vanished.never_ran, { name: "第一張" })]);
   });
 
   it("卡片又回來：交回卡片自己說，不說兩次", async () => {
@@ -892,7 +892,7 @@ describe("按了同意之後，那張卡片從清單上消失", () => {
     await show(without());
     expect(lines()).toHaveLength(1);
     await show(state({ runs: [run(two)] }));
-    expect(text()).not.toContain(fill(en.vanished.failed, { title: "第一張", reason: en.code.run_quota }));
+    expect(text()).not.toContain(fill(en.vanished.failed, { name: "第一張", reason: en.code.run_quota }));
     expect(card("第一張").textContent).toContain(en.code.run_quota);
   });
 
@@ -902,16 +902,42 @@ describe("按了同意之後，那張卡片從清單上消失", () => {
     for (const title of ["第一張", "第二張"]) { await click(pick(title)); await settle(); }
     await click(button(fill(en.card.agree_picked, { n: 2 })));
     await show(state({ runs: [run([])] }));
-    expect(lines()).toEqual([fill(en.vanished.failed, { title: "第一張", reason: en.code.gone })]);
+    expect(lines()).toEqual([fill(en.vanished.failed, { name: "第一張", reason: en.code.gone })]);
   });
 
-  it("收件匣的、沒有標題的也說；別一輪的不說", async () => {
+  it.each(["{{reason}}", "{{title}}", "<reason/>", "<name>甲</name>", "&lt;b&gt;", "$t(card.agree)"])("標題裡有 %s：照原樣顯示，原因接在後面", async (word) => {
+    const title = `修好 ${word} 尾`;
+    answers = () => failed("gone");
+    await open(state({ runs: [run([item({ id: "p1", title }), two[1]])] }));
+    await click(agree(title));
+    await show(without());
+    expect(lines()).toEqual([fill(en.vanished.failed, { name: "@", reason: en.code.gone }).replace("@", () => title)]);
+  });
+
+  it("只在那一輪說：切到別輪看不到，切回來還在", async () => {
+    answers = () => failed("gone");
+    const other = (items: LaunchItem[]) => ({ ...run(items), run_id: "r2" });
+    const z = item({ id: "z", title: "另一輪的", run_id: "r2" });
+    const pickRun = async (id: string) => { await click(screen.getAllByRole("button").find((b) => b.textContent?.includes(id)) ?? null); await settle(); };
+    await open(state({ runs: [run([]), other([z])] }));
+    await pickRun("r2");
+    await click(agree("另一輪的"));
+    await show(state({ runs: [run([]), other([])] }));
+    const said = [fill(en.vanished.failed, { name: "另一輪的", reason: en.code.gone })];
+    expect(lines()).toEqual(said);
+    await pickRun("r1");
+    expect(lines()).toEqual([]);
+    await pickRun("r2");
+    expect(lines()).toEqual(said);
+  });
+
+  it("收件匣的、沒有標題的也說；不會出現在提案那一區", async () => {
     answers = () => failed("gone");
     const other = { ...run([item({ id: "z", title: "另一輪的", run_id: "r2" })]), run_id: "r2" };
     await open(state({ inbox: folder([inboxItem({ title: "" })]), runs: [run([]), other] }));
     await click(button(en.card.agree));
     await show(state({ runs: [run([]), other] }));
-    expect(lines()).toEqual([fill(en.vanished.failed, { title: en.card.untitled, reason: en.code.gone })]);
+    expect(lines()).toEqual([fill(en.vanished.failed, { name: en.card.untitled, reason: en.code.gone })]);
   });
 });
 

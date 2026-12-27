@@ -1,7 +1,7 @@
 // 開工的卡片：總調度的提案、收件匣的請求、使用者自己開的新的總調度。
 // 使用者看到的就是會送出去的：每一格都來自伺服器那份快照，這裡不自己組。
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { useTranslation } from "react-i18next";
+import { Trans, useTranslation } from "react-i18next";
 import { fetchManualDraft, readDispatcherProject, type DispatchLang, type LaunchItem, type LaunchResult, type RunView } from "../lib/dispatchApi";
 import {
   canLaunch, cardKey, dismissResult, isArriving, isDone, isManualPending, isOffered, lastFailure, launchItems, LAUNCH_BATCH_MAX, useAttemptStatus,
@@ -270,7 +270,7 @@ export function ProposalCards({ run }: { run: RunView }) {
   );
 }
 
-/** 按過同意、之後從清單上消失的卡片：沒有卡片可以說結果，在這一區最上面說。開成的不用，工作清單看得到。 */
+/** 按過同意、之後從清單上消失的卡片：沒有卡片可以說結果，在這一區最上面說。開成的不說，通常有分頁和工作清單可看。 */
 function Vanished({ prefix, items }: { prefix: "inbox::" | `proposal:${string}:`; items: LaunchItem[] }) {
   const { t } = useTranslation("dispatch");
   const failureText = useFailureText();
@@ -278,21 +278,24 @@ function Vanished({ prefix, items }: { prefix: "inbox::" | `proposal:${string}:`
   const results = useDispatchStore((s) => s.results);
   const listed = new Set(items.map(cardKey));
   const isGone = ([key]: [string, unknown]) => key.startsWith(prefix) && !listed.has(key);
+  // 標題是檔案裡的字：放進翻譯字串的話，裡面的 {{reason}} 會被換掉，所以當成子節點放進去
+  const line = (key: "waiting" | "failed" | "never_ran", title: string, reason = "") => (
+    <Trans t={t} i18nKey={`vanished.${key}`} components={{ name: <bdi>{title || t("card.untitled")}</bdi>, reason: <>{reason}</> }} />
+  );
   return (
     <>
       {Object.entries(attempts).filter(isGone).map(([key, { title }]) => (
-        <p key={key} className="dispatch-warn" role="status">{t("vanished.waiting", { title: title || t("card.untitled") })}</p>
+        <p key={key} className="dispatch-warn" role="status">{line("waiting", title)}</p>
       ))}
       {Object.entries(results).filter(isGone).filter(([, { result }]) => result.outcome !== "created").map(([key, { title, result }]) => (
-        <Dismissible key={key} resultKey={key} text={t(result.outcome === "never_ran" ? "vanished.never_ran" : "vanished.failed",
-          { title: title || t("card.untitled"), reason: failureText(result) })} />
+        <Dismissible key={key} resultKey={key} text={line(result.outcome === "never_ran" ? "never_ran" : "failed", title, failureText(result))} />
       ))}
     </>
   );
 }
 
 /** 一句結果，留到使用者說知道了。 */
-function Dismissible({ resultKey, text }: { resultKey: string; text: string }) {
+function Dismissible({ resultKey, text }: { resultKey: string; text: ReactNode }) {
   const { t } = useTranslation("dispatch");
   return (
     <div className="dispatch-renewed">
