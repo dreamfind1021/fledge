@@ -1,4 +1,5 @@
-import { useEffect } from "react";
+import { useEffect, useLayoutEffect } from "react";
+import { useAppStore } from "../store/useAppStore";
 import "./ContextMenu.css";
 
 export interface MenuItem {
@@ -28,6 +29,13 @@ export function ContextMenu({ x, y, items, onClose }: ContextMenuProps) {
       window.removeEventListener("keydown", onKey);
     };
   }, [onClose]);
+
+  // 開、關、換位置都記一次。用鍵盤關掉時沒有點擊，底下的畫面不會知道選單剛消失
+  useLayoutEffect(() => {
+    const note = () => useAppStore.setState((s) => ({ menuChanges: s.menuChanges + 1 }));
+    note();
+    return note;
+  }, [x, y]);
 
   // 邊緣 clamp：避免選單超出視窗被截斷（估算尺寸：寬 ~200、每項 ~34px）
   const estHeight = items.length * 34 + 8;

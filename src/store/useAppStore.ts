@@ -131,6 +131,7 @@ interface AppState {
   claudeFound: boolean;
   pendingCloseTabId: string | null;
   modalOpen: boolean; // 任一 modal（Settings/Picker/Onboarding/關閉確認框）開啟＝true；拖檔 drop gate 用
+  menuChanges: number; // 右鍵選單開、關、換位置的次數：調度面板用來判斷底下的按鈕剛露出來
   piRouteChecking: string[]; // Pi 正在問路的專案路徑：這段時間還沒有分頁，側欄專案列靠它轉圈
   setModalOpen: (open: boolean) => void;
   setClaudeFound: (found: boolean) => void;
@@ -185,6 +186,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   claudeFound: true,
   pendingCloseTabId: null,
   modalOpen: false,
+  menuChanges: 0,
   piRouteChecking: [],
   // 初始即 running（不設 idle）：app 一掛載就在跑序列，多一個 idle 只會讓 Splash 有一幀
   // 渲染在「什麼都還沒開始」的狀態。

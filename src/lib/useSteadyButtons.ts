@@ -28,6 +28,7 @@ function hasMoved(before: Map<string, Box>, after: Map<string, Box>): boolean {
 
 export function useSteadyButtons(ref: RefObject<HTMLElement | null>, isActive: boolean): void {
   const isCovered = useAppStore((s) => s.modalOpen);
+  const menuChanges = useAppStore((s) => s.menuChanges);
   useLayoutEffect(() => {                             // 在畫出來之前：畫出來之後才停的話，中間按得到
     const page = ref.current;
     if (!isActive || page === null) return;
@@ -46,7 +47,7 @@ export function useSteadyButtons(ref: RefObject<HTMLElement | null>, isActive: b
       known = moved ? next : new Map([...next.keys()].map((key) => [key, known.get(key)!]));
       if (moved) pause();
     };
-    if (known.size > 0) pause();                      // 面板剛出現，或蓋在上面的框剛消失：手可能是照上一個畫面按的，例如連按兩下
+    if (known.size > 0) pause();                      // 面板剛出現，或蓋在上面的框、選單剛消失：手可能是照上一個畫面按的，例如連按兩下
     const observer = new MutationObserver(check);
     observer.observe(page, { subtree: true, childList: true, characterData: true, attributes: true });
     const resizing = new ResizeObserver(check);       // 面板外的事也會讓內容重新折行，例如收合側欄
@@ -65,5 +66,5 @@ export function useSteadyButtons(ref: RefObject<HTMLElement | null>, isActive: b
       clearTimeout(timer);
       useDispatchStore.setState({ isMoving: false });
     };
-  }, [isActive, isCovered]);
+  }, [isActive, isCovered, menuChanges]);
 }

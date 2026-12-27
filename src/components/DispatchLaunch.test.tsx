@@ -14,6 +14,7 @@ import en from "../locales/en/dispatch.json";
 import zh from "../locales/zh-TW/dispatch.json";
 import { useAppStore } from "../store/useAppStore";
 import { useDispatchStore } from "../store/useDispatchStore";
+import { ContextMenu } from "./ContextMenu";
 import { Dispatch } from "./Dispatch";
 import { useOutdatedNotice } from "./DispatchLaunch";
 
@@ -733,6 +734,43 @@ describe("按鈕的位置變了", () => {
     await settle();
     await click(agree("第一張"));
     expect(ids()).toEqual([["p1"]]);
+  });
+
+  it("側欄的選單一開、一關、換位置：都停，用按鍵關的也是；停到一半又關掉，重新算 1 秒", async () => {
+    const Side = ({ x }: { x: number | null }) => <><Panel />{x !== null && <ContextMenu x={x} y={0} items={[{ label: "項目", onClick: () => {} }]} onClose={() => {}} />}</>;
+    current = showing(two);
+    const ui = render(<Side x={null} />);
+    await wait(2000);
+    for (const x of [10, 20]) {
+      ui.rerender(<Side x={x} />);
+      expect(isPaused()).toBe(true);
+      await settle();
+      expect(isPaused()).toBe(false);                      // 選單開著、過了 1 秒：旁邊沒被蓋住的可以按
+    }
+    ui.rerender(<Side x={30} />);
+    await wait(600);
+    ui.rerender(<Side x={null} />);
+    await wait(600);
+    await click(agree("第一張"));
+    expect(launched).toEqual([]);
+    await wait(500);
+    await click(agree("第一張"));
+    expect(ids()).toEqual([["p1"]]);
+  });
+
+  it("停到一半，蓋在上面的框又開又關：從最後一次重新算 1 秒，不會提早恢復", async () => {
+    await open(showing(two));
+    await show(showing([two[1], two[0]]));
+    for (const modalOpen of [true, false]) {
+      await wait(600);
+      await act(async () => { useAppStore.setState({ modalOpen }); });
+      expect(isPaused()).toBe(true);
+    }
+    await wait(900);
+    await click(agree("第一張"));
+    expect(launched).toEqual([]);
+    await wait(200);
+    expect(isPaused()).toBe(false);
   });
 
   it("在面板外面按一下：1 秒內按不到，按掉的東西底下可能就是別張卡片；在面板裡面按不算", async () => {
