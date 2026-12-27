@@ -88,6 +88,11 @@
     "last_time": "Last time: {{reason}}",
     "earlier_time": "An earlier attempt: {{reason}}"
   },
+  "vanished": {
+    "waiting": "“{{title}}” is no longer listed. Still checking whether it started.",
+    "failed": "“{{title}}” is no longer listed: {{reason}}",
+    "never_ran": "“{{title}}” is no longer listed, and it didn't start."
+  },
   "earlier": {
     "title": "Earlier requests ({{n}})",
     "desc": "These may have been handled already. Fledge never deletes the files; you can delete the ones you don't need. By default they're in ~/.fledge/dispatch/inbox.",

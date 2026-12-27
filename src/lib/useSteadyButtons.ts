@@ -37,7 +37,8 @@ export function useSteadyButtons(ref: RefObject<HTMLElement | null>, isActive: b
     const accept = () => { known = measure(page); };
     const pause = () => {
       clearTimeout(timer);
-      timer = setTimeout(() => useDispatchStore.setState({ isMoving: false }), SETTLE_MS);
+      // 框還開著就一直停：滑鼠點不到底下，鍵盤卻走得到
+      if (!isCovered) timer = setTimeout(() => useDispatchStore.setState({ isMoving: false }), SETTLE_MS);
       useDispatchStore.setState({ isMoving: true });
     };
     const check = () => {
@@ -47,7 +48,7 @@ export function useSteadyButtons(ref: RefObject<HTMLElement | null>, isActive: b
       known = moved ? next : new Map([...next.keys()].map((key) => [key, known.get(key)!]));
       if (moved) pause();
     };
-    if (known.size > 0) pause();                      // 面板剛出現，或蓋在上面的框、選單剛消失：手可能是照上一個畫面按的，例如連按兩下
+    if (known.size > 0 || isCovered) pause();                      // 面板剛出現，或蓋在上面的框、選單剛消失：手可能是照上一個畫面按的，例如連按兩下
     const observer = new MutationObserver(check);
     observer.observe(page, { subtree: true, childList: true, characterData: true, attributes: true });
     const resizing = new ResizeObserver(check);       // 面板外的事也會讓內容重新折行，例如收合側欄

@@ -1,0 +1,86 @@
+// @vitest-environment jsdom
+// 真的 App、真的調度面板、真的專案搜尋與關閉確認框：框開著的時候，用鍵盤走得到的地方不能開工。
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import i18n from "./i18n";
+import type { DispatchState } from "./lib/dispatchApi";
+import { launchItems } from "./lib/dispatchLaunch";
+import en from "./locales/en/dispatch.json";
+import { useAppStore } from "./store/useAppStore";
+import { useDispatchStore } from "./store/useDispatchStore";
+
+vi.mock("./components/Sidebar", () => ({ Sidebar: () => null }));
+vi.mock("./components/Terminal", () => ({ Terminal: () => null }));
+vi.mock("./components/RelatedFloat", () => ({ RelatedFloat: () => null }));
+vi.mock("@tauri-apps/api/app", () => ({ getVersion: () => Promise.reject(new Error("no tauri")) }));
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+
+import App from "./App";
+
+const folder = (items: object[]) => ({ status: "ok", truncated: false, skipped: 0, items });
+const proposal = (id: string) => ({
+  kind: "proposal", run_id: "r1", id, title: id, mtime: 1, state: "pending", blocked: null, maybe_processed: false, fingerprint: id, result: null,
+  snapshot: { project_path: "/p/app", account: "work", config_dir: "/c", ws: "w1", session_name: id, preamble: "前言", brief: "內容" },
+});
+const state = {
+  enabled: true, boot_id: "b1", config_readable: true, limits: { per_run: 3, total: 6 }, total_active: 0, inbox: folder([]),
+  runs: [{ run_id: "r1", active: true, ended_reason: null, workers: [], proposals: folder([proposal("第一張"), proposal("第二張")]),
+    dispatcher: { session_id: "d1", alive: true, project_path: "/p/hub", account: "work" } }],
+} as unknown as DispatchState;
+
+let launched: string[][];
+const wait = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+const guards = () => [...document.querySelectorAll<HTMLInputElement>("[data-guard]")];
+/** 從現在的焦點一直往前或往後走，會停在哪些按鈕上。停用的走不到。 */
+const reachable = () => [...document.querySelectorAll<HTMLElement>("button:enabled, input:enabled")];
+
+beforeEach(async () => {
+  vi.useFakeTimers({ now: new Date("2026-01-01T00:00:00Z") });
+  await i18n.changeLanguage("en");
+  launched = [];
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+    const reply = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+    if (url.includes("/api/dispatch/state")) return reply(state);
+    if (url.endsWith("/api/dispatch/launch")) {
+      launched.push((JSON.parse(String(init!.body)) as { items: { id: string }[] }).items.map((i) => i.id));
+      return new Promise<Response>(() => {});
+    }
+    return reply({ claude_found: true });
+  }));
+  useDispatchStore.setState(useDispatchStore.getInitialState(), true);
+  useAppStore.setState({ ...useAppStore.getInitialState(), port: 1, backendStatus: "up",
+    config: { version: 1, roots: [], accounts: {}, manual_projects: [], project_overrides: {}, ui: { theme: "nightfall" }, dispatcher_project: "/p/hub" },
+    bootstrap: vi.fn(async () => { useAppStore.setState({ startup: "ready" }); return { firstRun: false, projectsError: null } as never; }) }, true);
+});
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+it.each<[string, () => void, () => void]>([
+  ["專案搜尋", () => fireEvent.keyDown(window, { key: "t", metaKey: true }), () => fireEvent.keyDown(window, { key: "Escape" })],
+  ["關閉確認框", () => useAppStore.setState({ pendingCloseTabId: "tab-1" }), () => fireEvent.keyDown(window, { key: "Escape" })],
+])("%s開著超過 1 秒：走不到會開工的按鈕，硬按也不送出；關掉 1 秒後照常能按", async (_name, show, hide) => {
+  render(<App />);
+  await wait(3000);
+  await act(async () => { useAppStore.setState({ tabs: [{ id: "tab-1", projectPath: "/p/demo", account: "work", title: "demo", sessionId: "s1", status: "ready", kind: "claude" }] }); useAppStore.getState().openDispatch(); });
+  await wait(4000);
+  const agree = () => guards().filter((el) => el.textContent === en.card.agree);
+  await act(async () => { fireEvent.click(guards().find((el) => el.type === "checkbox")!); });
+  await wait(1100);
+  expect(reachable().filter((el) => el.dataset.guard).length).toBe(5);      // 兩張各有勾選與同意，加上「同意勾選的」
+
+  await act(async () => show());
+  await wait(4000);
+  expect(useAppStore.getState().modalOpen).toBe(true);
+  expect(reachable().filter((el) => el.dataset.guard)).toEqual([]);
+  for (const el of guards()) await act(async () => { el.click(); });
+  expect(launchItems(useDispatchStore.getState().data!.runs[0].proposals.items)).toBe(0);
+  expect(launched).toEqual([]);
+
+  await act(async () => hide());
+  expect(useAppStore.getState().modalOpen).toBe(false);
+  await act(async () => { agree()[0].click(); });
+  expect(launched).toEqual([]);
+  await wait(1100);
+  await act(async () => { agree()[0].click(); });
+  expect(launched).toEqual([["第一張"]]);
+  expect(screen.queryByRole("alertdialog")).toBeNull();
+});

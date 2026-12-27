@@ -135,6 +135,16 @@ describe("送出", () => {
     expect(status()).toBe("sending");
   });
 
+  it("逐張檢查到一半內容剛好變成太舊：整批都不送，不會少送幾張", async () => {
+    let asked = 0;
+    dispatch.setState({ isRunOperable: () => (asked += 1) === 1 });
+    expect(await agree(item(), item({ id: "p2" }))).toBe(0);
+    expect(launches).toEqual([]);
+    expect(dispatch.getState().attempts).toEqual({});      // 沒有留下「正在開工」
+    dispatch.setState({ isRunOperable: () => true });
+    expect(await agree(item(), item({ id: "p2" }))).toBe(2);
+  });
+
   it("一次最多送 6 筆", async () => {
     const many = Array.from({ length: 8 }, (_, i) => item({ id: `p${i}` }));
     expect(await agree(...many)).toBe(6);
@@ -163,8 +173,8 @@ describe("送出", () => {
     await act(async () => { store().endRunLocally("r1"); });
     expect(await agree(item())).toBe(0);
     const inbox = { kind: "inbox" as const, run_id: "r9" };
-    expect(await agree(item({ ...inbox, blocked: "title_invalid" }), item({ ...inbox, snapshot: null }),
-      item({ ...inbox, state: "created" }))).toBe(0);
+    for (const one of [item({ ...inbox, blocked: "title_invalid" }), item({ ...inbox, snapshot: null }),
+      item({ ...inbox, state: "created" })]) expect(await agree(one)).toBe(0);
     expect(launches).toEqual([]);
   });
 
@@ -192,7 +202,7 @@ describe("結果", () => {
       refused(body.items[0].attempt_id, "start_lost", "failed"), result(body.items[1].attempt_id)] });
     const cards = [item(), item({ id: "p2" })];
     await agree(...cards);
-    expect(await agree(...cards)).toBe(0);
+    for (const one of cards) expect(await agree(one)).toBe(0);      // 一張一張試：一起送的話，一張不行就整批不送
     expect(launches).toHaveLength(1);
   });
 

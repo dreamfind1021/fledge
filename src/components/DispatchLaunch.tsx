@@ -242,11 +242,11 @@ export function ProposalCards({ run }: { run: RunView }) {
     // 真的拿掉，不只是藏起來：內容之後又變回來，也要使用者重新勾
     if (isDrifted) setPicked(chosen.map(({ id, fingerprint }) => ({ id, fingerprint })));
   });
-  if (items.length === 0) return null;
   const toggle = ({ id, fingerprint }: LaunchItem) => setPicked((now) => (now.some((p) => p.id === id)
     ? now.filter((p) => p.id !== id) : [...now, { id, fingerprint }].slice(0, LAUNCH_BATCH_MAX)));
   return (
     <>
+      <Vanished prefix={`proposal:${run.run_id}:`} items={items} />
       {items.some(isOffered) && <TrustNote />}
       {items.map((item) => (
         <ProposalCard key={item.id} item={item} isPicked={chosen.includes(item)}
@@ -267,6 +267,38 @@ export function ProposalCards({ run }: { run: RunView }) {
         </div>
       )}
     </>
+  );
+}
+
+/** 按過同意、之後從清單上消失的卡片：沒有卡片可以說結果，在這一區最上面說。開成的不用，工作清單看得到。 */
+function Vanished({ prefix, items }: { prefix: "inbox::" | `proposal:${string}:`; items: LaunchItem[] }) {
+  const { t } = useTranslation("dispatch");
+  const failureText = useFailureText();
+  const attempts = useDispatchStore((s) => s.attempts);
+  const results = useDispatchStore((s) => s.results);
+  const listed = new Set(items.map(cardKey));
+  const isGone = ([key]: [string, unknown]) => key.startsWith(prefix) && !listed.has(key);
+  return (
+    <>
+      {Object.entries(attempts).filter(isGone).map(([key, { title }]) => (
+        <p key={key} className="dispatch-warn" role="status">{t("vanished.waiting", { title: title || t("card.untitled") })}</p>
+      ))}
+      {Object.entries(results).filter(isGone).filter(([, { result }]) => result.outcome !== "created").map(([key, { title, result }]) => (
+        <Dismissible key={key} resultKey={key} text={t(result.outcome === "never_ran" ? "vanished.never_ran" : "vanished.failed",
+          { title: title || t("card.untitled"), reason: failureText(result) })} />
+      ))}
+    </>
+  );
+}
+
+/** 一句結果，留到使用者說知道了。 */
+function Dismissible({ resultKey, text }: { resultKey: string; text: string }) {
+  const { t } = useTranslation("dispatch");
+  return (
+    <div className="dispatch-renewed">
+      <p className="dispatch-warn" role="status">{text}</p>
+      <button type="button" className="dispatch-btn" onClick={() => dismissResult(resultKey)}>{t("new.dismiss")}</button>
+    </div>
   );
 }
 
@@ -316,9 +348,9 @@ export function InboxCards() {
   const [isExpanded, setExpanded] = useState(false);
   const current = items.filter((i) => !i.maybe_processed);
   const earlier = items.filter((i) => i.maybe_processed);
-  if (items.length === 0) return null;
   return (
     <>
+      <Vanished prefix="inbox::" items={items} />
       {current.some(isOffered) && <TrustNote />}
       {current.map((item) => <InboxCard key={item.id} item={item} />)}
       {earlier.length > 0 && (
@@ -393,12 +425,7 @@ function EarlierDrafts({ shownKey }: { shownKey: string | null }) {
       {Object.keys(attempts).some(isHidden) && <p className="dispatch-warn dispatch-draft" role="status">{t("status.unknown")}</p>}
       {failed.map(([key, { result }]) => (
         <div key={key} className="dispatch-draft">
-          <div className="dispatch-renewed">
-            <p className="dispatch-warn" role="status">
-              {key === latest ? failureText(result) : t("status.earlier_time", { reason: failureText(result) })}
-            </p>
-            <button type="button" className="dispatch-btn" onClick={() => dismissResult(key)}>{t("new.dismiss")}</button>
-          </div>
+          <Dismissible resultKey={key} text={key === latest ? failureText(result) : t("status.earlier_time", { reason: failureText(result) })} />
         </div>
       ))}
     </>

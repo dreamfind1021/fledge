@@ -763,6 +763,7 @@ describe("按鈕的位置變了", () => {
     await show(showing([two[1], two[0]]));
     for (const modalOpen of [true, false]) {
       await wait(600);
+      expect(isPaused()).toBe(true);                       // 第二圈是框開著的時候：開之前排的恢復也不算數
       await act(async () => { useAppStore.setState({ modalOpen }); });
       expect(isPaused()).toBe(true);
     }
@@ -788,6 +789,26 @@ describe("按鈕的位置變了", () => {
     expect(ids()).toEqual([["p1"]]);
   });
 
+  it("框開著的時候，別的事情再讓它停一次，也不會因此提早恢復", async () => {
+    await open(showing(two));
+    await act(async () => { useAppStore.setState({ modalOpen: true }); });
+    const events: (() => Promise<unknown>)[] = [
+      () => show(showing([two[1], two[0]])),                                                  // 內容變動
+      () => click(document.body),                                                             // 面板外按一下
+      () => act(async () => { useAppStore.setState((s) => ({ menuChanges: s.menuChanges + 1 })); }),      // 選單開或關
+      () => act(async () => { fireEvent.scroll(screen.getByTestId("dispatch-panel")); fireEvent(window, new Event("resize")); }),
+    ];
+    for (const event of events) {
+      await event();
+      await wait(3000);
+      expect(isPaused()).toBe(true);
+      expect(launchItems([two[0]])).toBe(0);
+    }
+    await act(async () => { useAppStore.setState({ modalOpen: false }); });
+    await settle();
+    expect(isPaused()).toBe(false);
+  });
+
   it("按鈕剛移動過而沒送：不說是內容太舊", () => {
     const { result: hook } = renderHook(() => useOutdatedNotice());
     useDispatchStore.setState({ isMoving: true });
@@ -796,6 +817,101 @@ describe("按鈕的位置變了", () => {
     useDispatchStore.setState({ isMoving: false });
     act(() => hook.current[1](0));
     expect(hook.current[0]).toBe(true);
+  });
+});
+
+describe("按了同意之後，那張卡片從清單上消失", () => {
+  const two = [item({ id: "p1", title: "第一張" }), item({ id: "p2", title: "第二張" })];
+  const without = (over: Partial<DispatchState> = {}) => state({ runs: [run([two[1]])], ...over });
+  const lines = () => [...document.querySelectorAll("[role=status]")].map((el) => el.textContent);
+  afterEach(() => vi.restoreAllMocks());
+
+  it("還沒有答案：說還在確認；確定沒開成：說原因，按了知道了才收掉", async () => {
+    let answer!: (r: Response) => void;
+    onLaunch = () => new Promise((r) => { answer = r; });
+    await open(state({ runs: [run(two)] }));
+    await click(agree("第一張"));
+    await show(without());
+    expect(lines()).toEqual([fill(en.vanished.waiting, { title: "第一張" })]);
+    expect(button(en.new.dismiss)).toBeNull();
+    const [[sent]] = launched;
+    await act(async () => { answer(reply(200, { boot_id: "b1", results: [result(sent.attempt_id, failed("gone"))] })); });
+    await wait(4000);
+    expect(lines()).toEqual([fill(en.vanished.failed, { title: "第一張", reason: en.code.gone })]);
+    await click(button(en.new.dismiss));
+    expect(lines()).toEqual([]);
+  });
+
+  it.each<["提案" | "收件匣", "正在送" | "沒收到回應、正在重問"]>([["提案", "正在送"], ["提案", "沒收到回應、正在重問"], ["收件匣", "正在送"], ["收件匣", "沒收到回應、正在重問"]])(
+    "%s，%s：都說還在確認，也不能按掉", async (kind, phase) => {
+      onLaunch = () => (phase === "正在送" ? new Promise(() => {}) : Promise.reject(new TypeError("斷了")));
+      await open(kind === "提案" ? state({ runs: [run([two[0]])] }) : state({ inbox: folder([inboxItem({ title: "第一張" })]), runs: [run([])] }));
+      await click(agree("第一張"));
+      await show(state({ runs: [run([])] }));
+      expect(Object.values(useDispatchStore.getState().attempts).map((a) => a.phase)).toEqual([phase === "正在送" ? "sending" : "unknown"]);
+      expect(lines()).toEqual([fill(en.vanished.waiting, { title: "第一張" })]);
+      expect(button(en.new.dismiss)).toBeNull();
+    });
+
+  it("這一行出現、按掉，都會推動下面的按鈕：都停 1 秒", async () => {
+    fakeLayout();
+    let answer!: (r: Response) => void;
+    onLaunch = () => new Promise((r) => { answer = r; });
+    const paused = () => document.querySelector(".dispatch-moved.is-on") !== null;
+    await open(state({ runs: [run(two)] }));
+    await click(agree("第一張"));
+    await wait(2000);                                      // 停完，也和輪詢對齊
+    const steps: (() => Promise<unknown>)[] = [
+      () => show(without()),
+      () => act(async () => { answer(reply(200, { boot_id: "b1", results: [result(launched[0][0].attempt_id, failed("gone"))] })); }),
+      () => click(button(en.new.dismiss)),
+    ];
+    for (const step of steps) {
+      await step();
+      if (step === steps[1]) continue;                     // 只是換字、多一顆在同一列的按鈕，下面的沒有移動
+      expect(paused()).toBe(true);
+      await click(agree("第二張"));
+      expect(launched).toHaveLength(1);
+      await settle();
+      expect(paused()).toBe(false);
+    }
+  });
+
+  it("根本沒有執行：不說可以再按，卡片已經不在了", async () => {
+    answers = () => failed("", "never_ran");
+    await open(state({ runs: [run(two)] }));
+    await click(agree("第一張"));
+    await show(without());
+    expect(lines()).toEqual([fill(en.vanished.never_ran, { title: "第一張" })]);
+  });
+
+  it("卡片又回來：交回卡片自己說，不說兩次", async () => {
+    answers = () => failed("run_quota");
+    await open(state({ runs: [run(two)] }));
+    await click(agree("第一張"));
+    await show(without());
+    expect(lines()).toHaveLength(1);
+    await show(state({ runs: [run(two)] }));
+    expect(text()).not.toContain(fill(en.vanished.failed, { title: "第一張", reason: en.code.run_quota }));
+    expect(card("第一張").textContent).toContain(en.code.run_quota);
+  });
+
+  it("批次裡一張開成、一張不見：只說不見的那張", async () => {
+    answers = (id) => (id === "p1" ? failed("gone") : {});
+    await open(state({ runs: [run(two)] }));
+    for (const title of ["第一張", "第二張"]) { await click(pick(title)); await settle(); }
+    await click(button(fill(en.card.agree_picked, { n: 2 })));
+    await show(state({ runs: [run([])] }));
+    expect(lines()).toEqual([fill(en.vanished.failed, { title: "第一張", reason: en.code.gone })]);
+  });
+
+  it("收件匣的、沒有標題的也說；別一輪的不說", async () => {
+    answers = () => failed("gone");
+    const other = { ...run([item({ id: "z", title: "另一輪的", run_id: "r2" })]), run_id: "r2" };
+    await open(state({ inbox: folder([inboxItem({ title: "" })]), runs: [run([]), other] }));
+    await click(button(en.card.agree));
+    await show(state({ runs: [run([]), other] }));
+    expect(lines()).toEqual([fill(en.vanished.failed, { title: en.card.untitled, reason: en.code.gone })]);
   });
 });
 

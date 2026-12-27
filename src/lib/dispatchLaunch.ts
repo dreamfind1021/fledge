@@ -84,15 +84,15 @@ export function canLaunch(item: LaunchItem, lang = useDispatchStore.getState().s
     && (item.kind === "proposal" ? store.isRunOperable(item.run_id) : store.canAct());
 }
 
-/** 送出同意的卡片，順序就是開的順序。回傳真的送出的有幾筆：不能送的整筆略過，不排隊等。 */
+/** 送出同意的卡片，順序就是開的順序。回傳送出幾筆：有一筆不能送就整批不送，不然少了哪幾張沒有人會說。 */
 export function launchItems(items: LaunchItem[], lang = useDispatchStore.getState().sent?.lang): number {
   const { port } = useAppStore.getState();
   const { data, link } = useDispatchStore.getState();
-  const ready = items.filter((item) => canLaunch(item, lang)).slice(0, LAUNCH_BATCH_MAX);
-  if (port === null || data === null || lang === undefined || ready.length === 0) return 0;
+  const ready = items.slice(0, LAUNCH_BATCH_MAX);
+  if (port === null || data === null || lang === undefined || ready.length === 0 || !ready.every((item) => canLaunch(item, lang))) return 0;
 
-  const attempts = ready.map(({ kind, run_id, id, fingerprint }): Attempt => ({
-    attemptId: crypto.randomUUID(), item: { kind, run_id, id }, fingerprint, port, bootId: data.boot_id, link, phase: "sending", ...now(),
+  const attempts = ready.map(({ kind, run_id, id, title, fingerprint }): Attempt => ({
+    attemptId: crypto.randomUUID(), item: { kind, run_id, id }, title, fingerprint, port, bootId: data.boot_id, link, phase: "sending", ...now(),
   }));
   // 同一刻就記下：連按兩下時，第二下看得到第一下
   const manual = attempts.find((a) => a.item.kind === "manual");
@@ -158,7 +158,7 @@ function conclude(attempt: Attempt, result: LaunchResult | undefined): void {
   }];
   useDispatchStore.setState((s) => {
     const { [key]: _done, ...attempts } = s.attempts;
-    return { attempts, results: { ...s.results, [key]: { result, fingerprint: attempt.fingerprint, afterSeq: countReads() } }, arrivals: [...s.arrivals, ...arrival] };
+    return { attempts, results: { ...s.results, [key]: { result, title: attempt.title, fingerprint: attempt.fingerprint, afterSeq: countReads() } }, arrivals: [...s.arrivals, ...arrival] };
   });
   readAgain();          // 不論開成沒有，卡片與名額都變了
 }

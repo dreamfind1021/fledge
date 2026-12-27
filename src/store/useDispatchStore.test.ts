@@ -110,18 +110,14 @@ describe("store", () => {
 
   it("舊 epoch 的回應被丟掉；epoch 相同但 boot_id 不同也被丟掉，並清掉進行中的動作", () => {
     s().applyState(0, live(), s().pendingEnds, sent());
-    expect(s().isCurrent(0, "b1")).toBe(true);
     s().resetForSidecar();
     s().applyState(0, live(), s().pendingEnds, sent());                  // 舊 epoch
     expect(s().data).toBeNull();
 
     s().applyState(1, live(), s().pendingEnds, sent());
-    expect(s().isCurrent(1, "b1")).toBe(true);
-    expect(s().isCurrent(1, "b2")).toBe(false);
     s().applyState(1, live({ boot_id: "b2" }), s().pendingEnds, sent()); // 同一個 epoch 內 boot_id 變了
     expect(s().epoch).toBe(2);
     expect(s().data).toBeNull();
-    expect(s().isCurrent(1, "b1")).toBe(false);         // 先前送出的動作一律不再套用
     expect(s().canAct()).toBe(false);
     s().applyState(2, live({ boot_id: "b2" }), s().pendingEnds, sent());
     expect(s().data?.boot_id).toBe("b2");

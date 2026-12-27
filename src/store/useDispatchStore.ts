@@ -64,6 +64,7 @@ export interface Sent extends Moment { port: number; link: number; seq: number; 
 export interface Attempt extends Moment {
   attemptId: string;
   item: Pick<LaunchItem, "kind" | "run_id" | "id">;
+  title: string;         // 卡片可能從清單上消失，那時還說得出是哪一張
   fingerprint: string;
   port: number;
   bootId: string;
@@ -73,7 +74,7 @@ export interface Attempt extends Moment {
 }
 
 /** 這個畫面得到的結果、它是哪一版內容的、比哪一次讀取晚。 */
-export interface OwnResult { result: LaunchResult; fingerprint: string; afterSeq: number }
+export interface OwnResult { result: LaunchResult; title: string; fingerprint: string; afterSeq: number }
 
 /** 開好了、還沒第一次掛上分頁的程序。 */
 export interface Arrival {
@@ -163,7 +164,6 @@ interface DispatchStore {
   confirmEnd: (entry: PendingEnd) => void;
   canAct: () => boolean;
   isRunOperable: (runId: string) => boolean;
-  isCurrent: (epoch: number, bootId: string) => boolean;
 }
 
 export const useDispatchStore = create<DispatchStore>((set, get) => ({
@@ -264,6 +264,4 @@ export const useDispatchStore = create<DispatchStore>((set, get) => ({
     return s.canAct() && !s.localEnded.includes(runId)
       && s.data!.runs.some((r) => r.run_id === runId && r.active);
   },
-
-  isCurrent: (epoch, bootId) => get().epoch === epoch && get().data?.boot_id === bootId,
 }));

@@ -88,6 +88,11 @@
     "last_time": "上一次：{{reason}}",
     "earlier_time": "較早的一次：{{reason}}"
   },
+  "vanished": {
+    "waiting": "「{{title}}」已經不在清單上，還在確認有沒有開工。",
+    "failed": "「{{title}}」已經不在清單上：{{reason}}",
+    "never_ran": "「{{title}}」已經不在清單上，沒有開工。"
+  },
   "earlier": {
     "title": "較早的請求（{{n}}）",
     "desc": "這些可能已經處理過。Fledge 不會刪除檔案；不需要的可以自己刪，預設在 ~/.fledge/dispatch/inbox。",
