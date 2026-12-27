@@ -10,7 +10,7 @@ import threading
 import time
 import uuid
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Literal
@@ -327,8 +327,7 @@ class AgentNotFound(RuntimeError):
 
 def start_claude_session(
     *, path: str, account: str, config_dir: str, session_id: str,
-    extra_args: Sequence[str] = (), extra_env: Mapping[str, str] | None = None,
-    gate: Gate | None = None,
+    extra_args: Sequence[str] = (), gate: Gate | None = None,
 ) -> Session:
     """開一個 claude session，並記帳號活動。一般分頁與調度共用。
 
@@ -341,7 +340,7 @@ def start_claude_session(
     options = {
         "command": [*command, *extra_args],
         "cwd": path,
-        "env_overrides": {**(extra_env or {}), "CLAUDE_CONFIG_DIR": str(Path(config_dir).expanduser())},
+        "env_overrides": {"CLAUDE_CONFIG_DIR": str(Path(config_dir).expanduser())},
         "project_path": path,
         "account": account,
         "session_id": session_id,

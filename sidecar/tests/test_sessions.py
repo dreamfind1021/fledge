@@ -1502,12 +1502,11 @@ def test_extra_args_are_appended_verbatim(tracked, monkeypatch):
     captured = _capture_bridge_create(monkeypatch, "s1")
     extra = ("--name", "w1", "--", "第一行\n--model x")
     sr.start_claude_session(path="/p", account="work", config_dir="~/c", session_id="s1", extra_args=extra,
-                            extra_env={"FLEDGE_X": "1", "CLAUDE_CONFIG_DIR": "/wrong"},
                             gate=lambda create: create())
     assert captured["command"][:1] == ["/opt/bin/claude"]
     assert tuple(captured["command"][1:]) == extra
     # 帳號的資料夾一定以呼叫端指定的帳號為準，否則工作會跑在別的帳號上
-    assert captured["env_overrides"] == {"FLEDGE_X": "1", "CLAUDE_CONFIG_DIR": str(Path("~/c").expanduser())}
+    assert captured["env_overrides"] == {"CLAUDE_CONFIG_DIR": str(Path("~/c").expanduser())}
     assert captured.get("tracked") is True
 
 
