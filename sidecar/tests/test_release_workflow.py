@@ -267,9 +267,9 @@ def _run_step(label: str, tmp_path: Path, env: dict, cwd: Path | None = None):
 
 
 _EXPECTED_ORDER = [
-    "actions/checkout@v4",
-    "actions/setup-python@v5",
-    "actions/setup-node@v4",
+    "actions/checkout@v7",
+    "actions/setup-python@v7",
+    "actions/setup-node@v7",
     "dtolnay/rust-toolchain@stable",
     "Version guard (format + tag base == tauri.conf.json)",
     _REFUSE,
