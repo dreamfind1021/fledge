@@ -436,7 +436,18 @@ describe("按鈕的位置變了", () => {
   const two = [item({ id: "p1", title: "第一張", snapshot: long(9) }), item({ id: "p2", title: "第二張" })];
   const showing = (items: LaunchItem[], inbox: LaunchItem[] = [], over: Partial<DispatchState> = {}) =>
     state({ runs: [run(items)], inbox: folder(inbox), ...over });
-  const isPaused = () => document.querySelector(".dispatch-moved.is-on") !== null;
+  const isPaused = () => useDispatchStore.getState().isMoving;
+  /** 停 1 秒的期間按「同意」：只打開確認框、寫的就是按下去的那一張，沒有開工；同一張不能勾。看完用 Esc 關掉。 */
+  const onlyAsks = async (title: string) => {
+    expect(isPaused()).toBe(true);
+    const before = launched.length;
+    const tick = within(card(title)).queryByRole<HTMLInputElement>("checkbox");
+    if (tick) expect(tick.disabled).toBe(true);
+    await click(agree(title));
+    expect(box()!.querySelector("li strong")!.textContent).toBe(title);
+    await act(async () => { fireEvent.keyDown(window, { key: "Escape" }); });
+    expect([box(), launched.length]).toEqual([null, before]);
+  };
   const other = { ...run([item({ id: "z", title: "另一輪的", run_id: "r2" })]), run_id: "r2" };
   const tabOf = (runId: string) => screen.getAllByRole("button").find((b) => b.className === "dispatch-run" && b.textContent!.includes(runId))!;
   let layout: ReturnType<typeof fakeLayout>;
@@ -457,18 +468,18 @@ describe("按鈕的位置變了", () => {
     ["上面那張寫到一半", showing([item({ id: "p1", title: "第一張", fingerprint: "half", blocked: "unreadable", snapshot: null }), two[1]])],
     ["上面那張換版變短", showing([item({ id: "p1", title: "第一張", fingerprint: "new", snapshot: long(1) }), two[1]])],
     ["上面出現警告", showing(two, [], { config_readable: false })],
-  ])("%s：1 秒內按哪一張都不送出、也不能勾，旁邊說明；之後恢復", async (_name, next) => {
+  ])("%s：1 秒內不能勾；按哪一張的同意都只打開那一張的確認框；之後恢復", async (_name, next) => {
     await open(showing(two));
     expect(isPaused()).toBe(false);
     await show(next);
     for (const el of document.querySelectorAll<HTMLElement>(".dispatch-card")) {
-      if (button(en.card.agree, el) === null) continue;
-      expect(el.querySelector(".dispatch-moved.is-on")?.textContent).toBe(en.card.moved);
-      await consent(button(en.card.agree, el));
+      const yes = button(en.card.agree, el);
+      if (yes === null) continue;
+      if (yes.disabled) expect(button(en.card.seen, el)!.disabled).toBe(true);      // 換過版、還沒說看過的那一張
+      else await onlyAsks(el.getAttribute("aria-label")!);
     }
     expect(launched).toEqual([]);
     expect(screen.getAllByRole<HTMLInputElement>("checkbox").every((c) => c.disabled)).toBe(true);
-    cannotAsk([two[1]]);                 // 畫面還沒跟上時按到也一樣
     await wait(900);
     expect(isPaused()).toBe(true);
     await wait(200);
@@ -485,7 +496,7 @@ describe("按鈕的位置變了", () => {
     await consent(agree("甲"));
     await wait(2000);                                      // 和輪詢對齊，下面讀到新內容之後才還在那 1 秒裡
     await show(state({ inbox: folder(three.slice(1)), runs: [run([])] }));
-    await consent(agree("丙"));
+    await onlyAsks("丙");
     expect(ids()).toEqual([["甲"]]);
   });
 
@@ -501,9 +512,7 @@ describe("按鈕的位置變了", () => {
     await open(showing(two));
     await consent(agree("第一張"));
     expect(card("第一張").textContent).toContain(en.status.exited);
-    await consent(agree("第二張"));
-    expect(launched).toHaveLength(1);
-    await wait(1100);
+    await onlyAsks("第二張");
     await consent(agree("第二張"));
     expect(launched).toHaveLength(2);
   });
@@ -519,7 +528,7 @@ describe("按鈕的位置變了", () => {
     expect(isPaused()).toBe(false);
   });
 
-  it("批次同意、手動開工的「開始」也一起停；「看過了」也是", async () => {
+  it("停的只有「看過了」與勾選；「同意勾選的」「開始」最多打開確認框，不停", async () => {
     await open(showing(two));
     await click(pick("第二張"));
     await click(button(en.new.button));
@@ -527,7 +536,9 @@ describe("按鈕的位置變了", () => {
     const batch = () => button(fill(en.card.agree_picked, { n: 1 }))!;
     expect([batch().disabled, button(en.new.confirm)!.disabled]).toEqual([false, false]);
     await show(showing([item({ id: "p1", title: "第一張", fingerprint: "new", snapshot: long(1) }), two[1]]));
-    expect([batch().disabled, button(en.new.confirm)!.disabled, button(en.card.seen)!.disabled]).toEqual([true, true, true]);
+    expect([batch().disabled, button(en.new.confirm)!.disabled, button(en.card.seen)!.disabled]).toEqual([false, false, true]);
+    expect(document.querySelector(".dispatch-renewed .dispatch-moved.is-on")?.textContent).toBe(en.card.moved);
+    expect(document.querySelectorAll(".dispatch-moved")).toHaveLength(1);      // 不停的按鈕旁邊不說
     await wait(1100);
     expect([batch().disabled, button(en.new.confirm)!.disabled, button(en.card.seen)!.disabled]).toEqual([false, false, false]);
   });
@@ -611,16 +622,14 @@ describe("按鈕的位置變了", () => {
   });
 
   it.each<[string, () => HTMLElement]>([["已經選著的那一輪", () => tabOf("r1")], ["另一張的勾選", () => pick("第三張")]])(
-    "剛按下%s、同一刻讀到換過順序的內容：不能同意換到那個位置的別張", async (_name, target) => {
+    "剛按下%s、同一刻讀到換過順序的內容：按到換過來的那張，只會打開它的確認框", async (_name, target) => {
       const three = [...two, item({ id: "p3", title: "第三張" })];
       await open(showing(three));
       await act(async () => {
         fireEvent.click(target());
         useDispatchStore.setState((s) => ({ data: { ...s.data!, runs: [run([three[1], three[0], three[2]])] } }));
       });
-      expect(isPaused()).toBe(true);
-      await consent(agree("第二張"));
-      expect(launched).toEqual([]);
+      await onlyAsks("第二張");
     });
 
   it("較早的請求變成目前的，按鈕沒有移動：第一下不能直接開工", async () => {
@@ -630,9 +639,7 @@ describe("按鈕的位置變了", () => {
     layout.isHidden = true;                                // 每個按鈕量到的位置都一樣
     await act(async () => { fireEvent.scroll(scroller()); });
     await show(showing([], [inboxItem()]));
-    await consent(agree("請求 i1"));
-    expect(launched).toEqual([]);
-    await settle();
+    await onlyAsks("請求 i1");
     await consent(agree("請求 i1"));
     expect(launched).toHaveLength(1);
   });
@@ -677,19 +684,17 @@ describe("按鈕的位置變了", () => {
     expect(await everPaused(500)).toBe(false);
   });
 
-  it("面板剛出現：1 秒內按不到，第一次打開和切回來都一樣；藏著時才來的卡片也是", async () => {
+  it("面板剛出現：1 秒內不能勾、同意只打開確認框，第一次打開和切回來都一樣；藏著時才來的卡片也是", async () => {
     current = showing(two);
     const Shown = ({ isActive }: { isActive: boolean }) => { useDispatchPoller(); useDispatchLaunches(); return <><Dispatch isActive={isActive} /><LaunchConfirm /></>; };
     const ui = render(<Shown isActive />);
     await wait();
-    await consent(agree("第一張"));
-    expect(launched).toEqual([]);
+    await onlyAsks("第一張");
     await settle();
     ui.rerender(<Shown isActive={false} />);
     await show(showing([item({ id: "p0", title: "沒看過的" }), ...two]));
     ui.rerender(<Shown isActive />);
-    await consent(agree("沒看過的"));
-    expect(launched).toEqual([]);
+    await onlyAsks("沒看過的");
     await settle();
     await consent(agree("沒看過的"));
     expect(ids()).toEqual([["p0"]]);
@@ -716,9 +721,7 @@ describe("按鈕的位置變了", () => {
       expect(isPaused()).toBe(false);                      // 按鈕沒有移動就不停
       layout.shift = 40;
       await resized();
-      expect(isPaused()).toBe(true);
-      await consent(agree("第二張"));
-      expect(launched).toEqual([]);
+      await onlyAsks("第二張");
       await settle();
       await consent(agree("第二張"));
       expect(ids()).toEqual([["p2"]]);
@@ -739,14 +742,13 @@ describe("按鈕的位置變了", () => {
     });
   });
 
-  it("蓋在面板上的框一消失：1 秒內按不到，連按兩下的第二下不能同意底下的卡片", async () => {
+  it("蓋在面板上的框一消失：1 秒內不能勾，連按兩下的第二下最多打開底下那張的確認框", async () => {
     await open(showing(two));
     await act(async () => { useAppStore.setState({ modalOpen: true }); });
     await wait(4000);
     await act(async () => { useAppStore.setState({ modalOpen: false }); });
     expect(isPaused()).toBe(true);
-    await consent(agree("第一張"));
-    expect(launched).toEqual([]);
+    await onlyAsks("第一張");
     await settle();
     await consent(agree("第一張"));
     expect(ids()).toEqual([["p1"]]);
@@ -767,8 +769,7 @@ describe("按鈕的位置變了", () => {
     await wait(600);
     ui.rerender(<Side x={null} />);
     await wait(600);
-    await consent(agree("第一張"));
-    expect(launched).toEqual([]);
+    await onlyAsks("第一張");
     await wait(500);
     await consent(agree("第一張"));
     expect(ids()).toEqual([["p1"]]);
@@ -784,20 +785,18 @@ describe("按鈕的位置變了", () => {
       expect(isPaused()).toBe(true);
     }
     await wait(900);
-    await consent(agree("第一張"));
-    expect(launched).toEqual([]);
+    await onlyAsks("第一張");
     await wait(200);
     expect(isPaused()).toBe(false);
   });
 
-  it("在面板外面按一下：1 秒內按不到，按掉的東西底下可能就是別張卡片；在面板裡面按不算", async () => {
+  it("在面板外面按一下：1 秒內不能勾、同意只打開確認框，按掉的東西底下可能就是別張卡片；在面板裡面按不算", async () => {
     await open(showing(two));
     const banner = document.body.appendChild(document.createElement("button"));
     banner.addEventListener("click", (e) => { e.stopPropagation(); banner.remove(); });
     await click(banner);
     expect(isPaused()).toBe(true);
-    await consent(agree("第一張"));
-    expect(launched).toEqual([]);
+    await onlyAsks("第一張");
     await settle();
     await click(card("第一張").querySelector("dd"));
     expect(isPaused()).toBe(false);
@@ -818,7 +817,6 @@ describe("按鈕的位置變了", () => {
       await event();
       await wait(3000);
       expect(isPaused()).toBe(true);
-      cannotAsk([two[0]]);
     }
     await act(async () => { useAppStore.setState({ modalOpen: false }); });
     await settle();
@@ -873,7 +871,7 @@ describe("按了同意之後，那張卡片從清單上消失", () => {
     fakeLayout();
     let answer!: (r: Response) => void;
     onLaunch = () => new Promise((r) => { answer = r; });
-    const paused = () => document.querySelector(".dispatch-moved.is-on") !== null;
+    const paused = () => useDispatchStore.getState().isMoving;
     await open(state({ runs: [run(two)] }));
     await consent(agree("第一張"));
     await wait(2000);                                      // 停完，也和輪詢對齊
@@ -886,10 +884,10 @@ describe("按了同意之後，那張卡片從清單上消失", () => {
       await step();
       if (step === steps[1]) continue;                     // 只是換字、多一顆在同一列的按鈕，下面的沒有移動
       expect(paused()).toBe(true);
-      await consent(agree("第二張"));
-      expect(launched).toHaveLength(1);
+      expect(pick("第二張").disabled).toBe(true);
       await settle();
       expect(paused()).toBe(false);
+      expect(pick("第二張").disabled).toBe(false);
     }
   });
 

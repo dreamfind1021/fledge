@@ -58,8 +58,17 @@ describe("開工只有一條路", () => {
     expect(found(/\bisAskReady: true\b/g)).toEqual({ [LAUNCH]: 1 });
   });
 
+  it("正式程式不引用測試用的工具：launchDirectly 會自己把兩步走完", () => {
+    expect(found(/["'][^"']*testing\/[^"']*["']/g)).toEqual({});
+  });
+
   it("沒有程式代替使用者去按按鈕", () => {
     expect(found(/\.click\(\)/g)).toEqual({});
+  });
+
+  it("會走向開工的六種控制項都標了 data-guard：少量一顆，勾選的 1 秒保護會悄悄變弱", () => {
+    expect([...code(RAW[CARDS]).matchAll(/data-guard=(?:\{guardKey\(([^,]+),|"(\w+)")/g)].map((m) => m[1] ?? m[2]))
+      .toEqual(['"seen"', '"pick"', '"agree"', "batch", 'item.maybe_processed ? "ask" : "agree"', '"start"']);
   });
 
   it("確認與送出的每一步都不看 isMoving", () => {

@@ -58,7 +58,6 @@ export function lastFailure(item: LaunchItem): LaunchResult | null {
 export function useAttemptStatus(item: LaunchItem): AttemptStatus {
   // 任何一個變了就重算
   useAppStore((s) => s.isCovered);
-  useDispatchStore((s) => s.isMoving);
   useDispatchStore((s) => s.attempts);
   useDispatchStore((s) => s.results);
   return statusOf(item);
@@ -80,9 +79,10 @@ export const isDone = (item: LaunchItem) => {
   return item.state === "created" || (typeof status === "object" && status.outcome === "created");
 };
 
-/** 現在按「同意」有沒有用。給畫面決定按鈕要不要停用。 */
+/** 現在按「同意」有沒有用。給畫面決定按鈕要不要停用。
+ *  不看 `isMoving`：按到別張最多打開確認框，框上認得出是哪一張。會改寫紀錄的（看過了、勾選）由它們自己看。 */
 export function canLaunch(item: LaunchItem, lang = useDispatchStore.getState().sent?.lang): boolean {
-  return !useAppStore.getState().isCovered && !useDispatchStore.getState().isMoving && isLaunchable(item, lang);
+  return !useAppStore.getState().isCovered && isLaunchable(item, lang);
 }
 
 /** 這一張現在能不能開。`lang` 是這張卡片用哪個語言組的：換了語言，前言就和使用者看到的不同。
@@ -224,10 +224,10 @@ export function askLaunch(
   const ready = items.slice(0, LAUNCH_BATCH_MAX);
   if (data === null || lang === undefined || asking !== null || useAppStore.getState().isCovered
     || ready.length === 0 || !ready.every((item) => isLaunchable(item, lang))) return on.onRefused("outdated");
-  // 較早的請求：這一下同時算看過新的內容。其他的沒看過就不能問
+  // 較早的請求：這一下同時算看過新的內容，會改寫紀錄，所以位置剛變過時不算。其他的沒看過就不能問
   const wasUnseen = !ready.every(isSeenVersion);
   if (wasUnseen && (ready.length !== 1 || !ready[0].maybe_processed)) return on.onRefused("outdated");
-  if (isMoving) return on.onRefused("moved");
+  if (wasUnseen && isMoving) return on.onRefused("moved");
   const place = readPlace();
   if (place === null || !isRoomy(place)) return on.onRefused("narrow");
   if (!isAllBelow(GO_BOTTOM) || (from.press !== null && from.press.clientY < GO_BOTTOM + CLEAR_PX)) return on.onRefused("moved");

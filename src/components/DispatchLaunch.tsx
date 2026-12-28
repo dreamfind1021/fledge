@@ -108,7 +108,7 @@ function StatusLine({ item, status }: { item: LaunchItem; status: AttemptStatus 
 /** 給 `useSteadyButtons` 認按鈕用。按下去做的事不同，名稱就要不同。帶著版本：同一個位置換成下一版的按鈕，也算換了一個。 */
 const guardKey = (what: string, item: LaunchItem) => `${what}:${cardKey(item)}:${item.fingerprint}`;
 
-/** 按鈕的位置剛變過，暫時不能按。字一直占著位置，出現時才不會又推動按鈕。 */
+/** 按鈕的位置剛變過，暫時不能按。只放在還會停的按鈕旁邊：「看過了」、換過版的較早請求。字一直占著位置，出現時才不會又推動按鈕。 */
 function MovedNote() {
   const { t } = useTranslation("dispatch");
   const isMoving = useDispatchStore((s) => s.isMoving);
@@ -209,6 +209,7 @@ function Card({ item, status, tone, pick, actions, refusal, isRenewed, canMarkSe
         {isRenewed && (
           <div className="dispatch-renewed">
             <p className="dispatch-warn" role="status">{t("card.renewed")}</p>
+            {canMarkSeen && <MovedNote />}
             {canMarkSeen && (
               <button type="button" className="dispatch-btn" data-guard={guardKey("seen", item)}
                 disabled={isMoving || isCovered} onClick={() => markSeen(item)}>{t("card.seen")}</button>
@@ -221,7 +222,6 @@ function Card({ item, status, tone, pick, actions, refusal, isRenewed, canMarkSe
         <RefusalNote reason={refusal} />
         {actions !== undefined && (
           <div className="dispatch-actions">
-            <MovedNote />
             {actions}
           </div>
         )}
@@ -245,12 +245,13 @@ function ProposalCard({ item, isPicked, canPickMore, onPick }: {
   const [refusal, report] = useRefusalNotice(item.fingerprint);
   const isSeen = useSeenVersion(item);
   const isOpen = isOffered(item);
+  const isMoving = useDispatchStore((s) => s.isMoving);
   return (
     <Card
       key={item.fingerprint} item={item} status={status} tone="proposal" refusal={refusal} isRenewed={!isSeen} canMarkSeen
       pick={isOpen && (
         <label className="dispatch-pick">
-          <input type="checkbox" data-guard={guardKey("pick", item)} checked={isPicked} disabled={!isSeen || !canLaunch(item) || (!isPicked && !canPickMore)} onChange={onPick} />
+          <input type="checkbox" data-guard={guardKey("pick", item)} checked={isPicked} disabled={isMoving || !isSeen || !canLaunch(item) || (!isPicked && !canPickMore)} onChange={onPick} />
           {t("card.pick")}
         </label>
       )}
@@ -267,7 +268,6 @@ export function ProposalCards({ run }: { run: RunView }) {
   const { t } = useTranslation("dispatch");
   useDispatchStore((s) => s.attempts);          // 送出之後就不能再勾
   useAppStore((s) => s.isCovered);
-  useDispatchStore((s) => s.isMoving);
   const [picked, setPicked] = useState<{ id: string; fingerprint: string }[]>([]);
   const items = run.proposals.items;
   // 照勾選的順序。內容變了、不見了、不能開了的，都不算勾著
@@ -293,7 +293,6 @@ export function ProposalCards({ run }: { run: RunView }) {
       ))}
       {chosen.length > 0 && (
         <div className="dispatch-batch">
-          <MovedNote />
           <button type="button" className="dispatch-btn dispatch-btn-primary" data-guard="batch"
             disabled={!chosen.every((i) => canLaunch(i))}
             onClick={(e) => openConfirm(e, chosen, report, { onSent: () => setPicked([]) })}>{t("card.agree_picked", { n: chosen.length })}</button>
@@ -348,14 +347,19 @@ function InboxCard({ item }: { item: LaunchItem }) {
   const status = useAttemptStatus(item);
   const [refusal, report] = useRefusalNotice(item.fingerprint);
   const isSeen = useSeenVersion(item);
+  const isMoving = useDispatchStore((s) => s.isMoving);
+  const willMarkSeen = item.maybe_processed && !isSeen;
   return (
     <Card
       key={`${i18n.language}:${item.fingerprint}`} item={item} status={status} tone="inbox" refusal={refusal}
       isRenewed={!isSeen} canMarkSeen={!item.maybe_processed}
       actions={isOffered(item) ? (
-        <button type="button" className="dispatch-btn dispatch-btn-primary" data-guard={guardKey(item.maybe_processed ? "ask" : "agree", item)}
-          disabled={(!isSeen && !item.maybe_processed) || !canLaunch(item)}
-          onClick={(e) => openConfirm(e, [item], report)}>{t("card.agree")}</button>
+        <>
+          {willMarkSeen && <MovedNote />}
+          <button type="button" className="dispatch-btn dispatch-btn-primary" data-guard={guardKey(item.maybe_processed ? "ask" : "agree", item)}
+            disabled={(!isSeen && !item.maybe_processed) || (willMarkSeen && isMoving) || !canLaunch(item)}
+            onClick={(e) => openConfirm(e, [item], report)}>{t("card.agree")}</button>
+        </>
       ) : undefined}
     />
   );

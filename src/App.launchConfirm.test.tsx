@@ -145,6 +145,13 @@ describe("背景", () => {
     expect([box(), isInert(), useAppStore.getState().modalOpen]).toEqual([null, false, false]);
   });
 
+  it("關框之後焦點馬上回到按下去的那一顆，不必等 1 秒", async () => {
+    await ask();
+    await act(async () => { fireEvent.keyDown(window, { key: "Escape" }); });
+    expect(useDispatchStore.getState().isMoving).toBe(true);
+    expect(document.activeElement).toBe(agree());
+  });
+
   it("點框外面的暗色區域：不關", async () => {
     await ask();
     await click(".launch-overlay");

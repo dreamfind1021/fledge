@@ -580,6 +580,39 @@ describe("看過哪一版", () => {
   });
 });
 
+describe("畫面剛動過的 1 秒內", () => {
+  const move = () => act(() => { useDispatchStore.setState({ isMoving: true }); });
+
+  it.each(["提案", "批次", "收件匣", "較早的請求", "開始"])("%s：不停用，打開的框寫的是按下去的那一張", async (name) => {
+    const { show, button, ids, says } = PATHS[name];
+    await show();
+    await settle();
+    move();
+    expect(button().disabled).toBe(false);
+    press(button(), at(AGREE_Y));
+    expect(isOpen()).toBe(true);
+    for (const word of says) expect($(".launch-overlay")!.textContent).toContain(word);
+    confirm();
+    expect(sent()).toEqual([ids]);
+  });
+
+  it("會改寫紀錄的照舊停用：勾選、「看過了」、換過版的較早請求；後兩種旁邊有說明", () => {
+    start([item("a"), item("b")], [letter("i", { maybe_processed: true })]);
+    expandEarlier();
+    arrive(state([item("a", { fingerprint: "x" }), item("b")], [letter("i", { maybe_processed: true, fingerprint: "x" })]));
+    pass(1100);
+    const seen = () => card("a").querySelector<HTMLButtonElement>(".dispatch-renewed button")!;
+    const writers = () => [checkbox("b").disabled, seen().disabled, agree("i").disabled];
+    expect(writers()).toEqual([false, false, false]);
+    move();
+    expect(writers()).toEqual([true, true, true]);
+    const notes = [...document.querySelectorAll(".dispatch-moved.is-on")];
+    expect(notes.map((el) => el.closest("article")!.getAttribute("aria-label"))).toEqual(["標題 i", "標題 a"]);
+    act(() => handler(seen(), "onClick")({}));
+    expect(store().seen["b1:proposal:r1:a"]).toBe("f-a");
+  });
+});
+
 describe("批次與勾選", () => {
   const three = [item("a"), item("b"), item("c")];
   const batch = () => $(".dispatch-batch .dispatch-btn-primary");
