@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // 開工的兩步：什麼時候開得了確認框、什麼時候作廢、什麼時候送得出去。真的 store、面板與確認框，假的版面與 sidecar。
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook } from "@testing-library/react";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 vi.mock("./dispatchApi", async (original) => ({
@@ -17,7 +17,7 @@ import { useAppStore } from "../store/useAppStore";
 import { now, useDispatchStore, type Asking, type Attempt } from "../store/useDispatchStore";
 import { AGREE_Y, fakeLaunchLayout, fakeLayout, GO_Y, type LaunchLayout } from "../testing/fakeLayout";
 import { fetchManualDraft, postLaunch, type DispatchState, type LaunchItem } from "./dispatchApi";
-import { askLaunch, confirmAsk, endAsk, endAskAbout } from "./dispatchLaunch";
+import { askLaunch, confirmAsk, endAsk, endAskAbout, useDispatchLaunches } from "./dispatchLaunch";
 
 const item = (id: string, over: Partial<LaunchItem> = {}): LaunchItem => ({
   kind: "proposal", run_id: "r1", id, title: `標題 ${id}`, mtime: null, state: "pending", blocked: null, maybe_processed: false, fingerprint: `f-${id}`, result: null,
@@ -909,11 +909,14 @@ describe("沒開成的說明", () => {
 describe("框開著時請求變了、卡片自己說不出來：由面板的標題列說一次", () => {
   const LOST = zh.status.changed;
   const pair = [item("a"), item("b")];
+  const times = () => said().split(LOST).length - 1;
   const pickBoth = () => {
     start(pair);
     for (const { id } of pair) { act(() => checkbox(id).click()); pass(1100); }
     press($(".dispatch-batch .dispatch-btn-primary"), at(AGREE_Y));
   };
+  /** 甲的框開著時，甲消失了。 */
+  const lose = () => { start(pair); ask(); arrive(state([pair[1]])); };
 
   it.each<[string, () => void, DispatchState]>([
     ["單張消失", () => { start(pair); ask(); }, state([pair[1]])],
@@ -923,14 +926,28 @@ describe("框開著時請求變了、卡片自己說不出來：由面板的標�
   ])("%s", (_name, open, changed) => {
     open();
     expect(isOpen()).toBe(true);
-    expect(said()).not.toContain(LOST);
+    expect(times()).toBe(0);
     arrive(changed);
     expect([store().asking, sent()]).toEqual([null, []]);
     expect($(".dispatch-head")!.textContent).toContain(LOST);
     arrive(changed);                       // 讀到新內容還在：2 秒就收掉的話來不及看
-    expect(said()).toContain(LOST);
-    pass(10_000);
-    expect(said()).not.toContain(LOST);
+    expect(times()).toBe(1);
+  });
+
+  it("留 10 秒：差 1 毫秒還在，到了就收掉", () => {
+    lose();
+    pass(9999);
+    expect(times()).toBe(1);
+    pass(1);
+    expect(times()).toBe(0);
+  });
+
+  it("說明在的時候，標題列裡仍然沒有任何可以按或走得進去的東西", () => {
+    lose();
+    const inside = [...$<HTMLElement>(".dispatch-head")!.querySelectorAll<HTMLElement>("*")];
+    expect(inside.length).toBeGreaterThan(2);
+    expect(inside.filter((el) => el.tabIndex >= 0 || el.matches("button, a, input, summary, [role]"))).toEqual([]);
+    for (const el of inside) expect(Object.keys(el).some((k) => k.startsWith("__reactProps$") && "onClick" in (el as unknown as Record<string, object>)[k])).toBe(false);
   });
 
   it("寫入「準備」的那一刻請求消失：也說", () => {
@@ -942,107 +959,142 @@ describe("框開著時請求變了、卡片自己說不出來：由面板的標�
     });
     ask();
     expect(store().asking).toBeNull();
-    expect(said()).toContain(LOST);
+    expect(times()).toBe(1);
+  });
+
+  it("視窗移動和請求消失同時被看見：原因是「畫面剛變動」，但卡片不見了，一樣由標題列說", () => {
+    start(pair);
+    ask();
+    expect(isOpen()).toBe(true);
+    window.screenX = 10;                   // 還沒輪到逐個畫面的檢查，內容先到
+    arrive(state([pair[1]]));
+    expect([store().asking, sent()]).toEqual([null, []]);
+    expect(times()).toBe(1);
   });
 
   it("再按一次「同意」就收掉", () => {
-    start(pair);
-    ask();
-    arrive(state([pair[1]]));
-    expect(said()).toContain(LOST);
+    lose();
+    expect(times()).toBe(1);
     pass(1100);
     ask("b");
     expect(isOpen()).toBe(true);
-    expect(said()).not.toContain(LOST);
+    expect(times()).toBe(0);
   });
 
-  it("卡片自己說得出來的不重複說：單張換版、讀取失敗、取消", () => {
-    const cases: (() => void)[] = [
-      () => arrive(state([item("a", { fingerprint: "x" }), pair[1]])),
-      () => act(() => { useAppStore.setState({ isCovered: true }); useAppStore.setState({ isCovered: false }); }),
-      () => press($(".launch-cancel"), at(GO_Y)),
+  it("面板關掉再開：只說剩下的時間，過了就不再說", () => {
+    const reopen = (closedFor: number) => {
+      cleanup();
+      pass(closedFor);
+      render(<><Dispatch isActive /><LaunchConfirm /></>);
+    };
+    lose();
+    pass(2000);
+    reopen(3000);
+    expect(times()).toBe(1);
+    pass(4999);
+    expect(times()).toBe(1);
+    pass(1);
+    expect(times()).toBe(0);
+    pass(1100);
+    lose();
+    pass(2000);
+    reopen(60_000);
+    expect(times()).toBe(0);
+  });
+
+  it("背景服務換過：上一次啟動的說明不留著", () => {
+    lose();
+    act(() => { store().resetForSidecar(); });
+    arrive(state([pair[1]], [], { boot_id: "b2" }));
+    expect(times()).toBe(0);
+  });
+
+  it("卡片自己說得出來的不重複說：單張換版、別的框開過、視窗移動、讀取失敗、取消", () => {
+    const cases: [() => void, string | null][] = [
+      [() => arrive(state([item("a", { fingerprint: "x" }), pair[1]])), zh.card.renewed],
+      [() => act(() => { useAppStore.setState({ isCovered: true }); useAppStore.setState({ isCovered: false }); }), zh.status.outdated],
+      [() => { window.screenX += 10; pass(20); }, zh.status.moved],
+      [() => act(() => { store().recordFailure(store().epoch, store().link); }), zh.status.outdated],
+      [() => press($(".launch-cancel"), at(GO_Y)), null],
     ];
-    for (const end of cases) {
+    for (const [end, says] of cases) {
       useDispatchStore.setState({ seen: {} });
       start(pair);
       ask();
       expect(isOpen()).toBe(true);
       end();
       expect(store().asking).toBeNull();
-      expect(said()).not.toContain(LOST);
+      expect(times()).toBe(0);
+      if (says !== null) expect(said()).toContain(says);
       pass(1100);
     }
   });
 });
 
-describe("按住不放的 Enter 與空白鍵：從開工的按鈕上開始按住的，到放開為止都不算", () => {
-  // 開好新的總調度會自動切到終端機：焦點換了地方，重複的按鍵會送進剛開好的程式
-  let elsewhere: HTMLTextAreaElement;
-  const got = vi.fn();
-  const key = (el: EventTarget, k: string, repeat = false, type = "keydown") => {
-    const e = new KeyboardEvent(type, { key: k, repeat, bubbles: true, cancelable: true });
-    act(() => { el.dispatchEvent(e); });
-    return e;
+describe("新的總調度開好了：分頁在背景開，畫面留在調度面板，由標題列說", () => {
+  const OPENED = zh.status.opened;
+  const head = () => $(".dispatch-head")!.textContent!;
+  const newTabs = () => useAppStore.getState().tabs.filter((t) => t.dispatch).map((t) => t.sessionId);
+  /** 先前同意的那一個開好了，接著讀到含它的狀態。 */
+  const open = (role: "dispatcher" | "worker" = "dispatcher", over: Partial<DispatchState["runs"][number]> = {}) => {
+    const s = state([item("a"), item("b")]);
+    const second = { ...s.runs[0], run_id: "r2", proposals: folder([]), dispatcher: { ...s.runs[0].dispatcher, session_id: "d2" },
+      workers: [{ ws: "w2", session_id: "s2", title: "工作", project_path: "/p/app", account: "work" }], ...over };
+    act(() => { useDispatchStore.setState({ arrivals: [{ bootId: "b1", runId: "r2", sessionId: role === "dispatcher" ? "d2" : "s2", role,
+      ws: role === "dispatcher" ? null : "w2", launchedAt: now(), link: store().link, afterSeq: seq }] }); });
+    arrive({ ...s, runs: [s.runs[0], second] });
   };
-  beforeEach(() => {
-    elsewhere = document.body.appendChild(document.createElement("textarea"));
-    elsewhere.addEventListener("keydown", got);
-    got.mockReset();
-  });
-  afterEach(() => { window.dispatchEvent(new Event("blur")); elsewhere.remove(); });
-  const ways: Record<string, () => Element> = {
-    確認開工: () => { start([item("a")]); ask(); return $(".launch-go")!; },
-    取消: () => { start([item("a")]); ask(); return $(".launch-cancel")!; },
-    同意: () => { start([item("a")]); return agree("a"); },
-  };
+  beforeEach(() => { renderHook(() => useDispatchLaunches()); start([item("a"), item("b")]); });
 
-  it.each(Object.keys(ways).flatMap((way) => [[way, "Enter"], [way, " "]]))("在「%s」上按住「%s」，焦點換到別處：收不到重複的，放開後重新按的收得到", (way, k) => {
-    expect(key(ways[way](), k).defaultPrevented).toBe(false);
-    for (let i = 0; i < 3; i += 1) expect(key(elsewhere, k, true).defaultPrevented).toBe(true);
-    expect(got).not.toHaveBeenCalled();
-    key(elsewhere, k, false, "keyup");
-    expect(key(elsewhere, k).defaultPrevented).toBe(false);
-    expect(key(elsewhere, k, true).defaultPrevented).toBe(false);      // 在別處按住的，照常重複
-    expect(got).toHaveBeenCalledTimes(2);
+  it("多一個分頁，目前的分頁、焦點、看著的那一輪都不變；標題列說開好了，留 10 秒", () => {
+    agree("b").focus();
+    open();
+    expect(newTabs()).toEqual(["d2"]);
+    expect(useAppStore.getState().activeTabId).toBe("t");
+    expect(document.activeElement).toBe(agree("b"));
+    expect([...document.querySelectorAll(".dispatch-run")].map((b) => b.getAttribute("aria-pressed"))).toEqual(["true", "false"]);
+    expect(head()).toContain(OPENED);
+    pass(9999);
+    expect(head()).toContain(OPENED);
+    pass(1);
+    expect(head()).not.toContain(OPENED);
   });
 
-  it("沒收到放開（放開時在別的視窗）：視窗失焦、或重新按下，都當成放開了", () => {
-    key(ways.同意(), "Enter");
-    act(() => { window.dispatchEvent(new Event("blur")); });
-    expect(key(elsewhere, "Enter", true).defaultPrevented).toBe(false);
-    key(agree("a"), "Enter");
-    expect(key(elsewhere, "Enter").defaultPrevented).toBe(false);
-    expect(key(elsewhere, "Enter", true).defaultPrevented).toBe(false);
-    expect(got).toHaveBeenCalledTimes(3);
+  it("另一張的確認框開著：不會關掉，照樣確認得了", () => {
+    ask();
+    open();
+    expect([newTabs(), isOpen()]).toEqual([["d2"], true]);
+    pass(1100);
+    confirm();
+    expect(sent()).toEqual([["a"]]);
   });
 
-  it("放開就把監聽全部拆掉", () => {
-    const [add, remove] = [vi.spyOn(window, "addEventListener"), vi.spyOn(window, "removeEventListener")];
-    const about = (spy: typeof add | typeof remove) => spy.mock.calls.filter(([type]) => /^key|^blur$/.test(type)).map(([type, fn, capture]) => [type, fn, capture ?? false]);
-    const button = ways.同意();
-    add.mockClear();
-    key(button, "Enter");
-    expect(about(add).map(([type]) => type)).toEqual(["keydown", "keyup", "blur"]);
-    remove.mockClear();
-    key(elsewhere, "Enter", false, "keyup");
-    expect(about(remove)).toEqual(about(add));
+  it("不推動任何按鈕，也不是可以按的東西", () => {
+    open();
+    const note = $(".dispatch-head-note")!;
+    expect([note.tagName, note.tabIndex, note.closest(".dispatch-root")]).toEqual(["P", -1, null]);
   });
 
-  it("只攔那一個鍵；裡面的元素失焦不算視窗失焦", () => {
-    key(ways.同意(), "Enter");
-    act(() => { agree("a").focus(); elsewhere.focus(); });
-    for (const k of ["a", " ", "Tab", "ArrowDown"]) expect(key(elsewhere, k, true).defaultPrevented).toBe(false);
-    expect(got).toHaveBeenCalledTimes(4);
-    expect(key(elsewhere, "Enter", true).defaultPrevented).toBe(true);
+  it("工作分頁不說：它開在哪裡，卡片與清單都寫著", () => {
+    open("worker");
+    expect(newTabs()).toEqual(["s2"]);
+    expect(useAppStore.getState().activeTabId).toBe("t");
+    expect(head()).not.toContain(OPENED);
   });
 
-  it("沒有從開工的按鈕上按住：一個監聽都沒有裝，別處的按鍵完全不經過這裡", () => {
-    start([item("a")]);
-    const add = vi.spyOn(window, "addEventListener");
-    for (const k of ["Enter", " ", "a"]) for (const repeat of [false, true]) expect(key(elsewhere, k, repeat).defaultPrevented).toBe(false);
-    key(agree("a"), "a");
-    key(agree("a"), "Tab");
-    expect(add.mock.calls.filter(([type]) => /^key|blur/.test(type))).toEqual([]);
-    expect(got).toHaveBeenCalledTimes(6);
+  it("沒有掛上分頁就不說：那一輪已經結束", () => {
+    open("dispatcher", { active: false, ended_reason: "closed" });
+    expect(newTabs()).toEqual([]);
+    expect(head()).not.toContain(OPENED);
+  });
+
+  it("一次只說一句，說最後發生的那一件", () => {
+    open();
+    pass(1100);
+    ask();
+    expect(head()).not.toContain(OPENED);      // 再按「同意」就收掉
+    arrive(state([item("b")]));
+    expect(head()).toContain(zh.status.changed);
+    expect(head()).not.toContain(OPENED);
   });
 });

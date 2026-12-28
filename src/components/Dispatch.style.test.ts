@@ -131,8 +131,8 @@ describe("Dispatch.css 的規矩", () => {
   });
 
   it("標題列的說明排在 .dispatch-warn 後面：同樣的邊距才是它的，不會撐出固定高度的標題列", () => {
-    expect(base.indexOf(".dispatch-lost {")).toBeGreaterThan(base.indexOf(".dispatch-warn {"));
-    expect(decl(base, ".dispatch-lost", "padding")).toBe("4px 10px");
+    expect(base.indexOf(".dispatch-head-note {")).toBeGreaterThan(base.indexOf(".dispatch-warn {"));
+    expect(decl(base, ".dispatch-head-note", "padding")).toBe("4px 10px");
   });
 
   it("「看過了」那一列的「清單剛變動」自己占一行、排在後面：不和按鈕搶寬度，不會把它擠到別的位置", () => {

@@ -4,12 +4,12 @@ import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type Rea
 import { Trans, useTranslation } from "react-i18next";
 import { fetchManualDraft, readDispatcherProject, type DispatchLang, type LaunchItem, type LaunchResult, type RunView } from "../lib/dispatchApi";
 import {
-  askLaunch, canLaunch, cardKey, dismissResult, endAskAbout, forgetLostAsk, ignoreRepeat, isArriving, isDone, isManualPending, isOffered, isSeenVersion, lastFailure,
+  askLaunch, canLaunch, cardKey, dismissResult, endAskAbout, forgetHeadNote, ignoreRepeat, isArriving, isDone, isManualPending, isOffered, isSeenVersion, lastFailure,
   LAUNCH_BATCH_MAX, markSeen, pressOf, useAttemptStatus, type AttemptStatus,
 } from "../lib/dispatchLaunch";
 import { currentLang } from "../lib/dispatchPoll";
 import { isDispatchMounted, useAppStore } from "../store/useAppStore";
-import { useDispatchStore, type AskRefusal, type Sent } from "../store/useDispatchStore";
+import { elapsed, useDispatchStore, type AskRefusal, type Sent } from "../store/useDispatchStore";
 
 type Snapshot = NonNullable<LaunchItem["snapshot"]>;
 
@@ -151,19 +151,21 @@ function RefusalNote({ reason }: { reason: AskRefusal | null }) {
   return reason && <p className="dispatch-warn" role="status">{t(`status.${reason}`)}</p>;
 }
 
-const LOST_NOTE_MS = 10_000;
+const HEAD_NOTE_MS = 10_000;
 
-/** 請求變了、框關掉，而卡片自己說不出來。放在不會捲動的標題列：在哪裡都看得到，出現和消失也不會推動按鈕。
- *  留 10 秒，或到下一次按「同意」。 */
-export function LostAskNote() {
+/** 標題列上的一句話：請求變了而這次沒有開工、或新的總調度開好了。放在標題列，捲到哪裡、看著哪一輪都看得到，
+ *  出現時也不會推動按鈕；不能放可以按的東西。留 10 秒，或到下一次按「同意」。 */
+export function HeadNote() {
   const { t } = useTranslation("dispatch");
-  const isLost = useDispatchStore((s) => s.isAskLost);
-  useEffect(() => {
-    if (!isLost) return;
-    const timer = window.setTimeout(forgetLostAsk, LOST_NOTE_MS);
+  const note = useDispatchStore((s) => s.headNote);
+  useLayoutEffect(() => {      // 面板關掉期間到期的，再開時畫出來之前就收掉
+    if (note === null) return;
+    const left = HEAD_NOTE_MS - elapsed(note.at);
+    if (left <= 0) return forgetHeadNote();
+    const timer = window.setTimeout(forgetHeadNote, left);
     return () => window.clearTimeout(timer);
-  }, [isLost]);
-  return isLost && <p className="dispatch-warn dispatch-lost">{t("status.changed")}</p>;
+  }, [note]);
+  return note !== null && <p className={`${note.text === "changed" ? "dispatch-warn" : "dispatch-note"} dispatch-head-note`}>{t(`status.${note.text}`)}</p>;
 }
 
 /** 按下「同意」：打開確認框。 */
@@ -422,7 +424,7 @@ function DraftCard({ draft, onClose, onRetry }: { draft: Draft; onClose: () => v
   const isLost = result !== null && !isCreated && !isOffered(item);      // 可能開過，不能再按：說明留到使用者說知道了
   const canRetry = result !== null && isOffered(item);      // 沒開成、可以再來：要拿一份新的草稿重新確認
   useEffect(() => {
-    if (isCreated) onClose();                                // 分頁會自己掛上、切過去
+    if (isCreated) onClose();                                // 分頁會自己掛上，由標題列說開好了
     else if (canRetry) onRetry();                            // 原因留在 store，由外面說
   });
   useLayoutEffect(() => () => endAskAbout(item), [item]);      // 草稿收掉或換了一份：問到一半的就不算

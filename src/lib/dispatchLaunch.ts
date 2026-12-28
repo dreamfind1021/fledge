@@ -6,7 +6,7 @@ import { useTranslation } from "react-i18next";
 import i18n from "../i18n";
 import { useAppStore } from "../store/useAppStore";
 import {
-  elapsed, isBootGone, MAX_OPERABLE_AGE_MS, now, useDispatchStore, type Arrival, type Asking, type AskRefusal, type Attempt, type Place,
+  elapsed, isBootGone, MAX_OPERABLE_AGE_MS, now, useDispatchStore, type Arrival, type Asking, type AskRefusal, type Attempt, type HeadNote, type Place,
 } from "../store/useDispatchStore";
 import { DispatchError, postLaunch, settleAttempt, type DispatchLang, type DispatchState, type LaunchItem, type LaunchResult } from "./dispatchApi";
 import { countReads, currentLang, onPoll, readAgain } from "./dispatchPoll";
@@ -154,35 +154,8 @@ export const pressOf = (e: Press & { detail: number }): Press | null => (e.detai
 /** 按住不放造成的重複按鍵不算。框裡的按鈕要用：在「同意」上按住 Enter，不能一路按到「取消」或「確認開工」。
  *  會打開框的按鈕也要用：在「取消」上按住 Enter，框關掉、焦點回到「同意」，不能又把框打開。 */
 export const ignoreRepeat = (e: Pick<KeyboardEvent, "repeat" | "key" | "preventDefault">): void => {
-  if (e.key !== "Enter" && e.key !== " ") return;
-  if (e.repeat) e.preventDefault();
-  else ignoreUntilReleased(e.key);
+  if (e.repeat && (e.key === "Enter" || e.key === " ")) e.preventDefault();
 };
-
-let stopIgnoring = () => {};
-
-/** 從這裡開始按住的這個鍵，到放開為止，重複的都不算，不管焦點換到哪裡。開好新的總調度會自動切到它的終端機，
- *  還按著的 Enter 會一直送進剛開好的程式。只在按著的期間裝監聽，沒有按住時別處的按鍵完全不經過這裡。 */
-function ignoreUntilReleased(key: string): void {
-  stopIgnoring();
-  const onDown = (e: KeyboardEvent) => {
-    if (e.key !== key) return;
-    if (!e.repeat) return stopIgnoring();      // 沒收到放開（例如放開時在別的視窗）又重新按：是新的一下
-    e.preventDefault();
-    e.stopImmediatePropagation();              // 終端機自己聽 keydown，要在它收到之前攔下
-  };
-  const onUp = (e: KeyboardEvent) => { if (e.key === key) stopIgnoring(); };
-  const onBlur = () => stopIgnoring();
-  stopIgnoring = () => {
-    window.removeEventListener("keydown", onDown, true);
-    window.removeEventListener("keyup", onUp, true);
-    window.removeEventListener("blur", onBlur);
-    stopIgnoring = () => {};
-  };
-  window.addEventListener("keydown", onDown, true);
-  window.addEventListener("keyup", onUp, true);
-  window.addEventListener("blur", onBlur);      // 不用捕捉：裡面的元素失焦不算
-}
 
 /** 框的上緣釘在視窗的固定高度，不跟著標題列。會開框的按鈕都在面板的捲動區裡，捲動區的上緣最少是
  *  分頁列 40＋標題列 52＝92；「確認開工」的下緣是 50＋4＋30＝84。上面的東西變高，只會離得更遠，
@@ -255,8 +228,8 @@ export function askLaunch(
   items: LaunchItem[], from: { opener: HTMLElement; press: Press | null }, on: Pick<Asking, "onSent" | "onRefused">,
   lang = useDispatchStore.getState().sent?.lang,
 ): void {
-  const { data, asking, isMoving, isAskLost } = useDispatchStore.getState();
-  if (isAskLost) forgetLostAsk();
+  const { data, asking, isMoving, headNote } = useDispatchStore.getState();
+  if (headNote !== null) forgetHeadNote();
   const ready = items.slice(0, LAUNCH_BATCH_MAX);
   if (data === null || lang === undefined || asking !== null || useAppStore.getState().isCovered
     || ready.length === 0 || !ready.every((item) => isLaunchable(item, lang))) return on.onRefused("outdated");
@@ -328,9 +301,10 @@ function spoil(ask: Asking, reason: AskRefusal): void {
   if (endAsk(ask)) tellRefused(ask, reason);
 }
 
-/** 說明原本由卡片（批次是勾選那一列）自己說。那張卡片不見了、或勾選的內容因此換了，就沒有地方說，改由面板說。 */
+/** 說明原本由卡片（批次是勾選那一列）自己說。那張卡片不見了、或勾選的內容因此換了，就沒有地方說，改由面板說。
+ *  不管原因是哪一種：視窗剛好也在這時移動過，查到的原因會是「畫面剛變動」，但一樣沒有卡片可以說。 */
 function tellRefused(ask: Asking, reason: AskRefusal): void {
-  if (reason === "outdated" && hasLostPlace(ask)) useDispatchStore.setState({ isAskLost: true });
+  if (hasLostPlace(ask)) tellInHead("changed");
   ask.onRefused(reason);
 }
 
@@ -346,7 +320,8 @@ function hasLostPlace({ items }: Asking): boolean {
   });
 }
 
-export const forgetLostAsk = () => useDispatchStore.setState({ isAskLost: false });
+const tellInHead = (text: HeadNote["text"]) => useDispatchStore.setState({ headNote: { text, at: now() } });
+export const forgetHeadNote = () => useDispatchStore.setState({ headNote: null });
 
 /** 收掉這一次確認。只收得掉指定的那一次，舊框晚到的動作碰不到新的框。 */
 export function endAsk(ask: Asking): boolean {
@@ -483,8 +458,9 @@ function welcomeArrivals(dispatcherTitle: (runId: string) => string): void {
     useAppStore.getState().attachSession({
       ...answer, sessionId: arrival.sessionId, title: answer.title || dispatcherTitle(arrival.runId),
       role: arrival.role, runId: arrival.runId, reattach: false, launchedAt: arrival.launchedAt,
-      activate: arrival.role === "dispatcher",        // 工作分頁不搶焦點
+      activate: false,        // 畫面留在原處，不搶焦點：手還按著的鍵、連按的下一下，都不會落進剛開好的程式
     });
+    if (arrival.role === "dispatcher") tellInHead("opened");      // 草稿那張卡片開成就收掉了，沒有別的地方說
   }
 }
 

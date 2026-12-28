@@ -90,7 +90,8 @@
     "earlier_time": "An earlier attempt: {{reason}}",
     "narrow": "The window is too small for the confirmation. Make it larger, or collapse the sidebar.",
     "moved": "The view just changed. Click again.",
-    "changed": "The request changed, so nothing was started."
+    "changed": "The request changed, so nothing was started.",
+    "opened": "The dispatcher is ready. Find it in the tabs above."
   },
   "vanished": {
     "waiting": "“<name/>” is no longer listed. Still checking whether it started.",

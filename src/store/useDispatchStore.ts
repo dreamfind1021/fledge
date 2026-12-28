@@ -156,10 +156,14 @@ export interface Asking {
   stop: () => void;          // 停掉這一次自己的監看
 }
 
+/** 標題列說的事，一次一句。changed＝請求變了而沒開工，卡片自己說不出來；opened＝新的總調度開好了，畫面沒有切過去。
+ *  記發生的時刻：面板關掉再開，只說剩下的時間。 */
+export interface HeadNote { text: "changed" | "opened"; at: Moment }
+
 interface DispatchStore {
   asking: Asking | null;            // 只有 dispatchLaunch.ts 可以寫
   isAskReady: boolean;              // 正在確認的這一次已經成立：框看得見、可以按
-  isAskLost: boolean;               // 剛才那一次因為請求變了而沒開工，而且卡片自己說不出來：面板要說
+  headNote: HeadNote | null;        // 標題列上的一句話
   data: DispatchState | null;       // null＝這次連上的 sidecar 還沒成功回過
   sent: Sent | null;                // 目前這份內容是哪一次讀取拿到的
   portChanges: number;              // port 變過幾次：同一次畫面更新內換走又換回來，也算變過
@@ -214,7 +218,7 @@ export const useDispatchStore = create<DispatchStore>((set, get) => ({
   isMoving: false,
   asking: null,
   isAskReady: false,
-  isAskLost: false,
+  headNote: null,
 
   bootIsGone: (port, bootId) => {
     goneBoots.add(bootKey(port, bootId));
@@ -224,7 +228,7 @@ export const useDispatchStore = create<DispatchStore>((set, get) => ({
 
   // 本地結束與待送的關閉不在這裡清：重啟不一定真的換了 sidecar，要等下一次回應的 boot_id 才知道
   resetForSidecar: () => set((s) => ({
-    epoch: s.epoch + 1, link: s.link + 1, data: null, sent: null, failures: 0,
+    epoch: s.epoch + 1, link: s.link + 1, data: null, sent: null, failures: 0, headNote: null,
   })),
 
   applyState: (epoch, next, asked, sent) => {

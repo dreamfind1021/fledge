@@ -390,19 +390,22 @@ describe("第一次掛上分頁", () => {
     expect(tabs()).toMatchObject([{ sessionId: "s1", projectPath: "/p/app", account: "work", title: "標題 p1", status: "ready",
       dispatch: { role: "worker", runId: "r1", ws: "w1", reattached: false, launchedAt: { wall: expect.any(Number), mono: expect.any(Number) } } }]);
     expect(app.getState().activeTabId).toBe("here");
+    expect(store().headNote).toBeNull();
     await wait(6000);
     expect(tabs()).toHaveLength(1);
     expect(store().arrivals).toEqual([]);
   });
 
-  it("總調度：有自己的名稱，切過去", async () => {
+  it("總調度：有自己的名稱；一樣不搶焦點，由面板說開好了", async () => {
+    app.setState({ activeTabId: "here" });
     onLaunch = (body) => reply(200, { boot_id: "b1", results: [
       result(body.items[0].attempt_id, { role: "dispatcher", run_id: "r2abcd", ws: null, session_id: "d-r2abcd", title: "" })] });
     onState = () => reply(200, state({ runs: [run("r2abcd")] }));
     await agree(item({ kind: "manual", run_id: "r2abcd", id: "m1" }));
     await wait();
     expect(tabs()).toMatchObject([{ sessionId: "d-r2abcd", title: "Dispatcher r2ab", dispatch: { role: "dispatcher", ws: null } }]);
-    expect(app.getState().activeTabId).toBe(tabs()[0].id);
+    expect(app.getState().activeTabId).toBe("here");
+    expect(store().headNote?.text).toBe("opened");
   });
 
   it("送出時剛好有一次讀取在路上，那份裡沒有新工作：不當成已結束，做完立刻再問一次", async () => {
