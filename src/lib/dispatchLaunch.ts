@@ -445,9 +445,10 @@ function judge({ sessionId, runId, role, link }: Arrival) {
   return store.canAct() ? { projectPath: from.project_path, account: from.account, title: worker?.title, ws: worker?.ws ?? null } : "wait";
 }
 
-/** 讀到新狀態時，決定剛開好的要不要自動掛上。只有這一次機會：之後一律由使用者按。 */
-function welcomeArrivals(dispatcherTitle: (runId: string) => string): void {
-  const { data, sent, arrivals, headNote } = useDispatchStore.getState();
+/** 讀到新狀態時，決定剛開好的要不要自動掛上。只有這一次機會：之後一律由使用者按。
+ *  `noteBefore` 是這份狀態進來之前標題列說的：確認框可能在輪到這裡之前就因為同一份狀態作廢了。 */
+function welcomeArrivals(noteBefore: HeadNote | null, dispatcherTitle: (runId: string) => string): void {
+  const { data, sent, arrivals } = useDispatchStore.getState();
   if (data === null || sent === null) return;
   for (const arrival of arrivals) {
     if (arrival.bootId !== data.boot_id || sent.seq <= arrival.afterSeq) continue;      // 這份內容可能比它還舊
@@ -463,7 +464,7 @@ function welcomeArrivals(dispatcherTitle: (runId: string) => string): void {
     // 草稿那張卡片開成就收掉了，沒有別的地方說。同一份狀態也讓開著的確認框作廢的話，那一句先說：
     // 眼前的框突然不見，只說「開好了」會讓人以為開的是那一張
     const latest = useDispatchStore.getState().headNote;
-    const isJustRefused = latest !== headNote && latest?.text === "changed";
+    const isJustRefused = latest !== noteBefore && latest?.text === "changed";
     if (arrival.role === "dispatcher" && !isJustRefused) tellInHead({ text: "opened", at: now(), sessionId: arrival.sessionId });
   }
 }
@@ -476,13 +477,13 @@ export const isArriving = (sessionId: string) =>
 export function useDispatchLaunches(): void {
   const { t } = useTranslation("dispatch");
   useEffect(() => {
-    const read = () => {
+    const read = (noteBefore: HeadNote | null) => {
       settleClosings();
-      welcomeArrivals((runId) => t("run.name", { id: runId.slice(0, 4) }));
+      welcomeArrivals(noteBefore, (runId) => t("run.name", { id: runId.slice(0, 4) }));
     };
     const offs = [
       onPoll(settleUnknown),
-      useDispatchStore.subscribe((s, before) => { if (s.sent !== before.sent) read(); }),
+      useDispatchStore.subscribe((s, before) => { if (s.sent !== before.sent) read(before.headNote); }),
     ];
     return () => offs.forEach((off) => off());
   }, [t]);

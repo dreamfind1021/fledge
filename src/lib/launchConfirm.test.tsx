@@ -1045,7 +1045,8 @@ describe("新的總調度開好了：分頁在背景開，畫面留在調度面�
       ws: role === "dispatcher" ? null : `w${n}`, launchedAt: now(), link: store().link, afterSeq: seq }] }); });
     arrive({ ...s, runs: [s.runs[0], ...others] });
   };
-  beforeEach(() => { others = []; renderHook(() => useDispatchLaunches()); start([item("a"), item("b")]); });
+  let hook: { unmount: () => void };
+  beforeEach(() => { others = []; hook = renderHook(() => useDispatchLaunches()); start([item("a"), item("b")]); });
 
   it("多一個分頁，目前的分頁、焦點、看著的那一輪都不變；標題列說開好了，留 10 秒", () => {
     agree("b").focus();
@@ -1097,6 +1098,14 @@ describe("新的總調度開好了：分頁在背景開，畫面留在調度面�
     expect(head()).not.toContain(OPENED);
   });
 
+  it("沒有掛上分頁，也不蓋掉還在說的「這次沒有開工」", () => {
+    ask();
+    arrive(state([item("b")]));
+    open("dispatcher", { active: false, ended_reason: "closed" }, { items: [item("b")] });
+    expect(newTabs()).toEqual([]);
+    expect(head()).toContain(zh.status.changed);
+  });
+
   it("一次只說一句，說最後發生的那一件", () => {
     open();
     pass(1100);
@@ -1134,6 +1143,18 @@ describe("新的總調度開好了：分頁在背景開，畫面留在調度面�
     expect(head()).not.toContain(OPENED);
   });
 
+  it.each<[string, () => void]>([
+    ["還要核對一個工作關掉了沒", () => act(() => { useDispatchStore.setState({ closings: { old: { bootId: "b1", phase: "closed", afterSeq: seq, sentAt: now() } } }); })],
+    ["確認框比掛分頁的先收到通知", () => { hook.unmount(); hook = renderHook(() => useDispatchLaunches()); }],
+  ])("同一份狀態裡，確認框在輪到掛分頁之前就作廢了，也是說這次沒有開工：%s", (_name, before) => {
+    ask();
+    before();
+    open("dispatcher", {}, { items: [item("b")] });
+    expect([store().closings, newTabs(), isOpen(), sent()]).toEqual([{}, ["d2"], false, []]);
+    expect(head()).toContain(zh.status.changed);
+    expect(head()).not.toContain(OPENED);
+  });
+
   const close = (sessionId: string) => act(async () => {
     const { tabs, closeTab } = useAppStore.getState();
     await closeTab(tabs.find((t) => t.sessionId === sessionId)!.id);
@@ -1147,6 +1168,15 @@ describe("新的總調度開好了：分頁在背景開，畫面留在調度面�
     expect(head()).toContain(OPENED);
     await close("d3");
     expect(newTabs()).toEqual([]);
+    expect(head()).not.toContain(OPENED);
+  });
+
+  it("關掉的是剛開好的那一個，之前開的還掛著：也不再說", async () => {
+    open();
+    open("dispatcher", {}, { n: 3 });
+    expect(head()).toContain(OPENED);
+    await close("d3");
+    expect(newTabs()).toEqual(["d2"]);
     expect(head()).not.toContain(OPENED);
   });
 
