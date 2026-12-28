@@ -59,7 +59,7 @@ afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); vi.resto
 it.each<[string, () => void, () => void]>([
   ["專案搜尋", () => fireEvent.keyDown(window, { key: "t", metaKey: true }), () => fireEvent.keyDown(window, { key: "Escape" })],
   ["關閉確認框", () => useAppStore.setState({ pendingCloseTabId: "tab-1" }), () => fireEvent.keyDown(window, { key: "Escape" })],
-])("%s開著超過 1 秒：走不到會開工的按鈕，硬按也不送出；關掉 1 秒後照常能按", async (_name, show, hide) => {
+])("%s開著超過 1 秒：走不到會開工的按鈕，硬按也不送出；關掉後走完兩步才送出", async (_name, show, hide) => {
   render(<App />);
   await wait(3000);
   await act(async () => { useAppStore.setState({ tabs: [{ id: "tab-1", projectPath: "/p/demo", account: "work", title: "demo", sessionId: "s1", status: "ready", kind: "claude" }] }); useAppStore.getState().openDispatch(); });

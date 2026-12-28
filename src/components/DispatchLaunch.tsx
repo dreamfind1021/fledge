@@ -4,7 +4,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type Rea
 import { Trans, useTranslation } from "react-i18next";
 import { fetchManualDraft, readDispatcherProject, type DispatchLang, type LaunchItem, type LaunchResult, type RunView } from "../lib/dispatchApi";
 import {
-  askLaunch, canLaunch, cardKey, dismissResult, endAskAbout, ignoreRepeat, isArriving, isDone, isManualPending, isOffered, isSeenVersion, lastFailure,
+  askLaunch, canLaunch, cardKey, dismissResult, endAskAbout, forgetLostAsk, ignoreRepeat, isArriving, isDone, isManualPending, isOffered, isSeenVersion, lastFailure,
   LAUNCH_BATCH_MAX, markSeen, pressOf, useAttemptStatus, type AttemptStatus,
 } from "../lib/dispatchLaunch";
 import { currentLang } from "../lib/dispatchPoll";
@@ -139,7 +139,9 @@ function useRefusalNotice(version: string): [AskRefusal | null, (reason: AskRefu
     window.addEventListener("resize", clear);
     return () => window.removeEventListener("resize", clear);
   }, [refusal]);
-  const isCurrent = refusal !== null && refusal.version === version && (refusal.reason === "narrow" || refusal.at === sent);
+  // 真的拿掉，不只是藏起來：換版或改選之後又變回來，舊的說明不能又冒出來
+  useLayoutEffect(() => { if (refusal !== null && refusal.version !== version) setRefusal(null); }, [refusal, version]);
+  const isCurrent = refusal !== null && (refusal.reason === "narrow" || refusal.at === sent);
   return [isCurrent ? refusal.reason : null,
     (reason) => setRefusal(reason === null ? null : { reason, version, at: useDispatchStore.getState().sent })];
 }
@@ -147,6 +149,21 @@ function useRefusalNotice(version: string): [AskRefusal | null, (reason: AskRefu
 function RefusalNote({ reason }: { reason: AskRefusal | null }) {
   const { t } = useTranslation("dispatch");
   return reason && <p className="dispatch-warn" role="status">{t(`status.${reason}`)}</p>;
+}
+
+const LOST_NOTE_MS = 10_000;
+
+/** 請求變了、框關掉，而卡片自己說不出來。放在不會捲動的標題列：在哪裡都看得到，出現和消失也不會推動按鈕。
+ *  留 10 秒，或到下一次按「同意」。 */
+export function LostAskNote() {
+  const { t } = useTranslation("dispatch");
+  const isLost = useDispatchStore((s) => s.isAskLost);
+  useEffect(() => {
+    if (!isLost) return;
+    const timer = window.setTimeout(forgetLostAsk, LOST_NOTE_MS);
+    return () => window.clearTimeout(timer);
+  }, [isLost]);
+  return isLost && <p className="dispatch-warn dispatch-lost">{t("status.changed")}</p>;
 }
 
 /** 按下「同意」：打開確認框。 */

@@ -1,4 +1,5 @@
 import type { LaunchItem } from "../lib/dispatchApi";
+import { BAR, PIN } from "../lib/dispatchLaunch";
 import { GO_Y } from "./fakeLayout";
 
 interface Modules {
@@ -13,7 +14,8 @@ interface Modules {
 export function launchDirectly({ launch, dispatch, app }: Modules, items: LaunchItem[]): number {
   const stage = document.body.appendChild(document.createElement("div"));
   stage.innerHTML = '<div class="dispatch-head"></div><div class="dispatch-root"><button></button></div>'
-    + '<div class="launch-box" style="left: 245px; top: 50px; width: 551px"><button class="launch-go"></button></div>';
+    + `<div class="launch-box" style="left: 245px; top: ${PIN.top}px; width: 551px"><div class="launch-bar" style="padding: ${PIN.buttonTop}px ${BAR.padding}px 0">`
+    + `<button class="launch-go" style="width: ${BAR.goWidth}px; height: ${BAR.buttonHeight}px"></button></div></div>`;
   const { tabs, activeTabId } = app.getState();
   const { data, attempts } = dispatch.getState();
   app.setState({ tabs: [...tabs, { id: "stage", kind: "dispatch" } as (typeof tabs)[number]], activeTabId: "stage" });

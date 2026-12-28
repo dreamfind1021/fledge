@@ -1,17 +1,19 @@
 import { vi } from "vitest";
-import { BAR, PIN } from "../lib/dispatchLaunch";
+import { PIN } from "../lib/dispatchLaunch";
 
 type Rect = { left: number; top: number; right: number; bottom: number };
 const rect = (left: number, top: number, right: number, bottom: number): Rect => ({ left, top, right, bottom });
 const asDomRect = (r: Rect) => ({ ...r, width: r.right - r.left, height: r.bottom - r.top }) as DOMRect;
 
 /** 開工確認框要量的那幾個位置，照預設視窗 800×600 的實際版面。測試環境不排版，不給的話一律「視窗太小」。
- *  `go`＝「確認開工」實際畫在哪裡和預定的差多少。 */
+ *  `go`＝「確認開工」實際畫在哪裡，和元件給它的樣式差多少。 */
 export interface LaunchLayout {
   head: { left: number; top: number; width: number };
   scrollTop: number;
   go: { left: number; top: number; height: number };
   isTitleCut: boolean;
+  /** 框裡的清單：看得到多高、內容多高。 */
+  list: { seen: number; full: number };
 }
 
 /** 測試裡在「同意」與「確認開工」上按的高度。 */
@@ -23,7 +25,7 @@ const realScrollWidth = Object.getOwnPropertyDescriptor(Element.prototype, "scro
 
 function spyLaunchLayout(others: (el: Element) => Rect): LaunchLayout {
   const layout: LaunchLayout = {
-    head: { left: 245, top: 50, width: 551 }, scrollTop: 102, go: { left: 0, top: 0, height: 0 }, isTitleCut: false,
+    head: { left: 245, top: 50, width: 551 }, scrollTop: 102, go: { left: 0, top: 0, height: 0 }, isTitleCut: false, list: { seen: 150, full: 150 },
   };
   Object.assign(window, { innerWidth: 800, innerHeight: 600, screenX: 0, screenY: 0 });
   vi.spyOn(Element.prototype, "getClientRects").mockReturnValue([{}] as unknown as DOMRectList);
@@ -33,17 +35,20 @@ function spyLaunchLayout(others: (el: Element) => Rect): LaunchLayout {
     if (this.matches(".dispatch-head")) return asDomRect(rect(head.left, head.top, right, head.top + PIN.barHeight));
     if (this.matches(".dispatch-root")) return asDomRect(rect(head.left, scrollTop, right, 600));
     if (this.matches(".launch-go")) {
-      // 框畫在開框那一刻的位置，不跟著標題列
-      const box = this.closest<HTMLElement>(".launch-box")!.style;
-      const end = parseFloat(box.left) + parseFloat(box.width) - BAR.padding + go.left;
-      const top = parseFloat(box.top) + PIN.buttonTop + go.top;
-      return asDomRect(rect(end - BAR.goWidth, top, end, top + BAR.buttonHeight + go.height));
+      // 全部取自元件真的寫上去的樣式，不用程式裡的數字代替：樣式給錯了，量到的就要是錯的
+      const [box, bar, own] = [this.closest<HTMLElement>(".launch-box")!, this.closest<HTMLElement>(".launch-bar")!, this as HTMLElement].map((el) => el.style);
+      const end = parseFloat(box.left) + parseFloat(box.width) - parseFloat(bar.paddingRight) + go.left;
+      const top = parseFloat(box.top) + parseFloat(bar.paddingTop) + go.top;
+      return asDomRect(rect(end - parseFloat(own.width), top, end, top + parseFloat(own.height) + go.height));
     }
     return asDomRect(others(this));
   });
   vi.spyOn(Element.prototype, "scrollWidth", "get").mockImplementation(function (this: Element) {
     return this.matches(".launch-bar strong") && layout.isTitleCut ? 999 : realScrollWidth.call(this) as number;
   });
+  for (const [name, key] of [["clientHeight", "seen"], ["scrollHeight", "full"]] as const) {
+    vi.spyOn(Element.prototype, name, "get").mockImplementation(function (this: Element) { return this.matches(".launch-list") ? layout.list[key] : 0; });
+  }
   return layout;
 }
 

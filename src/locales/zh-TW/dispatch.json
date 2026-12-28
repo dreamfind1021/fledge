@@ -89,7 +89,8 @@
     "last_time": "上一次：{{reason}}",
     "earlier_time": "較早的一次：{{reason}}",
     "narrow": "視窗太小，放不下確認框。請把視窗放大，或收合側欄。",
-    "moved": "畫面剛變動，請再按一次。"
+    "moved": "畫面剛變動，請再按一次。",
+    "changed": "請求已變動，這次沒有開工。"
   },
   "vanished": {
     "waiting": "「<name/>」已經不在清單上，還在確認有沒有開工。",

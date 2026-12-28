@@ -130,6 +130,16 @@ describe("Dispatch.css 的規矩", () => {
     expect(hasDecl(base, ".dispatch-moved", "display")).toBe(false);
   });
 
+  it("標題列的說明排在 .dispatch-warn 後面：同樣的邊距才是它的，不會撐出固定高度的標題列", () => {
+    expect(base.indexOf(".dispatch-lost {")).toBeGreaterThan(base.indexOf(".dispatch-warn {"));
+    expect(decl(base, ".dispatch-lost", "padding")).toBe("4px 10px");
+  });
+
+  it("「看過了」那一列的「清單剛變動」自己占一行、排在後面：不和按鈕搶寬度，不會把它擠到別的位置", () => {
+    expect(decl(base, ".dispatch-renewed .dispatch-moved", "flex")).toBe("0 0 100%");
+    expect(decl(base, ".dispatch-renewed .dispatch-moved", "order")).toBe("1");
+  });
+
   it("名稱與路徑裡的連續空白看得出來，不會和只差空白的另一個一樣", () => {
     for (const selector of [".dispatch-facts dd", ".dispatch-card-body h3", ".dispatch-work h3", ".dispatch-work-meta"]) {
       expect(decl(base, selector, "white-space"), selector).toBe("break-spaces");

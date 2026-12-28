@@ -108,13 +108,13 @@ it("框開著很久、輪詢好幾次：不會自己關，仍可確認", async (
   expect(launched).toEqual([["甲"]]);
 });
 
-describe("別的框真的打開：確認框作廢，關掉之後也不會回來", () => {
+describe("別的框經過 App 真的開關（框的內容多半是替身）：確認框作廢，關掉之後也不會回來", () => {
   it.each<[string, () => Promise<unknown>]>([
     ["設定頁", () => click("[data-testid=settings]")],
     ["專案搜尋", () => click("[data-testid=picker]")],
     ["保險室對話框", () => click("[data-testid=vault]")],
     ["關分頁確認框", () => act(async () => { useAppStore.setState({ pendingCloseTabId: "one" }); })],
-    ["精靈", async () => { await click("[data-testid=settings]"); await click("[data-testid=onboarding]"); }],
+    ["設定頁再到精靈", async () => { await click("[data-testid=settings]"); await click("[data-testid=onboarding]"); }],
   ])("%s", async (name, show) => {
     await ask();
     expect(box()).not.toBeNull();
@@ -136,7 +136,7 @@ describe("背景", () => {
     ["取消", () => click(".launch-cancel")],
     ["Esc", () => act(async () => { fireEvent.keyDown(window, { key: "Escape" }); })],
     ["確認", () => click(".launch-go")],
-  ])("框開著時主畫面是 inert、拖檔不收；用%s關掉後都恢復", async (_name, close) => {
+  ])("框開著時主畫面是 inert、modalOpen 是真；用%s關掉後都恢復", async (_name, close) => {
     expect([isInert(), useAppStore.getState().modalOpen]).toEqual([false, false]);
     await ask();
     expect([isInert(), useAppStore.getState().modalOpen]).toEqual([true, true]);
@@ -186,7 +186,7 @@ describe("快捷鍵：沒有框時會作用，框開著時吃掉但不做事，�
   });
 });
 
-it("提案卡上的字、框上的字用同一個語言", async () => {
+it("框上的字用目前的語言", async () => {
   await ask();
   expect(box()!.textContent).toContain(en.confirm.go);
   expect(box()!.textContent).toContain(en.card.request_id);

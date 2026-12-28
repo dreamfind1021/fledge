@@ -89,7 +89,8 @@
     "last_time": "Last time: {{reason}}",
     "earlier_time": "An earlier attempt: {{reason}}",
     "narrow": "The window is too small for the confirmation. Make it larger, or collapse the sidebar.",
-    "moved": "The view just changed. Click again."
+    "moved": "The view just changed. Click again.",
+    "changed": "The request changed, so nothing was started."
   },
   "vanished": {
     "waiting": "“<name/>” is no longer listed. Still checking whether it started.",

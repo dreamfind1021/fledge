@@ -159,6 +159,7 @@ export interface Asking {
 interface DispatchStore {
   asking: Asking | null;            // 只有 dispatchLaunch.ts 可以寫
   isAskReady: boolean;              // 正在確認的這一次已經成立：框看得見、可以按
+  isAskLost: boolean;               // 剛才那一次因為請求變了而沒開工，而且卡片自己說不出來：面板要說
   data: DispatchState | null;       // null＝這次連上的 sidecar 還沒成功回過
   sent: Sent | null;                // 目前這份內容是哪一次讀取拿到的
   portChanges: number;              // port 變過幾次：同一次畫面更新內換走又換回來，也算變過
@@ -213,6 +214,7 @@ export const useDispatchStore = create<DispatchStore>((set, get) => ({
   isMoving: false,
   asking: null,
   isAskReady: false,
+  isAskLost: false,
 
   bootIsGone: (port, bootId) => {
     goneBoots.add(bootKey(port, bootId));

@@ -7,7 +7,7 @@ import { readDispatcherProject } from "../lib/appConfigGuard";
 import { useSteadyButtons } from "../lib/useSteadyButtons";
 import { useAppStore } from "../store/useAppStore";
 import { MAX_OPERABLE_AGE_MS, READ_FAILED_AFTER, useDispatchStore } from "../store/useDispatchStore";
-import { InboxCards, NewDispatcherButton, ProposalCards } from "./DispatchLaunch";
+import { InboxCards, LostAskNote, NewDispatcherButton, ProposalCards } from "./DispatchLaunch";
 import { DispatchWork } from "./DispatchWork";
 import "./Dispatch.css";
 
@@ -155,6 +155,7 @@ export function Dispatch({ isActive }: { isActive: boolean }) {
       <header className="dispatch-head">
         <h1>{t("title")}</h1>
         <span className="dispatch-tag">{t("experimental")}</span>
+        <LostAskNote />
       </header>
       {/* 會打開確認框的按鈕都要在這裡面：捲出去的部分被裁掉，按不到上面去 */}
       <div ref={page} className="dispatch-root">
