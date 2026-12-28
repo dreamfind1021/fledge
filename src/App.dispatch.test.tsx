@@ -4,7 +4,8 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import i18n from "./i18n";
 import type { DispatchState } from "./lib/dispatchApi";
-import { launchItems } from "./lib/dispatchLaunch";
+import { askLaunch } from "./lib/dispatchLaunch";
+import { fakeLaunchLayout } from "./testing/fakeLayout";
 import en from "./locales/en/dispatch.json";
 import { useAppStore } from "./store/useAppStore";
 import { useDispatchStore } from "./store/useDispatchStore";
@@ -36,6 +37,7 @@ const reachable = () => [...document.querySelectorAll<HTMLElement>("button:enabl
 
 beforeEach(async () => {
   vi.useFakeTimers({ now: new Date("2026-01-01T00:00:00Z") });
+  fakeLaunchLayout();
   await i18n.changeLanguage("en");
   launched = [];
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
@@ -52,7 +54,7 @@ beforeEach(async () => {
     config: { version: 1, roots: [], accounts: {}, manual_projects: [], project_overrides: {}, ui: { theme: "nightfall" }, dispatcher_project: "/p/hub" },
     bootstrap: vi.fn(async () => { useAppStore.setState({ startup: "ready" }); return { firstRun: false, projectsError: null } as never; }) }, true);
 });
-afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); });
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 it.each<[string, () => void, () => void]>([
   ["專案搜尋", () => fireEvent.keyDown(window, { key: "t", metaKey: true }), () => fireEvent.keyDown(window, { key: "Escape" })],
@@ -72,7 +74,10 @@ it.each<[string, () => void, () => void]>([
   expect(useAppStore.getState().modalOpen).toBe(true);
   expect(reachable().filter((el) => el.dataset.guard)).toEqual([]);
   for (const el of guards()) await act(async () => { el.click(); });
-  expect(launchItems(useDispatchStore.getState().data!.runs[0].proposals.items)).toBe(0);
+  const onRefused = vi.fn();
+  askLaunch(useDispatchStore.getState().data!.runs[0].proposals.items, { opener: agree()[0], press: null }, { onSent: () => {}, onRefused });
+  expect(onRefused).toHaveBeenCalled();
+  expect(useDispatchStore.getState().asking).toBeNull();
   expect(launched).toEqual([]);
 
   await act(async () => hide());
@@ -81,6 +86,8 @@ it.each<[string, () => void, () => void]>([
   expect(launched).toEqual([]);
   await wait(1100);
   await act(async () => { agree()[0].click(); });
+  expect(launched).toEqual([]);
+  await act(async () => { document.querySelector<HTMLElement>(".launch-go")!.click(); });
   expect(launched).toEqual([["第一張"]]);
   expect(screen.queryByRole("alertdialog")).toBeNull();
 });

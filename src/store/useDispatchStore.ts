@@ -131,7 +131,34 @@ function withoutOtherBoots(s: DispatchStore, bootId: string): Pick<DispatchStore
 
 const union = (a: string[], b: string[]) => [...new Set([...a, ...b])];
 
+/** 沒開成確認框、或確認了卻沒送出的原因：內容不能用、視窗放不下、畫面剛變動。 */
+export type AskRefusal = "outdated" | "narrow" | "moved";
+
+/** 開框那一刻，框畫在哪裡、視窗多大、在螢幕上的哪裡。之後不跟著動。 */
+export interface Place {
+  left: number; width: number;
+  windowWidth: number; windowHeight: number;
+  screenX: number; screenY: number;
+}
+
+/** 使用者按下「同意」之後，正在確認的這一次。內容、語言、啟動編號都是按下那一刻的，不會換成別份。 */
+export interface Asking {
+  items: LaunchItem[];
+  lang: DispatchLang;
+  bootId: string;
+  place: Place;
+  opener: HTMLElement;       // 按下去的那一顆，關框後焦點回去
+  wasUnseen: boolean;        // 較早的請求換過版：框一成立就算看過新的內容
+  onSent: () => void;
+  onRefused: (reason: AskRefusal) => void;
+  hasSettled: boolean;       // 畫出來、量過、正式成立了；清掉之後仍是真
+  isSpoiled: boolean;        // 中間失效過，變回來也不算
+  stop: () => void;          // 停掉這一次自己的監看
+}
+
 interface DispatchStore {
+  asking: Asking | null;            // 只有 dispatchLaunch.ts 可以寫
+  isAskReady: boolean;              // 正在確認的這一次已經成立：框看得見、可以按
   data: DispatchState | null;       // null＝這次連上的 sidecar 還沒成功回過
   sent: Sent | null;                // 目前這份內容是哪一次讀取拿到的
   portChanges: number;              // port 變過幾次：同一次畫面更新內換走又換回來，也算變過
@@ -184,6 +211,8 @@ export const useDispatchStore = create<DispatchStore>((set, get) => ({
   closings: {},
   seen: {},
   isMoving: false,
+  asking: null,
+  isAskReady: false,
 
   bootIsGone: (port, bootId) => {
     goneBoots.add(bootKey(port, bootId));

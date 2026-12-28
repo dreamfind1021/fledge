@@ -1,0 +1,780 @@
+// @vitest-environment jsdom
+// 開工的兩步：什麼時候開得了確認框、什麼時候作廢、什麼時候送得出去。真的 store、面板與確認框，假的版面與 sidecar。
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, cleanup, fireEvent, render } from "@testing-library/react";
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+vi.mock("./dispatchApi", async (original) => ({
+  ...(await original<typeof import("./dispatchApi")>()),
+  postLaunch: vi.fn(), fetchManualDraft: vi.fn(), readDispatcherProject: () => "/p/hub",
+}));
+
+import i18n from "../i18n";
+import { Dispatch } from "../components/Dispatch";
+import { LaunchConfirm } from "../components/LaunchConfirm";
+import zh from "../locales/zh-TW/dispatch.json";
+import { useAppStore } from "../store/useAppStore";
+import { now, useDispatchStore, type Asking, type Attempt } from "../store/useDispatchStore";
+import { AGREE_Y, fakeLaunchLayout, fakeLayout, GO_Y, type LaunchLayout } from "../testing/fakeLayout";
+import { fetchManualDraft, postLaunch, type DispatchState, type LaunchItem } from "./dispatchApi";
+import { askLaunch, confirmAsk, endAsk, endAskAbout } from "./dispatchLaunch";
+
+const item = (id: string, over: Partial<LaunchItem> = {}): LaunchItem => ({
+  kind: "proposal", run_id: "r1", id, title: `標題 ${id}`, mtime: null, state: "pending", blocked: null, maybe_processed: false, fingerprint: `f-${id}`, result: null,
+  snapshot: { project_path: "/p/app", account: "work", config_dir: "/c", ws: "w1", session_name: id, preamble: "前言", brief: "內容" }, ...over,
+});
+const letter = (id: string, over: Partial<LaunchItem> = {}) =>
+  item(id, { kind: "inbox", run_id: "n1", snapshot: { ...item(id).snapshot!, ws: null }, ...over });
+const draft = (id = "m") => item(id, { kind: "manual", run_id: `new-${id}`, title: "", snapshot: { ...item(id).snapshot!, ws: null, brief: "" } });
+const folder = (items: LaunchItem[]) => ({ status: "ok" as const, truncated: false, skipped: 0, items });
+const state = (items: LaunchItem[], letters: LaunchItem[] = [], over: Partial<DispatchState> = {}): DispatchState => ({
+  enabled: true, boot_id: "b1", config_readable: true, limits: { per_run: 3, total: 6 }, total_active: 0, inbox: folder(letters),
+  runs: [{ run_id: "r1", active: true, ended_reason: null, proposals: folder(items), workers: [],
+    dispatcher: { session_id: "d", alive: true, project_path: "/p/hub", account: "work" } }], ...over,
+});
+
+let layout: LaunchLayout;
+let seq: number;
+const store = () => useDispatchStore.getState();
+const stamp = () => ({ port: 1, link: store().link, seq: (seq += 1), lang: "zh-TW" as const, ...now() });
+const put = (s: DispatchState, sent = stamp()) => { store().applyState(store().epoch, s, store().pendingEnds, sent); };
+const arrive = (s: DispatchState, sent = stamp()) => act(() => put(s, sent));
+const pass = (ms: number) => act(() => { vi.advanceTimersByTime(ms); });
+/** 讀到內容，等 1 秒停用過去。 */
+const start = (...args: Parameters<typeof state>) => { arrive(state(...args)); pass(1100); };
+
+/** 讓版面變動的通知先跑完（它晚一個微任務才到），再等 1 秒停用過去。 */
+const settle = async () => { await act(async () => {}); pass(1100); };
+
+const at = (clientY: number) => ({ detail: 1, clientX: 700, clientY });
+const KEYBOARD = { detail: 0 };
+const press = (el: Element | null, where: object) => act(() => { fireEvent.click(el!, where); });
+const $ = <T extends HTMLElement = HTMLButtonElement>(selector: string) => document.querySelector<T>(selector);
+const card = (id: string) => document.querySelector<HTMLElement>(`article[aria-label="標題 ${id}"]`)!;
+const agree = (id: string) => card(id).querySelector<HTMLButtonElement>(".dispatch-actions .dispatch-btn-primary")!;
+const checkbox = (id: string) => card(id).querySelector<HTMLInputElement>("input")!;
+const ask = (id = "a", where: object = at(AGREE_Y)) => press(agree(id), where);
+const confirm = (where: object = at(GO_Y)) => press($(".launch-go"), where);
+const isOpen = () => $(".launch-overlay") !== null && store().isAskReady;
+const said = () => $("[data-testid=dispatch-panel]")!.textContent!;
+const sent = () => vi.mocked(postLaunch).mock.calls.map((c) => c[3].map((i) => i.id));
+/** 直接呼叫元件的處理函式，繞過瀏覽器對停用按鈕的保護。 */
+const handler = (el: Element, name: "onClick" | "onChange") => {
+  const key = Object.keys(el).find((k) => k.startsWith("__reactProps$"))!;
+  return (el as unknown as Record<string, Record<string, (e: unknown) => void>>)[key][name];
+};
+const openDraft = async (one = draft()) => {
+  vi.mocked(fetchManualDraft).mockResolvedValue({ boot_id: "b1", item: one });
+  await act(async () => { $(".dispatch-new")!.click(); });
+  pass(1100);
+};
+const expandEarlier = () => { act(() => { $(".dispatch-earlier")!.click(); }); pass(1100); };
+
+beforeEach(async () => {
+  localStorage.clear();
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance", "requestAnimationFrame", "cancelAnimationFrame"] });
+  vi.mocked(postLaunch).mockReset().mockReturnValue(new Promise(() => {}));
+  await i18n.changeLanguage("zh-TW");
+  layout = fakeLaunchLayout();
+  seq = 0;
+  useDispatchStore.setState(useDispatchStore.getInitialState(), true);
+  useAppStore.setState({ port: 1, backendStatus: "up", isCovered: false, modalOpen: false,
+    tabs: [{ id: "t", kind: "dispatch" }, { id: "u", kind: "tasks" }] as never, activeTabId: "t" });
+  render(<><Dispatch isActive /><LaunchConfirm /></>);
+});
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); });
+
+/** 五條開工路徑：怎麼擺出來、哪一顆按鈕、送出哪些。 */
+const PATHS: Record<string, { show: () => void | Promise<void>; button: () => HTMLButtonElement; ids: string[]; says: string[] }> = {
+  提案: { show: () => start([item("a"), item("b")]), button: () => agree("a"), ids: ["a"], says: ["標題 a", "/p/app", "work", "w1"] },
+  批次: {
+    show: () => { start([item("a"), item("b"), item("c")]); for (const id of ["c", "a"]) { act(() => checkbox(id).click()); pass(1100); } },
+    button: () => $(".dispatch-batch .dispatch-btn-primary")!, ids: ["c", "a"], says: ["標題 c", "標題 a", "2"],
+  },
+  收件匣: { show: () => start([], [letter("i")]), button: () => agree("i"), ids: ["i"], says: ["標題 i", "/p/app", "work"] },
+  較早的請求: {
+    show: () => { start([], [letter("i", { maybe_processed: true })]); expandEarlier(); },
+    button: () => agree("i"), ids: ["i"], says: ["標題 i", zh.earlier.ask],
+  },
+  開始: { show: async () => { start([]); await openDraft(); }, button: () => $(".dispatch-draft .dispatch-btn-primary")!, ids: ["m"], says: [zh.kind.manual, "/p/app", "work"] },
+};
+const EACH_PATH = Object.keys(PATHS);
+
+describe("兩步", () => {
+  it.each(EACH_PATH)("%s：按第一下只打開確認框、寫出是哪一張；確認之後才送，內容與順序相同", async (name) => {
+    const { show, button, ids, says } = PATHS[name];
+    await show();
+    await settle();
+    press(button(), at(AGREE_Y));
+    expect(isOpen()).toBe(true);
+    expect(sent()).toEqual([]);
+    const text = $(".launch-overlay")!.textContent!;
+    for (const word of says) expect(text).toContain(word);
+    expect([...document.querySelectorAll(".launch-list li")].length).toBe(ids.length);
+    expect(document.activeElement).toBe($(".launch-cancel"));
+    confirm();
+    expect(sent()).toEqual([ids]);
+    expect($(".launch-overlay")).toBeNull();
+  });
+
+  it("連按「確認開工」只送一次", () => {
+    start([item("a")]);
+    ask();
+    const go = $(".launch-go")!;
+    act(() => { fireEvent.click(go, at(GO_Y)); fireEvent.click(go, at(GO_Y)); });
+    expect(sent()).toEqual([["a"]]);
+  });
+
+  it("取消：不送，再按一次同意又打得開", () => {
+    start([item("a")]);
+    ask();
+    press($(".launch-cancel"), at(GO_Y));
+    expect([$(".launch-overlay"), sent()]).toEqual([null, []]);
+    pass(1100);
+    ask();
+    expect(isOpen()).toBe(true);
+  });
+
+  it("還在準備的框不能確認", () => {
+    start([item("a")]);
+    let caught: Asking | null = null;
+    const off = useDispatchStore.subscribe((s) => {
+      if (caught !== null || s.asking === null || s.isAskReady) return;
+      caught = s.asking;
+      confirmAsk(s.asking, null);
+    });
+    ask();
+    off();
+    expect(caught).not.toBeNull();
+    expect(sent()).toEqual([]);
+    expect(isOpen()).toBe(true);
+  });
+});
+
+describe("位置", () => {
+  it.each(EACH_PATH)("%s：第一下的高度有傳到，離確認鈕不到 8px 就不開框，剛好 8px 可以", async (name) => {
+    await PATHS[name].show();
+    await settle();
+    press(PATHS[name].button(), at(91));
+    expect(store().asking).toBeNull();
+    expect(said()).toContain(zh.status.moved);
+    press(PATHS[name].button(), at(92));
+    expect(isOpen()).toBe(true);
+  });
+
+  it("捲動區的上緣離確認鈕不到 8px 就不開框，剛好 8px 可以；用鍵盤也一樣", () => {
+    start([item("a")]);
+    layout.scrollTop = 91;
+    ask("a", KEYBOARD);
+    expect(store().asking).toBeNull();
+    expect(said()).toContain(zh.status.moved);
+    layout.scrollTop = 92;
+    ask("a", KEYBOARD);
+    expect(isOpen()).toBe(true);
+  });
+
+  it("畫出來的確認鈕低了 1px：照實際的位置算 8px", () => {
+    start([item("a")]);
+    layout.go.top = 1;
+    layout.scrollTop = 92;
+    ask();
+    expect(store().asking).toBeNull();
+    layout.scrollTop = 93;
+    ask();
+    expect(isOpen()).toBe(true);
+  });
+
+  it.each<[string, () => void]>([
+    ["往下移", () => { layout.go.top = 2; }], ["往左移", () => { layout.go.left = -2; }], ["變高", () => { layout.go.height = 2; }],
+  ])("成立之前，確認鈕%s：不開框", (_name, shift) => {
+    start([item("a")]);
+    shift();
+    ask();
+    expect(store().asking).toBeNull();
+    expect(said()).toContain(zh.status.narrow);
+  });
+
+  it.each<[string, () => void]>([
+    ["往下移", () => { layout.go.top = 50; }], ["往左移", () => { layout.go.left = -2; }], ["變高", () => { layout.go.height = 50; }],
+  ])("成立之後，確認鈕才%s：不送，框關掉、說得出原因；用鍵盤確認也一樣", (_name, shift) => {
+    for (const where of [at(GO_Y), KEYBOARD]) {
+      layout.go = { left: 0, top: 0, height: 0 };
+      start([item("a")]);
+      ask();
+      shift();
+      confirm(where);
+      expect([store().asking, sent()]).toEqual([null, []]);
+      expect(said()).toContain(zh.status.moved);
+    }
+  });
+
+  it.each([[53, false], [54, true], [84, true], [85, false]])("確認的那一下在高度 %i：送出 %s", (y, isSent) => {
+    start([item("a")]);
+    ask();
+    confirm(at(y));
+    expect(sent()).toEqual(isSent ? [["a"]] : []);
+    expect(store().asking).toBeNull();
+  });
+
+  it("用鍵盤開框、用滑鼠確認：算數", () => {
+    start([item("a")]);
+    ask("a", KEYBOARD);
+    confirm();
+    expect(sent()).toEqual([["a"]]);
+  });
+
+  it("開框之前標題列就比較低（分頁列有捲軸）：框還是釘在原本的高度", () => {
+    start([item("a")]);
+    layout.head.top = 67;
+    layout.scrollTop = 119;
+    ask("a", at(140));
+    expect(isOpen()).toBe(true);
+    expect($<HTMLElement>(".launch-box")!.style.top).toBe("50px");
+  });
+
+  it("開框之後標題列上下左右移動：框不動、不關，仍可確認", () => {
+    start([item("a")]);
+    ask();
+    const spot = () => $<HTMLElement>(".launch-box")!.style.cssText;
+    const before = spot();
+    const moves = [() => { layout.head.top += 17; }, () => { layout.head.top -= 20; }, () => { layout.head.left += 180; layout.head.width -= 180; }];
+    for (const move of moves) {
+      move();
+      pass(1200);
+      expect(isOpen()).toBe(true);
+      expect(spot()).toBe(before);
+    }
+    confirm();
+    expect(sent()).toEqual([["a"]]);
+  });
+
+  it("太窄、太矮、件數被切掉：不開框，說視窗太小", () => {
+    const cases: [() => void, () => void][] = [
+      [() => { layout.head.width = 359; }, () => { layout.head.width = 360; }],
+      [() => { window.innerHeight = 241; }, () => { window.innerHeight = 242; }],
+      [() => { layout.isTitleCut = true; }, () => { layout.isTitleCut = false; }],
+    ];
+    for (const [shrink, restore] of cases) {
+      start([item("a")]);
+      shrink();
+      ask();
+      expect(store().asking).toBeNull();
+      expect(said()).toContain(zh.status.narrow);
+      restore();
+      ask();
+      expect(isOpen()).toBe(true);
+      act(() => { endAsk(store().asking!); });
+    }
+  });
+});
+
+describe("框開著時視窗移動過", () => {
+  const FRAME = 20;
+  it.each([[3, 0], [-3, 0], [0, 3], [0, -3]])("移動 (%i, %i)：下一個畫面就關框，說得出原因", (x, y) => {
+    start([item("a")]);
+    ask();
+    window.screenX = x;
+    window.screenY = y;
+    pass(FRAME);
+    expect(store().asking).toBeNull();
+    expect(said()).toContain(zh.status.moved);
+  });
+
+  it.each([[2, 0], [-2, 0], [0, 2], [0, -2]])("只差 (%i, %i)：當成沒動，仍可確認", (x, y) => {
+    start([item("a")]);
+    ask();
+    window.screenX = x;
+    window.screenY = y;
+    pass(1000);
+    expect(isOpen()).toBe(true);
+    confirm();
+    expect(sent()).toEqual([["a"]]);
+  });
+
+  it.each([["滑鼠", at(AGREE_Y)], ["鍵盤", KEYBOARD]])("用%s開的框，移出去又移回來：不算數", (_name, where) => {
+    start([item("a")]);
+    ask("a", where);
+    const old = store().asking!;
+    window.screenX = 110;
+    pass(FRAME);
+    window.screenX = 0;
+    pass(FRAME);
+    act(() => confirmAsk(old, { clientY: GO_Y }));
+    expect([store().asking, sent()]).toEqual([null, []]);
+  });
+
+  it("還沒等到下一個畫面就按確認：確認時自己再比一次", () => {
+    start([item("a")]);
+    ask();
+    window.screenY = 30;
+    confirm();
+    expect([store().asking, sent()]).toEqual([null, []]);
+  });
+
+  it("準備的時候移動：不開框", () => {
+    start([item("a")]);
+    const off = useDispatchStore.subscribe((s, before) => { if (s.asking && !before.asking) window.screenX = 50; });
+    ask();
+    off();
+    expect(store().asking).toBeNull();
+    expect(said()).toContain(zh.status.moved);
+  });
+
+  it("寬高變了但沒有通知：確認時自己再比一次", () => {
+    start([item("a")]);
+    ask();
+    window.innerWidth = 790;
+    confirm();
+    expect(sent()).toEqual([]);
+  });
+});
+
+describe("變過就作廢，變回來也不算", () => {
+  const a = item("a");
+  const i = letter("i");
+  const again = (s: DispatchState) => { put(s); put(state([a], [i])); };
+  const cases: Record<string, () => void | Promise<void>> = {
+    換版: () => again(state([item("a", { fingerprint: "x" })], [i])),
+    從清單消失: () => again(state([], [i])),
+    被擋下: () => again(state([item("a", { blocked: "title_invalid" })], [i])),
+    已經處理過: () => again(state([item("a", { state: "created" })], [i])),
+    那一輪在本地結束: () => { store().endRunLocally("r1"); useDispatchStore.setState({ localEnded: [] }); },
+    那一輪在伺服器結束: () => { const s = state([a], [i]); s.runs[0].active = false; again(s); },
+    讀取失敗一次: () => { store().recordFailure(store().epoch, store().link); put(state([a], [i])); },
+    正在送出: () => { useDispatchStore.setState({ attempts: { "proposal:r1:a": { phase: "sending" } as Attempt } }); useDispatchStore.setState({ attempts: {} }); },
+    啟動編號不同: () => { const { data } = store(); useDispatchStore.setState({ data: { ...data!, boot_id: "b2" } }); useDispatchStore.setState({ data }); },
+    連線世代變了: () => { useDispatchStore.setState((s) => ({ link: s.link + 1 })); useDispatchStore.setState((s) => ({ link: s.link - 1 })); },
+    功能停用: () => again(state([a], [i], { enabled: false })),
+    看過的不是這一版: () => { const { seen } = store(); useDispatchStore.setState({ seen: { ...seen, "b1:proposal:r1:a": "別版" } }); useDispatchStore.setState({ seen }); },
+    背景服務斷線: () => { const { link } = store(); useAppStore.setState({ backendStatus: "suspect" }); useAppStore.setState({ backendStatus: "up" }); useDispatchStore.setState({ link }); },
+    切走分頁: () => { useAppStore.setState({ activeTabId: "u" }); useAppStore.setState({ activeTabId: "t" }); },
+    別的框開了: () => { useAppStore.setState({ isCovered: true }); useAppStore.setState({ isCovered: false }); },
+    切換語言: async () => { await i18n.changeLanguage("en"); await i18n.changeLanguage("zh-TW"); },
+    視窗大小變了: () => { window.innerWidth = 700; window.dispatchEvent(new Event("resize")); window.innerWidth = 800; },
+  };
+  it.each(Object.keys(cases))("%s", async (name) => {
+    start([a], [i]);
+    ask();
+    const old = store().asking!;
+    expect(isOpen()).toBe(true);
+    await act(async () => { await cases[name](); });
+    expect(store().asking).toBeNull();
+    act(() => confirmAsk(old, { clientY: GO_Y }));
+    expect(sent()).toEqual([]);
+    pass(3000);
+    expect(store().asking).toBeNull();
+  });
+
+  it("語言一有變更的通知就作廢，不靠別的東西剛好也在變", () => {
+    start([a]);
+    ask();
+    act(() => { i18n.emit("languageChanged", "zh-TW"); });
+    expect(store().asking).toBeNull();
+  });
+
+  it.each([false, true])("「可能處理過」從 %s 變成另一個", (was) => {
+    start([], [letter("i", { maybe_processed: was })]);
+    if (was) expandEarlier();
+    ask("i");
+    expect(isOpen()).toBe(true);
+    arrive(state([], [letter("i", { maybe_processed: !was })]));
+    expect(store().asking).toBeNull();
+  });
+
+  it("一直沒有新內容，超過 6 秒：自己關掉", () => {
+    start([a]);
+    ask();
+    pass(4500);
+    expect(isOpen()).toBe(true);
+    pass(1000);
+    expect(store().asking).toBeNull();
+  });
+
+  it("上一份過期過、新的一份仍新鮮：作廢，雖然現在又能操作了", () => {
+    arrive(state([a]));
+    pass(4000);
+    const second = stamp();
+    pass(1900);
+    ask();
+    expect(isOpen()).toBe(true);
+    vi.setSystemTime(Date.now() + 200);      // 只動時鐘，不讓計時器先關框
+    expect(isOpen()).toBe(true);
+    arrive(state([a]), second);
+    expect(store().canAct()).toBe(true);
+    expect(store().asking).toBeNull();
+  });
+
+  it.each(["寫入「準備」", "清掉這一次"])("%s的那一刻，內容失效又恢復：不送", (when) => {
+    start([a]);
+    let count = 0;
+    const off = useDispatchStore.subscribe((s, before) => {
+      const isNow = when === "清掉這一次" ? !s.asking && before.asking : s.asking && !before.asking;
+      if (!isNow || (count += 1) > 1) return;
+      useAppStore.setState({ isCovered: true });
+      useAppStore.setState({ isCovered: false });
+    });
+    ask();
+    if (when === "清掉這一次") confirm();
+    off();
+    expect(count).toBe(1);
+    expect([store().asking, sent()]).toEqual([null, []]);
+    expect(said()).toContain(zh.status.outdated);      // 準備中失效也說得出原因
+  });
+
+  it("清掉的那一刻，看過的版本短暫變成別版又變回來：不送", () => {
+    start([a]);
+    ask();
+    let count = 0;
+    const off = useDispatchStore.subscribe((s, before) => {
+      if (s.asking || !before.asking || (count += 1) > 1) return;
+      const { seen } = store();
+      useDispatchStore.setState({ seen: { ...seen, "b1:proposal:r1:a": "別版" } });
+      useDispatchStore.setState({ seen });
+    });
+    confirm();
+    off();
+    expect(count).toBe(1);
+    expect(sent()).toEqual([]);
+  });
+});
+
+describe("只認這一次", () => {
+  it("舊的框確認不了，也收不掉新的框", () => {
+    start([item("a"), item("b")]);
+    ask("a");
+    const old = store().asking!;
+    act(() => { useAppStore.setState({ isCovered: true }); });
+    act(() => { useAppStore.setState({ isCovered: false }); });
+    pass(1100);
+    ask("b");
+    expect(isOpen()).toBe(true);
+    act(() => { confirmAsk(old, null); endAskAbout(old.items[0]); });
+    expect(endAsk(old)).toBe(false);
+    pass(1000);
+    expect(isOpen()).toBe(true);
+    confirm();
+    expect(sent()).toEqual([["b"]]);
+  });
+
+  it("清掉甲的那一刻同步開出乙：乙自己的監看還在", () => {
+    start([item("a"), item("b")]);
+    ask("a");
+    const onRefused = vi.fn();
+    let hasAsked = false;
+    const off = useDispatchStore.subscribe((s, before) => {
+      if (s.asking || !before.asking || hasAsked) return;
+      hasAsked = true;
+      useDispatchStore.setState({ isMoving: false });
+      askLaunch([item("b")], { opener: agree("b"), press: null }, { onSent: () => {}, onRefused });
+    });
+    confirm();
+    off();
+    expect(sent()).toEqual([["a"]]);
+    expect(store().asking?.items[0].id).toBe("b");
+    act(() => { useAppStore.setState({ isCovered: true }); useAppStore.setState({ isCovered: false }); });
+    expect(store().asking).toBeNull();
+    expect(onRefused.mock.calls).toEqual([["outdated"]]);
+  });
+
+  it("框結束之後不再排檢查", () => {
+    start([item("a")]);
+    pass(3000);
+    const before = vi.getTimerCount();
+    ask();
+    act(() => { endAsk(store().asking!); });
+    pass(1100);
+    expect(vi.getTimerCount()).toBe(before);
+  });
+});
+
+describe("手動草稿", () => {
+  const openBox = async () => {
+    start([item("a")], [letter("i")]);
+    await openDraft();
+    press($(".dispatch-draft .dispatch-btn-primary"), at(AGREE_Y));
+    expect(isOpen()).toBe(true);
+    expect(store().asking!.items[0].kind).toBe("manual");
+  };
+  it.each<[string, () => void | Promise<void>]>([
+    ["設定讀不出來", () => arrive(state([item("a")], [letter("i")], { config_readable: false }))],
+    ["功能停用", () => arrive(state([item("a")], [letter("i")], { enabled: false }))],
+    ["草稿收掉", () => act(() => { $(".dispatch-new")!.click(); })],
+    ["換成內容相同的另一份", async () => {
+      vi.mocked(fetchManualDraft).mockResolvedValue({ boot_id: "b1", item: draft() });
+      await act(async () => { $(".dispatch-new")!.click(); });
+      await act(async () => { $(".dispatch-new")!.click(); });
+      expect($(".dispatch-draft")).not.toBeNull();
+    }],
+    ["另一個手動的正在開", () => act(() => { useDispatchStore.setState({ attempts: { "manual::z": { item: { kind: "manual", run_id: "z", id: "z" }, phase: "sending" } as Attempt } }); })],
+  ])("%s：框關掉", async (_name, change) => {
+    await openBox();
+    await change();
+    expect([store().asking, sent()]).toEqual([null, []]);
+  });
+
+  it("提案與收件匣不受「設定讀不出來」與「另一個手動的正在開」影響", () => {
+    for (const id of ["a", "i"]) {
+      start([item("a")], [letter("i")]);
+      ask(id);
+      arrive(state([item("a")], [letter("i")], { config_readable: false }));
+      act(() => { useDispatchStore.setState({ attempts: { "manual::z": { item: { kind: "manual", run_id: "z", id: "z" }, phase: "sending" } as Attempt } }); });
+      expect(isOpen()).toBe(true);
+      act(() => { endAsk(store().asking!); useDispatchStore.setState({ attempts: {} }); });
+    }
+  });
+});
+
+describe("看過哪一版", () => {
+  const old = (fingerprint: string) => letter("i", { maybe_processed: true, fingerprint });
+  const seen = () => store().seen["b1:inbox::i"];
+  /** 較早的請求，看過 A 版、現在是 B 版。 */
+  const renew = () => {
+    start([], [old("A")]);
+    expandEarlier();
+    arrive(state([], [old("B")]));
+    pass(1100);
+    expect(seen()).toBe("A");
+  };
+
+  it("較早的請求：框成立才記，框上提醒內容更新過；取消之後仍算看過", () => {
+    renew();
+    ask("i");
+    expect(isOpen()).toBe(true);
+    expect($(".launch-overlay")!.textContent).toContain(zh.confirm.renewed);
+    expect(seen()).toBe("B");
+    press($(".launch-cancel"), at(GO_Y));
+    expect(seen()).toBe("B");
+    pass(1100);
+    ask("i");
+    expect($(".launch-overlay")!.textContent).not.toContain(zh.confirm.renewed);
+  });
+
+  it.each<[string, () => void]>([
+    ["視窗太小", () => { layout.head.width = 300; }],
+    ["畫出來按鈕不在那裡", () => { layout.go.left = 40; }],
+    ["件數被切掉", () => { layout.isTitleCut = true; }],
+    ["捲動區太高", () => { layout.scrollTop = 80; }],
+    ["別的框開著", () => { useAppStore.setState({ isCovered: true }); }],
+    ["位置剛變過", () => { useDispatchStore.setState({ isMoving: true }); }],
+    ["準備時失效", () => { const off = useDispatchStore.subscribe((s) => { if (s.asking) { off(); store().endRunLocally("x"); useAppStore.setState({ isCovered: true }); } }); }],
+  ])("較早的請求，%s：不開框，也不記成看過", (_name, spoil) => {
+    renew();
+    act(spoil);
+    act(() => handler(agree("i"), "onClick")({ currentTarget: agree("i"), ...at(AGREE_Y) }));
+    expect(store().asking).toBeNull();
+    expect(seen()).toBe("A");
+  });
+
+  it("提案、收件匣目前的請求換了版還沒看過：直接呼叫也開不了", () => {
+    start([item("a")], [letter("i")]);
+    const next = [item("a", { fingerprint: "x" }), letter("i", { fingerprint: "x" })];
+    arrive(state([next[0]], [next[1]]));
+    pass(1100);
+    for (const one of next) {
+      expect(agree(one.id).disabled).toBe(true);
+      const onRefused = vi.fn();
+      act(() => askLaunch([one], { opener: agree(one.id), press: null }, { onSent: () => {}, onRefused }));
+      expect(onRefused.mock.calls).toEqual([["outdated"]]);
+      expect(store().asking).toBeNull();
+    }
+  });
+});
+
+describe("批次與勾選", () => {
+  const three = [item("a"), item("b"), item("c")];
+  const batch = () => $(".dispatch-batch .dispatch-btn-primary");
+  const pickAll = () => { start(three); for (const { id } of three) { act(() => checkbox(id).click()); pass(1100); } };
+  const checked = () => three.map(({ id }) => checkbox(id).checked);
+
+  it("勾第一張後 1 秒內再按同一顆：不會取消；接著勾第二張、取消後再勾都可以", async () => {
+    vi.restoreAllMocks();
+    fakeLayout();
+    start(three);
+    await settle();
+    await act(async () => checkbox("a").click());      // 「同意勾選的」這時才出現
+    expect(checkbox("a").disabled).toBe(true);
+    act(() => checkbox("a").click());
+    act(() => handler(checkbox("a"), "onChange")({}));      // 停用擋不住的，處理函式自己擋
+    expect(checked()).toEqual([true, false, false]);
+    pass(1100);
+    await act(async () => checkbox("b").click());
+    expect(checkbox("b").disabled).toBe(false);
+    await act(async () => checkbox("b").click());
+    await act(async () => checkbox("b").click());
+    expect(checked()).toEqual([true, true, false]);
+  });
+
+  it.each(["a", "b", "c"])("%s 換了版：整批作廢，還有效的勾選留著", (bad) => {
+    pickAll();
+    press(batch(), at(AGREE_Y));
+    expect(isOpen()).toBe(true);
+    arrive(state(three.map((one) => (one.id === bad ? { ...one, fingerprint: "x" } : one))));
+    expect([store().asking, sent()]).toEqual([null, []]);
+    expect(checked()).toEqual(three.map(({ id }) => id !== bad));
+  });
+
+  it("取消：勾選留著；送出：全部清空，被拒也一樣", async () => {
+    pickAll();
+    press(batch(), at(AGREE_Y));
+    press($(".launch-cancel"), at(GO_Y));
+    expect(checked()).toEqual([true, true, true]);
+    pass(1100);
+    vi.mocked(postLaunch).mockImplementation(async (_port, _boot, _lang, items) => ({ boot_id: "b1", results: items.map((i) => (
+      { attempt_id: i.attempt_id, outcome: "rejected", code: "run_quota", role: "worker", run_id: null, ws: null, session_id: null, title: "", project_path: "", account: "" })) }) as never);
+    press(batch(), at(AGREE_Y));
+    confirm();
+    await act(async () => {});
+    expect(sent()).toEqual([["a", "b", "c"]]);
+    expect(checked()).toEqual([false, false, false]);
+  });
+});
+
+describe("正常情況不會自己關", () => {
+  it("輪詢十次共 20 秒、沒選的卡片增減換版換順序、無關的工作更新：框還在，仍可確認", () => {
+    start([item("a"), item("b")]);
+    ask();
+    for (let n = 0; n < 10; n++) {
+      pass(2000);
+      const s = state(n % 2 ? [item("c"), item("a")] : [item("b", { fingerprint: `b${n}` }), item("a")], n % 3 ? [letter("i")] : []);
+      s.runs[0].workers = n % 2 ? [{ session_id: "w", title: "別的", ws: "w9", project_path: "/p", account: "work" }] : [];
+      arrive(s);
+      expect(isOpen()).toBe(true);
+    }
+    confirm();
+    expect(sent()).toEqual([["a"]]);
+  });
+});
+
+describe("別的框開著", () => {
+  it("五種控制項都停用；繞過停用直接呼叫，也不開框、不改任何紀錄", async () => {
+    start([item("a"), item("b")]);
+    act(() => checkbox("b").click());
+    pass(1100);
+    await openDraft();
+    arrive(state([item("a", { fingerprint: "x" }), item("b"), item("c")]));
+    pass(1100);
+    const controls = {
+      同意: agree("c"), 同意勾選的: $(".dispatch-batch .dispatch-btn-primary")!, 開始: $(".dispatch-draft .dispatch-btn-primary")!,
+      看過了: card("a").querySelector<HTMLButtonElement>(".dispatch-renewed button")!, 勾選: checkbox("c"),
+    };
+    expect(Object.values(controls).map((el) => el.disabled)).toEqual([false, false, false, false, false]);
+    act(() => { useAppStore.setState({ isCovered: true }); });
+    expect(Object.entries(controls).filter(([, el]) => !el.disabled)).toEqual([]);
+    const { seen } = store();
+    for (const el of Object.values(controls)) {
+      act(() => handler(el, el instanceof HTMLInputElement ? "onChange" : "onClick")({ currentTarget: el, ...at(AGREE_Y) }));
+    }
+    expect(store().asking).toBeNull();
+    expect(store().seen).toEqual(seen);
+    expect(checkbox("c").checked).toBe(false);
+  });
+});
+
+describe("認得出是哪一張", () => {
+  const texts = (ids: string[]) => ids.map((_, n) => {
+    press(document.querySelectorAll("article .dispatch-actions .dispatch-btn-primary")[n], at(AGREE_Y));
+    const text = $(".launch-list")!.textContent!;
+    act(() => { endAsk(store().asking!); });
+    pass(1100);
+    return text;
+  });
+  it("標題、工作編號都相同的提案：請求編號不同，框上與卡片上都看得到", () => {
+    start([item("x1", { title: "同名" }), item("x2", { title: "同名" })]);
+    const [one, two] = texts(["x1", "x2"]);
+    expect(one).toContain("x1");
+    expect(two).toContain("x2");
+    expect([...document.querySelectorAll(".dispatch-card")].map((el) => /x\d/.exec(el.querySelector("dl")!.textContent!)?.[0])).toEqual(["x1", "x2"]);
+  });
+
+  it("標題相同的收件匣請求；路徑只差連續空白的提案", () => {
+    start([], [letter("y1", { title: "同名" }), letter("y2", { title: "同名" })]);
+    expect(new Set(texts(["y1", "y2"])).size).toBe(2);
+    const path = (p: string) => ({ title: "同名", snapshot: { ...item("z").snapshot!, project_path: p } });
+    start([item("z1", path("/p/a b")), item("z2", path("/p/a  b"))]);
+    const [one, two] = texts(["z1", "z2"]);
+    expect([one.includes("/p/a b"), two.includes("/p/a  b")]).toEqual([true, true]);
+  });
+});
+
+describe("鍵盤", () => {
+  const key = (el: EventTarget, init: KeyboardEventInit, type = "keydown") => {
+    const e = new KeyboardEvent(type, { bubbles: true, cancelable: true, ...init });
+    act(() => { el.dispatchEvent(e); });
+    return e;
+  };
+  beforeEach(() => { start([item("a")]); ask(); });
+
+  it.each(["Enter", " "])("按住「%s」不放造成的重複，在兩顆按鈕上都不算；單按照舊", (k) => {
+    for (const button of [".launch-cancel", ".launch-go"]) {
+      expect(key($(button)!, { key: k, repeat: true }).defaultPrevented).toBe(true);
+      expect(key($(button)!, { key: k }).defaultPrevented).toBe(false);
+    }
+  });
+
+  it("Esc 關框，按住不放的也算；輸入法的 Esc 不算", () => {
+    key(window, { key: "Escape", isComposing: true });
+    expect(isOpen()).toBe(true);
+    key(window, { key: "Escape", keyCode: 229 } as KeyboardEventInit);
+    expect(isOpen()).toBe(true);
+    act(() => { window.dispatchEvent(new CompositionEvent("compositionend")); });
+    key(window, { key: "Escape" });                 // 結束組字的那一下
+    expect(isOpen()).toBe(true);
+    key(window, { key: "Escape", repeat: true });
+    expect(store().asking).toBeNull();
+    expect(sent()).toEqual([]);
+  });
+
+  it("清單走得進去", () => {
+    expect($<HTMLElement>(".launch-list")!.tabIndex).toBe(0);
+  });
+
+  it("關掉後焦點回到按下去的那一顆；停用了就不回", () => {
+    act(() => { endAsk(store().asking!); });
+    pass(1100);
+    ask();
+    useDispatchStore.setState({ isMoving: false });
+    key(window, { key: "Escape" });
+    expect(document.activeElement).toBe(agree("a"));
+    pass(1100);
+    ask();
+    act(() => { useAppStore.setState({ isCovered: true }); });
+    expect(store().asking).toBeNull();
+    expect(document.activeElement).toBe(document.body);
+  });
+});
+
+describe("沒開成的說明", () => {
+  it("視窗太小：讀到新內容還在；視窗大小變了、或卡片換版就收掉", () => {
+    start([item("a")]);
+    layout.head.width = 300;
+    ask();
+    expect(said()).toContain(zh.status.narrow);
+    arrive(state([item("a")]));
+    expect(said()).toContain(zh.status.narrow);
+    act(() => { window.dispatchEvent(new Event("resize")); });
+    expect(said()).not.toContain(zh.status.narrow);
+    ask();
+    expect(said()).toContain(zh.status.narrow);
+    arrive(state([item("a", { fingerprint: "x" })]));
+    expect(said()).not.toContain(zh.status.narrow);
+  });
+
+  it("批次的說明跟著勾選的內容：多勾一張就收掉", () => {
+    start([item("a"), item("b")]);
+    act(() => checkbox("a").click());
+    pass(1100);
+    layout.head.width = 300;
+    press($(".dispatch-batch .dispatch-btn-primary"), at(AGREE_Y));
+    expect(said()).toContain(zh.status.narrow);
+    act(() => checkbox("b").click());
+    expect(said()).not.toContain(zh.status.narrow);
+  });
+
+  it("內容太舊、畫面剛變動：讀到新的就收掉", () => {
+    start([item("a")]);
+    ask("a", at(80));
+    expect(said()).toContain(zh.status.moved);
+    arrive(state([item("a")]));
+    expect(said()).not.toContain(zh.status.moved);
+  });
+});

@@ -1,11 +1,13 @@
 /* ── 調度面板與側欄入口 ──
    分組靠底色與間距，不畫線。選擇器一律用 .dispatch- 前綴。
    寬窄看面板自己的寬度（container query），側欄收合與否主區寬度差很多，視窗寬度不準。 */
-.dispatch-root { height: 100%; overflow-y: auto; background: var(--bg); container-type: inline-size; container-name: dispatch; }
+.dispatch-panel { display: flex; flex-direction: column; height: 100%; }
+.dispatch-root { flex: 1; min-height: 0; overflow-y: auto; background: var(--bg); container-type: inline-size; container-name: dispatch; }
 .dispatch-root :focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
 .dispatch-page { display: flex; flex-direction: column; gap: 12px; padding: 16px 18px 32px; font-size: 13px; }
 
-.dispatch-head { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+/* 不捲動、高度固定：開工的確認框靠這個高度，算得出捲動區最高到哪裡（dispatchLaunch.ts 的 PIN） */
+.dispatch-head { display: flex; flex: none; align-items: center; gap: 10px; box-sizing: border-box; height: 52px; padding: 0 18px; overflow: hidden; white-space: nowrap; background: var(--bg); }
 .dispatch-head h1 { font-size: 17px; font-weight: 800; margin: 0; color: var(--text); }
 .dispatch-tag { font-size: 11px; font-weight: 600; color: var(--dim); background: var(--surface-2); border-radius: 999px; padding: 2px 9px; }
 

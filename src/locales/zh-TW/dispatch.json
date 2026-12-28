@@ -74,7 +74,8 @@
     "cancel": "取消",
     "renewed": "內容已更新，請重新看過。",
     "seen": "看過了",
-    "moved": "清單剛變動"
+    "moved": "清單剛變動",
+    "request_id": "請求編號"
   },
   "status": {
     "sending": "正在開工…",
@@ -86,7 +87,9 @@
     "never_ran": "這一次沒有開工，可以再按。",
     "outdated": "內容太舊，等更新後再按。",
     "last_time": "上一次：{{reason}}",
-    "earlier_time": "較早的一次：{{reason}}"
+    "earlier_time": "較早的一次：{{reason}}",
+    "narrow": "視窗太小，放不下確認框。請把視窗放大，或收合側欄。",
+    "moved": "畫面剛變動，請再按一次。"
   },
   "vanished": {
     "waiting": "「<name/>」已經不在清單上，還在確認有沒有開工。",
@@ -96,8 +99,7 @@
   "earlier": {
     "title": "較早的請求（{{n}}）",
     "desc": "這些可能已經處理過。Fledge 不會刪除檔案；不需要的可以自己刪，預設在 ~/.fledge/dispatch/inbox。",
-    "ask": "這一筆可能處理過，確定要再開一次？",
-    "confirm": "確定開工"
+    "ask": "這一筆可能處理過，確定要再開一次？"
   },
   "new": {
     "button": "新的總調度",
@@ -151,5 +153,12 @@
     "checking": "還不知道有沒有關掉，正在確認…",
     "unsure": "不確定有沒有關掉，可以再試。",
     "failed": "沒有關掉，程式還在執行，可以再試。"
+  },
+  "confirm": {
+    "label": "確認開工",
+    "title": "要開工嗎？",
+    "title_many": "要開這 {{n}} 件嗎？",
+    "go": "確認開工",
+    "renewed": "內容剛更新過，請先看過卡片上的新內容。"
   }
 }

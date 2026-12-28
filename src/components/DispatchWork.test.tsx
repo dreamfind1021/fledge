@@ -7,7 +7,9 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
 import i18n from "../i18n";
 import type { DispatchState, RunView } from "../lib/dispatchApi";
-import { launchItems, useDispatchLaunches } from "../lib/dispatchLaunch";
+import * as launch from "../lib/dispatchLaunch";
+import { fakeLaunchLayout } from "../testing/fakeLayout";
+import { launchDirectly } from "../testing/launchDirectly";
 import { useDispatchPoller } from "../lib/dispatchPoll";
 import { attachWorker, closeFromList } from "../lib/dispatchWork";
 import { registerTerminal, unregisterTerminal } from "../lib/terminalRegistry";
@@ -41,7 +43,7 @@ let onDelete: () => Response | Promise<Response>;
 let calls: string[];
 
 const wait = (ms = 0) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
-const Panel = () => { useDispatchPoller(); useDispatchLaunches(); return <Dispatch isActive />; };
+const Panel = () => { useDispatchPoller(); launch.useDispatchLaunches(); return <Dispatch isActive />; };
 const open = async (first: DispatchState) => { current = first; const ui = render(<Panel />); await wait(); return ui; };
 const show = async (next: DispatchState) => { current = next; await wait(2000); };
 const row = (name = "工作 1") => screen.getByRole("article", { name });
@@ -143,11 +145,14 @@ describe("切過去與掛上", () => {
       attemptId = JSON.parse(String(init!.body)).items[0].attempt_id;
       return answered;
     }));
+    fakeLaunchLayout();
     await act(async () => {
-      launchItems([{ kind: "proposal", run_id: "r1", id: "p1", title: "t", mtime: null, state: "pending", blocked: null,
+      const count = launchDirectly({ launch, dispatch: useDispatchStore, app: useAppStore }, [{ kind: "proposal", run_id: "r1", id: "p1", title: "t", mtime: null, state: "pending", blocked: null,
         maybe_processed: false, fingerprint: "f", result: null,
         snapshot: { project_path: "/p", account: "a", config_dir: "/c", ws: "w1", session_name: "n", preamble: "", brief: "" } }]);
+      expect(count).toBe(1);
     });
+    vi.restoreAllMocks();
     await act(async () => { useAppStore.setState({ backendStatus: "suspect" }); });
     await act(async () => { useAppStore.setState({ backendStatus: "up" }); });
     current = state();

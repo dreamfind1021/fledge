@@ -74,7 +74,8 @@
     "cancel": "Cancel",
     "renewed": "The content has changed. Please read it again.",
     "seen": "I've read it",
-    "moved": "The list just changed"
+    "moved": "The list just changed",
+    "request_id": "Request ID"
   },
   "status": {
     "sending": "Starting…",
@@ -86,7 +87,9 @@
     "never_ran": "It didn't start this time. You can try again.",
     "outdated": "This content is too old. Wait for an update, then try again.",
     "last_time": "Last time: {{reason}}",
-    "earlier_time": "An earlier attempt: {{reason}}"
+    "earlier_time": "An earlier attempt: {{reason}}",
+    "narrow": "The window is too small for the confirmation. Make it larger, or collapse the sidebar.",
+    "moved": "The view just changed. Click again."
   },
   "vanished": {
     "waiting": "“<name/>” is no longer listed. Still checking whether it started.",
@@ -96,8 +99,7 @@
   "earlier": {
     "title": "Earlier requests ({{n}})",
     "desc": "These may have been handled already. Fledge never deletes the files; you can delete the ones you don't need. By default they're in ~/.fledge/dispatch/inbox.",
-    "ask": "This one may have been handled already. Start it again?",
-    "confirm": "Yes, start it"
+    "ask": "This one may have been handled already. Start it again?"
   },
   "new": {
     "button": "New dispatcher",
@@ -151,5 +153,12 @@
     "checking": "Not sure yet whether it closed. Checking…",
     "unsure": "Not sure whether it closed. You can try again.",
     "failed": "It didn't close and is still running. You can try again."
+  },
+  "confirm": {
+    "label": "Confirm start",
+    "title": "Start this work?",
+    "title_many": "Start these {{n}}?",
+    "go": "Start work",
+    "renewed": "The content was just updated. Read the new version on the card first."
   }
 }

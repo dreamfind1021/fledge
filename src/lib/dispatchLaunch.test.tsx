@@ -6,6 +6,8 @@ import { act, cleanup, renderHook } from "@testing-library/react";
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
 import i18n from "../i18n";
+import { fakeLaunchLayout } from "../testing/fakeLayout";
+import { launchDirectly } from "../testing/launchDirectly";
 import type { DispatchState, LaunchItem, LaunchRequestItem, LaunchResult, RunView } from "./dispatchApi";
 
 let app: typeof import("../store/useAppStore").useAppStore;
@@ -74,13 +76,14 @@ const wait = (ms = 0) => act(async () => { await vi.advanceTimersByTimeAsync(ms)
 const change = (over: object) => act(async () => { app.setState(over); });
 const agree = async (...items: LaunchItem[]) => {
   let count = 0;
-  await act(async () => { count = launch.launchItems(items); });
+  await act(async () => { count = launchDirectly({ launch, dispatch, app }, items); });
   return count;
 };
 const status = (of = item()) => renderHook(() => launch.useAttemptStatus(of)).result.current;
 
 beforeEach(async () => {
   vi.useFakeTimers();
+  fakeLaunchLayout();
   localStorage.clear();
   await i18n.changeLanguage("en");
   launches = [];
@@ -112,7 +115,7 @@ beforeEach(async () => {
   renderHook(() => { poll.useDispatchPoller(); launch.useDispatchLaunches(); });
   await wait();
 });
-afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); });
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 describe("送出", () => {
   it("帶使用者看到的那一張：指紋、語言、啟動編號；每筆各有自己的嘗試編號，順序照勾選", async () => {
@@ -129,16 +132,15 @@ describe("送出", () => {
   it("連按兩下只送出一次；等待中不能再按", async () => {
     onLaunch = held<[LaunchCall]>().reply;
     let counts: number[] = [];
-    await act(async () => { counts = [launch.launchItems([item()]), launch.launchItems([item()])]; });
+    await act(async () => { counts = [1, 2].map(() => launchDirectly({ launch, dispatch, app }, [item()])); });
     expect(counts).toEqual([1, 0]);
     expect(launches).toHaveLength(1);
     expect(status()).toBe("sending");
   });
 
-  it("逐張檢查到一半內容剛好變成太舊：整批都不送，不會少送幾張", async () => {
-    let asked = 0;
-    dispatch.setState({ isRunOperable: () => (asked += 1) === 1 });
-    expect(await agree(item(), item({ id: "p2" }))).toBe(0);
+  it("批次裡有一張不能送：整批都不送，不會少送幾張", async () => {
+    dispatch.setState((s) => ({ data: { ...s.data!, runs: [run("r1"), run("r2")] }, isRunOperable: (id) => id === "r1" }));
+    expect(await agree(item(), item({ id: "p2", run_id: "r2" }))).toBe(0);
     expect(launches).toEqual([]);
     expect(dispatch.getState().attempts).toEqual({});      // 沒有留下「正在開工」
     dispatch.setState({ isRunOperable: () => true });

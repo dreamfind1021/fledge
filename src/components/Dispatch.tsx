@@ -150,37 +150,41 @@ export function Dispatch({ isActive }: { isActive: boolean }) {
   useSteadyButtons(page, isActive);
 
   return (
-    <div ref={page} className="dispatch-root" data-testid="dispatch-panel">
-      <div className="dispatch-page">
-        <header className="dispatch-head">
-          <h1>{t("title")}</h1>
-          <span className="dispatch-tag">{t("experimental")}</span>
-        </header>
-        {isStale && (
-          <p className="dispatch-warn">
-            {data === null ? t("read_failed") : age === null ? t("stale_unknown") : t("stale", { age: ageText(t, age) })}
-          </p>
-        )}
-        {isEndUnsaved && <p className="dispatch-warn">{t("end_unsaved")}</p>}
-        {data === null ? (
-          !isStale && <p className="dispatch-note">{t("loading")}</p>
-        ) : (
-          <>
-            {!data.config_readable && <p className="dispatch-warn">{t("config_unreadable")}</p>}
-            {!data.enabled ? <p className="dispatch-note">{t("disabled")}</p> : (
-              <>
-                {/* 沒設定總調度專案時 sidecar 不讀收件匣，回的 absent 不代表沒有請求 */}
-                {(data.inbox.status !== "absent" || hasDispatcher) && (
-                  <Section title={t("inbox.title")} count={folderCount(data.inbox.status, countPending(data.inbox.items))}>
-                    <FolderNotes folder={data.inbox} kind="inbox" />
-                    <InboxCards />
-                  </Section>
-                )}
-                <Runs data={data} />
-              </>
-            )}
-          </>
-        )}
+    <div className="dispatch-panel" data-testid="dispatch-panel">
+      {/* 在捲動區外面、不放任何可以按的東西：確認框的按鈕平常就蓋在這一列上，連按的第二下才不會按到別的 */}
+      <header className="dispatch-head">
+        <h1>{t("title")}</h1>
+        <span className="dispatch-tag">{t("experimental")}</span>
+      </header>
+      {/* 會打開確認框的按鈕都要在這裡面：捲出去的部分被裁掉，按不到上面去 */}
+      <div ref={page} className="dispatch-root">
+        <div className="dispatch-page">
+          {isStale && (
+            <p className="dispatch-warn">
+              {data === null ? t("read_failed") : age === null ? t("stale_unknown") : t("stale", { age: ageText(t, age) })}
+            </p>
+          )}
+          {isEndUnsaved && <p className="dispatch-warn">{t("end_unsaved")}</p>}
+          {data === null ? (
+            !isStale && <p className="dispatch-note">{t("loading")}</p>
+          ) : (
+            <>
+              {!data.config_readable && <p className="dispatch-warn">{t("config_unreadable")}</p>}
+              {!data.enabled ? <p className="dispatch-note">{t("disabled")}</p> : (
+                <>
+                  {/* 沒設定總調度專案時 sidecar 不讀收件匣，回的 absent 不代表沒有請求 */}
+                  {(data.inbox.status !== "absent" || hasDispatcher) && (
+                    <Section title={t("inbox.title")} count={folderCount(data.inbox.status, countPending(data.inbox.items))}>
+                      <FolderNotes folder={data.inbox} kind="inbox" />
+                      <InboxCards />
+                    </Section>
+                  )}
+                  <Runs data={data} />
+                </>
+              )}
+            </>
+          )}
+        </div>
       </div>
     </div>
   );

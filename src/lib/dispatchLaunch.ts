@@ -1,11 +1,14 @@
-// 開工：送出使用者同意的卡片、沒收到回應時一直問到有答案、開好之後第一次掛上分頁。
+// 開工：按「同意」只打開確認框，按了框上的「確認開工」才送出；沒收到回應時一直問到有答案、開好之後第一次掛上分頁。
 //
 // 狀態放在調度的 store，輪詢才知道還有事要問；這裡掛在 App，跟面板開不開無關。
 import { useEffect } from "react";
 import { useTranslation } from "react-i18next";
+import i18n from "../i18n";
 import { useAppStore } from "../store/useAppStore";
-import { isBootGone, now, useDispatchStore, type Arrival, type Attempt } from "../store/useDispatchStore";
-import { DispatchError, postLaunch, settleAttempt, type LaunchItem, type LaunchResult } from "./dispatchApi";
+import {
+  elapsed, isBootGone, MAX_OPERABLE_AGE_MS, now, useDispatchStore, type Arrival, type Asking, type AskRefusal, type Attempt, type Place,
+} from "../store/useDispatchStore";
+import { DispatchError, postLaunch, settleAttempt, type DispatchLang, type LaunchItem, type LaunchResult } from "./dispatchApi";
 import { countReads, currentLang, onPoll, readAgain } from "./dispatchPoll";
 import { settleClosings } from "./dispatchWork";
 
@@ -54,6 +57,7 @@ export function lastFailure(item: LaunchItem): LaunchResult | null {
 /** 這一張的狀態：正在送、結果不明、最近一次的結果。 */
 export function useAttemptStatus(item: LaunchItem): AttemptStatus {
   // 任何一個變了就重算
+  useAppStore((s) => s.isCovered);
   useDispatchStore((s) => s.isMoving);
   useDispatchStore((s) => s.attempts);
   useDispatchStore((s) => s.results);
@@ -76,20 +80,27 @@ export const isDone = (item: LaunchItem) => {
   return item.state === "created" || (typeof status === "object" && status.outcome === "created");
 };
 
-/** 現在按下去能不能送。`lang` 是這張卡片用哪個語言組的：換了語言，前言就和使用者看到的不同。
- *  每次都用當下的時間與連線判斷，按下的那一刻一定要再問一次。 */
+/** 現在按「同意」有沒有用。給畫面決定按鈕要不要停用。 */
 export function canLaunch(item: LaunchItem, lang = useDispatchStore.getState().sent?.lang): boolean {
+  return !useAppStore.getState().isCovered && !useDispatchStore.getState().isMoving && isLaunchable(item, lang);
+}
+
+/** 這一張現在能不能開。`lang` 是這張卡片用哪個語言組的：換了語言，前言就和使用者看到的不同。
+ *  每次都用當下的時間與連線判斷，送出的那一刻一定要再問一次。
+ *  不看 `isMoving`：確認框開著時它一直是真，看了的話確認會被自己的框擋掉。 */
+function isLaunchable(item: LaunchItem, lang: DispatchLang | undefined): boolean {
   const store = useDispatchStore.getState();
-  return isOffered(item) && !store.isMoving && lang === currentLang() && !(item.kind === "manual" && isManualPending(store.attempts))
+  return isOffered(item) && lang === currentLang() && !(item.kind === "manual" && isManualPending(store.attempts))
     && (item.kind === "proposal" ? store.isRunOperable(item.run_id) : store.canAct());
 }
 
-/** 送出同意的卡片，順序就是開的順序。回傳送出幾筆：有一筆不能送就整批不送，不然少了哪幾張沒有人會說。 */
-export function launchItems(items: LaunchItem[], lang = useDispatchStore.getState().sent?.lang): number {
+/** 送出確認過的卡片，順序就是開的順序。回傳送出幾筆：有一筆不能送就整批不送，不然少了哪幾張沒有人會說。
+ *  不匯出：只有 `confirmAsk` 可以呼叫。 */
+function launchItems(items: LaunchItem[], lang: DispatchLang): number {
   const { port } = useAppStore.getState();
   const { data, link } = useDispatchStore.getState();
   const ready = items.slice(0, LAUNCH_BATCH_MAX);
-  if (port === null || data === null || lang === undefined || ready.length === 0 || !ready.every((item) => canLaunch(item, lang))) return 0;
+  if (port === null || data === null || ready.length === 0 || !ready.every((item) => isLaunchable(item, lang))) return 0;
 
   const attempts = ready.map(({ kind, run_id, id, title, fingerprint }): Attempt => ({
     attemptId: crypto.randomUUID(), item: { kind, run_id, id }, title, fingerprint, port, bootId: data.boot_id, link, phase: "sending", ...now(),
@@ -115,6 +126,199 @@ export function launchItems(items: LaunchItem[], lang = useDispatchStore.getStat
       else attempts.forEach(markUnknown);      // 逾時、忙、連不上：可能開了也可能沒開，只有 sidecar 知道
     });
   return ready.length;
+}
+
+// ---- 看過哪一版 ----
+
+const seenKey = (item: LaunchItem) => `${useDispatchStore.getState().data?.boot_id}:${cardKey(item)}`;
+
+/** 使用者看過的是不是眼前這一版。沒有紀錄＝第一次出現，還沒記下來。 */
+export function isSeenVersion(item: LaunchItem): boolean {
+  const seen = useDispatchStore.getState().seen[seenKey(item)];
+  return seen === undefined || seen === item.fingerprint;
+}
+
+/** 使用者說看過了。這會改寫紀錄，按錯不會只是開框，所以位置剛變過、別的框開著時都不算。 */
+export function markSeen(item: LaunchItem): void {
+  if (useAppStore.getState().isCovered || useDispatchStore.getState().isMoving) return;
+  useDispatchStore.setState((s) => ({ seen: { ...s.seen, [seenKey(item)]: item.fingerprint } }));
+}
+
+// ---- 確認框 ----
+
+/** 滑鼠按在視窗的哪個高度。 */
+export interface Press { clientY: number }
+/** 用鍵盤觸發的 click 沒有位置（`detail` 是 0）。 */
+export const pressOf = (e: Press & { detail: number }): Press | null => (e.detail === 0 ? null : { clientY: e.clientY });
+
+/** 框的上緣釘在視窗的固定高度，不跟著標題列。會開框的按鈕都在面板的捲動區裡，捲動區的上緣最少是
+ *  分頁列 40＋標題列 52＝92；「確認開工」的下緣是 50＋4＋30＝84。上面的東西變高，只會離得更遠，
+ *  所以在「同意」上不管連按幾下，都碰不到「確認開工」。 */
+export const PIN = { top: 50, barHeight: 52, buttonTop: 4 };
+/** 尺寸由這裡給樣式檔：開框之前就要算得出放不放得下、「確認開工」落在哪裡。 */
+export const BAR = { padding: 18, gap: 8, buttonHeight: 30, cancelWidth: 84, goWidth: 128 };
+/** 「確認開工」下面至少要空這麼多，才輪到會開框的按鈕。 */
+export const CLEAR_PX = 8;
+const MIN_WIDTH = 360;
+const MIN_LIST_ROOM = 140;
+/** 視窗在螢幕上的位置，差這麼多以內當成沒動。 */
+const WINDOW_SLACK_PX = 2;
+
+const GO_TOP = PIN.top + PIN.buttonTop;
+const GO_BOTTOM = GO_TOP + BAR.buttonHeight;
+
+const shown = (selector: string) =>
+  [...document.querySelectorAll<HTMLElement>(selector)].filter((el) => el.getClientRects().length > 0);
+
+function readPlace(): Place | null {
+  const [head] = shown(".dispatch-head");
+  if (!head) return null;
+  const { left, width } = head.getBoundingClientRect();
+  return { left, width, windowWidth: window.innerWidth, windowHeight: window.innerHeight, screenX: window.screenX, screenY: window.screenY };
+}
+
+/** 放得下兩顆按鈕、件數與清單。 */
+const isRoomy = ({ left, width, windowWidth, windowHeight }: Place) =>
+  width >= MIN_WIDTH && left >= 0 && left + width <= windowWidth + 0.5 && windowHeight - PIN.top - PIN.barHeight >= MIN_LIST_ROOM;
+
+/** 會開框的按鈕按得到的地方，是不是都離 `bottom` 夠遠。 */
+const isAllBelow = (bottom: number) => shown(".dispatch-root").every((el) => el.getBoundingClientRect().top >= bottom + CLEAR_PX);
+
+/** 「確認開工」現在實際畫在哪裡；不在預定的位置就回 null。樣式之後才變的也看得到。 */
+function goBox({ left, width }: Place): DOMRect | null {
+  const box = document.querySelector(".launch-go")?.getBoundingClientRect();
+  if (!box) return null;
+  const right = left + width - BAR.padding;
+  const off = [box.left - (right - BAR.goWidth), box.right - right, box.top - GO_TOP, box.bottom - GO_BOTTOM];
+  return off.every((px) => Math.abs(px) <= 1) ? box : null;
+}
+
+const hasWindowChanged = ({ windowWidth, windowHeight, screenX, screenY }: Place) =>
+  window.innerWidth !== windowWidth || window.innerHeight !== windowHeight
+  || Math.abs(window.screenX - screenX) > WINDOW_SLACK_PX || Math.abs(window.screenY - screenY) > WINDOW_SLACK_PX;
+
+/** 這一次現在還算不算數；不算的話回原因。 */
+function whyInvalid({ items, lang, bootId, place, wasUnseen, hasSettled }: Asking): AskRefusal | null {
+  const { data } = useDispatchStore.getState();
+  const { tabs, activeTabId, isCovered } = useAppStore.getState();
+  if (hasWindowChanged(place)) return "moved";
+  if (!data?.enabled || data.boot_id !== bootId || isCovered) return "outdated";
+  if (tabs.find((t) => t.id === activeTabId)?.kind !== "dispatch" || shown(".dispatch-root").length === 0) return "outdated";
+  // 只有準備中的較早請求還沒記成看過
+  if (!(wasUnseen && !hasSettled) && !items.every(isSeenVersion)) return "outdated";
+  const listed = [...data.inbox.items, ...data.runs.flatMap((r) => r.proposals.items)];
+  const isSame = (item: LaunchItem) => (i: LaunchItem) =>
+    cardKey(i) === cardKey(item) && i.fingerprint === item.fingerprint && i.maybe_processed === item.maybe_processed && isLaunchable(i, lang);
+  // 手動的草稿不在清單上：從畫面收掉時由 `endAskAbout` 通知
+  return items.every((item) => isLaunchable(item, lang) && (item.kind === "manual" ? data.config_readable : listed.some(isSame(item))))
+    ? null : "outdated";
+}
+
+/** 按下「同意」：只打開確認框，不送任何請求。這裡只是開始準備，畫出來量過才由 `settleAsk` 正式成立。
+ *  開不成的什麼紀錄都不改，原因由 `onRefused` 說。 */
+export function askLaunch(
+  items: LaunchItem[], from: { opener: HTMLElement; press: Press | null }, on: Pick<Asking, "onSent" | "onRefused">,
+  lang = useDispatchStore.getState().sent?.lang,
+): void {
+  const { data, asking, isMoving } = useDispatchStore.getState();
+  const ready = items.slice(0, LAUNCH_BATCH_MAX);
+  if (data === null || lang === undefined || asking !== null || useAppStore.getState().isCovered
+    || ready.length === 0 || !ready.every((item) => isLaunchable(item, lang))) return on.onRefused("outdated");
+  // 較早的請求：這一下同時算看過新的內容。其他的沒看過就不能問
+  const wasUnseen = !ready.every(isSeenVersion);
+  if (wasUnseen && (ready.length !== 1 || !ready[0].maybe_processed)) return on.onRefused("outdated");
+  if (isMoving) return on.onRefused("moved");
+  const place = readPlace();
+  if (place === null || !isRoomy(place)) return on.onRefused("narrow");
+  if (!isAllBelow(GO_BOTTOM) || (from.press !== null && from.press.clientY < GO_BOTTOM + CLEAR_PX)) return on.onRefused("moved");
+
+  const ask: Asking = { ...on, items: ready, lang, bootId: data.boot_id, place, opener: from.opener, wasUnseen, hasSettled: false, isSpoiled: false, stop: () => {} };
+  const why = whyInvalid(ask);
+  if (why !== null) return on.onRefused(why);
+  ask.stop = watch(ask);      // 先看著再寫入：寫入時會同步通知別的訂閱者，內容可能就在那時變掉
+  useDispatchStore.setState({ asking: ask, isAskReady: false });
+}
+
+/** 框畫好了、還沒看得見。`isFit`＝件數沒有被切掉、清單看得到。位置都對、條件都還在，才一次寫入「成立」與「看過」。 */
+export function settleAsk(ask: Asking, isFit: boolean): void {
+  if (useDispatchStore.getState().asking !== ask || ask.hasSettled) return;
+  const go = goBox(ask.place);
+  if (!isFit || go === null) return spoil(ask, "narrow");
+  if (!isAllBelow(go.bottom)) return spoil(ask, "moved");
+  const why = whyInvalid(ask);
+  if (why !== null) return spoil(ask, why);
+  ask.hasSettled = true;
+  const [first] = ask.items;
+  useDispatchStore.setState((s) => ({ isAskReady: true, seen: ask.wasUnseen ? { ...s.seen, [seenKey(first)]: first.fingerprint } : s.seen }));
+}
+
+/** 從寫入之前一直看到送出前最後一次判斷：失效過就結束，變回來也不算。
+ *  不靠畫面重畫：兩次重畫之間可能變了又變回來。回傳停止的函式，只停得掉這一次的。 */
+function watch(ask: Asking): () => void {
+  const check = () => {
+    const why = whyInvalid(ask);
+    if (why !== null) spoil(ask, why);
+  };
+  const onLanguage = () => spoil(ask, "outdated");
+  const onResize = () => spoil(ask, "moved");
+  const every = window.setInterval(check, 500);      // 內容放久了變太舊，store 不會變
+  // 視窗的位置沒有事件可聽
+  let frame = requestAnimationFrame(function look() {
+    if (hasWindowChanged(ask.place)) return spoil(ask, "moved");
+    frame = requestAnimationFrame(look);
+  });
+  i18n.on("languageChanged", onLanguage);
+  window.addEventListener("resize", onResize);
+  const offs = [
+    useDispatchStore.subscribe((s, before) => {
+      // 新內容到的時候，上一份已經過期：中間有一段不能操作
+      if (s.sent !== before.sent && before.sent !== null && elapsed(before.sent) > MAX_OPERABLE_AGE_MS) spoil(ask, "outdated");
+      else check();
+    }),
+    useAppStore.subscribe(check),
+  ];
+  return () => {
+    window.clearInterval(every);
+    cancelAnimationFrame(frame);
+    i18n.off("languageChanged", onLanguage);
+    window.removeEventListener("resize", onResize);
+    offs.forEach((off) => off());
+  };
+}
+
+/** 這一次失效了。原因只說一次。 */
+function spoil(ask: Asking, reason: AskRefusal): void {
+  ask.isSpoiled = true;
+  if (endAsk(ask)) ask.onRefused(reason);
+}
+
+/** 收掉這一次確認。只收得掉指定的那一次，舊框晚到的動作碰不到新的框。 */
+export function endAsk(ask: Asking): boolean {
+  if (useDispatchStore.getState().asking !== ask) return false;
+  ask.stop();
+  useDispatchStore.setState({ asking: null, isAskReady: false });
+  return true;
+}
+
+/** 這張卡片從畫面上收掉了。 */
+export function endAskAbout(item: LaunchItem): void {
+  const { asking } = useDispatchStore.getState();
+  if (asking?.items.includes(item)) spoil(asking, "outdated");
+}
+
+/** 框上的「確認開工」。開工只有這一條路。`press`＝按在哪裡，用鍵盤按的是 null。
+ *  這裡的任何一步都不能看 `isMoving`：框開著時它一直是真。 */
+export function confirmAsk(ask: Asking, press: Press | null): void {
+  if (useDispatchStore.getState().asking !== ask || !ask.hasSettled) return;
+  if (goBox(ask.place) === null || (press !== null && (press.clientY < GO_TOP || press.clientY > GO_BOTTOM))) return spoil(ask, "moved");
+  const why = whyInvalid(ask);
+  if (why !== null) return spoil(ask, why);
+  // 清掉的時候會同步通知訂閱者，內容可能就在那時變掉：繼續看到最後一次判斷完才停
+  useDispatchStore.setState({ asking: null, isAskReady: false });
+  const isGood = !ask.isSpoiled && whyInvalid(ask) === null;
+  ask.stop();
+  if (isGood && launchItems(ask.items, ask.lang) > 0) ask.onSent();
+  else ask.onRefused("outdated");
 }
 
 const isBootChanged = (e: unknown) => e instanceof DispatchError && e.code === "boot_changed";

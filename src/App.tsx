@@ -20,6 +20,7 @@ import { ProjectPicker } from "./components/ProjectPicker";
 import { Onboarding } from "./components/Onboarding";
 import type { MigrationResume } from "./components/RestoreCard";
 import { Splash } from "./components/Splash";
+import { LaunchConfirm } from "./components/LaunchConfirm";
 import "./App.css";
 
 // sidecar 重啟時讓調度內容作廢。開始與結束都要呼叫：重啟期間舊 sidecar 的回應可能又把內容填回去
@@ -167,6 +168,7 @@ function App() {
   // string | boolean | null。不要加型別註記：畫確認框時 TypeScript 靠這個常數的推導把 pendingCloseTabId、
   // pendingTitle 收窄成 string，寫成 `: boolean` 就失去收窄、編譯失敗
   const closeConfirmOpen = pendingCloseTabId !== null && pendingTitle !== null;
+  const isAskingLaunch = useDispatchStore((s) => s.asking !== null);
   const claudeFound = useAppStore((s) => s.claudeFound);
   const permissionError = useAppStore((s) => s.permissionError);
 
@@ -246,7 +248,7 @@ function App() {
       if (!splashDone) return;
       if (showOnboarding) return; // 精靈開著時（不論首次啟動或從設定頁開）吃掉所有 meta 快捷鍵（Codex F-6）
       // 確認框顯示中吃掉 meta 快捷鍵（判斷見 closeConfirmOpen）；Enter/Esc 交給框自己處理
-      if (closeConfirmOpen) return;
+      if (closeConfirmOpen || isAskingLaunch) return;
       if (showSettings || showPicker || vaultWorkspaceTarget) {
         // modal 開啟時 Cmd+W 關掉 modal（符合「關當前東西」直覺）；其餘快捷鍵不作用
         if (e.key === "w") {
@@ -280,7 +282,7 @@ function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [requestCloseTab, setActive, showSettings, showPicker, vaultWorkspaceTarget, showOnboarding, closeConfirmOpen, splashDone, t]);
+  }, [requestCloseTab, setActive, showSettings, showPicker, vaultWorkspaceTarget, showOnboarding, closeConfirmOpen, isAskingLaunch, splashDone, t]);
 
   // 懸空清理：pending 指向的 tab 若已消失或不再是 live session（pendingTitle 回 null，如 sidecar 重啟 markAllTabsEnded），
   // 清掉 pendingCloseTabId——否則框不顯示卻仍讓上面的守門吃掉 Cmd+W/R/1-9，造成快捷鍵被靜默鎖死（Codex Area 3）。
@@ -293,9 +295,10 @@ function App() {
   // 關閉確認框的「開啟」＝ closeConfirmOpen（與 render 顯示條件一致）。
   // 用 useLayoutEffect：paint 前同步更新旗標，避免「modal 開啟到旗標寫入」之間的 drop 漏判（Codex 階段3）。
   useLayoutEffect(() => {
-    const open = !splashDone || showSettings || showPicker || vaultWorkspaceTarget !== null || showOnboarding || closeConfirmOpen;
-    setModalOpen(open);
-  }, [splashDone, showSettings, showPicker, vaultWorkspaceTarget, showOnboarding, closeConfirmOpen, setModalOpen]);
+    const isCovered = !splashDone || showSettings || showPicker || vaultWorkspaceTarget !== null || showOnboarding || closeConfirmOpen;
+    useAppStore.setState({ isCovered });
+    setModalOpen(isCovered || isAskingLaunch);
+  }, [splashDone, showSettings, showPicker, vaultWorkspaceTarget, showOnboarding, closeConfirmOpen, isAskingLaunch, setModalOpen]);
 
   // 調度面板的輪詢掛在這裡：面板開不開都要讀得到
   useDispatchPoller();
@@ -347,7 +350,7 @@ function App() {
   // 它底下開出設定頁。Splash 與精靈因此都放在 app-root 之外：inert 會連帶所有子孫，放在裡面會連自己一起失效。
   return (
     <>
-    <div className="app-root" inert={!splashDone || showOnboarding}>
+    <div className="app-root" inert={!splashDone || showOnboarding || isAskingLaunch}>
       {(backendStatus === "down" || backendStatus === "restarting") && (
         <div className="app-banner app-banner--error" role="alert">
           <span className="app-banner-icon"><AlertTriangle size={15} /></span>
@@ -429,6 +432,7 @@ function App() {
         </div>
       )}
     </div>
+    <LaunchConfirm />
     {/* 首次啟動時精靈在 Splash 淡出前就掛上、被 Splash 蓋住：那段期間精靈也要 inert（票 43） */}
     {showOnboarding && (
       <div inert={!splashDone}>

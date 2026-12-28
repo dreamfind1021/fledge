@@ -1,0 +1,21 @@
+/* ── 開工的確認框 ──
+   位置與尺寸由 dispatchLaunch.ts 的 PIN、BAR 經 LaunchConfirm.tsx 給：開框之前就要算得出「確認開工」落在哪裡，
+   這裡不能另外寫數字，也不能讓按鈕依文字長短變寬、換行或移動。 */
+.launch-overlay { position: fixed; inset: 0; z-index: 500; background: var(--overlay); font-family: var(--font-ui); font-size: 13px; color: var(--text); }
+.launch-overlay.is-preparing { visibility: hidden; }
+.launch-overlay :focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.launch-box { position: fixed; display: flex; flex-direction: column; box-sizing: border-box; overflow: hidden; border-radius: 0 0 14px 14px; background: var(--surface); box-shadow: var(--modal-shadow); }
+
+.launch-bar { display: flex; flex: none; align-items: flex-start; box-sizing: border-box; }
+.launch-bar strong { flex: 1; min-width: 0; white-space: nowrap; }
+.launch-bar .dispatch-btn { flex: none; box-sizing: border-box; padding: 0; white-space: nowrap; }
+
+.launch-warn { flex: none; margin: 0 18px 6px; }
+.launch-list { display: grid; flex: 0 1 auto; gap: 10px; min-height: 0; margin: 0; padding: 4px 18px 16px; overflow: auto; list-style: none; }
+/* 名稱與路徑一律 break-spaces，和卡片相同：連續空白要看得出來 */
+.launch-list li { display: grid; gap: 3px; white-space: break-spaces; overflow-wrap: anywhere; }
+.launch-list dl { display: grid; gap: 3px; margin: 0; font-size: 12px; }
+.launch-list dl > div { display: grid; grid-template-columns: 76px minmax(0, 1fr); gap: 8px; }
+.launch-list dt { color: var(--dim); }
+.launch-list dd { margin: 0; font-family: var(--font-mono); color: var(--text-2); }
+.launch-more { flex: none; padding: 4px 18px 10px; }
