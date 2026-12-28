@@ -1035,16 +1035,17 @@ describe("新的總調度開好了：分頁在背景開，畫面留在調度面�
   const OPENED = zh.status.opened;
   const head = () => $(".dispatch-head")!.textContent!;
   const newTabs = () => useAppStore.getState().tabs.filter((t) => t.dispatch).map((t) => t.sessionId);
-  /** 先前同意的那一個開好了，接著讀到含它的狀態。 */
-  const open = (role: "dispatcher" | "worker" = "dispatcher", over: Partial<DispatchState["runs"][number]> = {}) => {
-    const s = state([item("a"), item("b")]);
-    const second = { ...s.runs[0], run_id: "r2", proposals: folder([]), dispatcher: { ...s.runs[0].dispatcher, session_id: "d2" },
-      workers: [{ ws: "w2", session_id: "s2", title: "工作", project_path: "/p/app", account: "work" }], ...over };
-    act(() => { useDispatchStore.setState({ arrivals: [{ bootId: "b1", runId: "r2", sessionId: role === "dispatcher" ? "d2" : "s2", role,
-      ws: role === "dispatcher" ? null : "w2", launchedAt: now(), link: store().link, afterSeq: seq }] }); });
-    arrive({ ...s, runs: [s.runs[0], second] });
+  let others: DispatchState["runs"];
+  /** 先前同意的那一個開好了，接著讀到含它的狀態。`n` 是第幾個，`items` 是那份狀態裡的提案。 */
+  const open = (role: "dispatcher" | "worker" = "dispatcher", over: Partial<DispatchState["runs"][number]> = {}, { n = 2, items = [item("a"), item("b")] } = {}) => {
+    const s = state(items);
+    others.push({ ...s.runs[0], run_id: `r${n}`, proposals: folder([]), dispatcher: { ...s.runs[0].dispatcher, session_id: `d${n}` },
+      workers: [{ ws: `w${n}`, session_id: `s${n}`, title: "工作", project_path: "/p/app", account: "work" }], ...over });
+    act(() => { useDispatchStore.setState({ arrivals: [{ bootId: "b1", runId: `r${n}`, sessionId: `${role === "dispatcher" ? "d" : "s"}${n}`, role,
+      ws: role === "dispatcher" ? null : `w${n}`, launchedAt: now(), link: store().link, afterSeq: seq }] }); });
+    arrive({ ...s, runs: [s.runs[0], ...others] });
   };
-  beforeEach(() => { renderHook(() => useDispatchLaunches()); start([item("a"), item("b")]); });
+  beforeEach(() => { others = []; renderHook(() => useDispatchLaunches()); start([item("a"), item("b")]); });
 
   it("多一個分頁，目前的分頁、焦點、看著的那一輪都不變；標題列說開好了，留 10 秒", () => {
     agree("b").focus();
@@ -1082,6 +1083,14 @@ describe("新的總調度開好了：分頁在背景開，畫面留在調度面�
     expect(head()).not.toContain(OPENED);
   });
 
+  it("工作分頁開好了，不蓋掉還在說的「這次沒有開工」", () => {
+    ask();
+    arrive(state([item("b")]));
+    open("worker", {}, { items: [item("b")] });
+    expect(newTabs()).toEqual(["s2"]);
+    expect(head()).toContain(zh.status.changed);
+  });
+
   it("沒有掛上分頁就不說：那一輪已經結束", () => {
     open("dispatcher", { active: false, ended_reason: "closed" });
     expect(newTabs()).toEqual([]);
@@ -1095,6 +1104,70 @@ describe("新的總調度開好了：分頁在背景開，畫面留在調度面�
     expect(head()).not.toContain(OPENED);      // 再按「同意」就收掉
     arrive(state([item("b")]));
     expect(head()).toContain(zh.status.changed);
+    expect(head()).not.toContain(OPENED);
+  });
+
+  it("開好了之後，另一張才因為請求消失而作廢：改說這次沒有開工", () => {
+    ask();
+    open();
+    expect(head()).toContain(OPENED);
+    arrive({ ...state([item("b")]), runs: [state([item("b")]).runs[0], ...others] });
+    expect([isOpen(), sent()]).toEqual([false, []]);
+    expect(head()).toContain(zh.status.changed);
+    expect(head()).not.toContain(OPENED);
+  });
+
+  it("請求消失之後，先前同意的總調度才開好：改說開好了", () => {
+    ask();
+    arrive(state([item("b")]));
+    expect(head()).toContain(zh.status.changed);
+    open("dispatcher", {}, { items: [item("b")] });
+    expect(head()).toContain(OPENED);
+    expect(head()).not.toContain(zh.status.changed);
+  });
+
+  it("同一份狀態裡總調度開好了、確認框那一張消失了：說這次沒有開工", () => {
+    ask();
+    open("dispatcher", {}, { items: [item("b")] });
+    expect([newTabs(), isOpen(), sent()]).toEqual([["d2"], false, []]);
+    expect(head()).toContain(zh.status.changed);
+    expect(head()).not.toContain(OPENED);
+  });
+
+  const close = (sessionId: string) => act(async () => {
+    const { tabs, closeTab } = useAppStore.getState();
+    await closeTab(tabs.find((t) => t.sessionId === sessionId)!.id);
+  });
+
+  it("剛開好的那一個關掉了：不再叫人去上方找它；關掉的是另一個就照說", async () => {
+    open();
+    open("dispatcher", {}, { n: 3 });
+    await close("d2");
+    expect(newTabs()).toEqual(["d3"]);
+    expect(head()).toContain(OPENED);
+    await close("d3");
+    expect(newTabs()).toEqual([]);
+    expect(head()).not.toContain(OPENED);
+  });
+
+  it.each<[string, () => void]>([
+    ["分頁已經結束", () => act(() => { useAppStore.setState((s) => ({ tabs: s.tabs.map((t) => (t.sessionId === "d2" ? { ...t, status: "ended" as const } : t)) })); })],
+    ["狀態說程式已經結束", () => { const s = state([item("a"), item("b")]); arrive({ ...s, runs: [s.runs[0], { ...others[0], dispatcher: { ...others[0].dispatcher, alive: false } }] }); }],
+  ])("剛開好的那一個自己結束了，不再說它開好了：%s", (_name, end) => {
+    open();
+    expect(head()).toContain(OPENED);
+    end();
+    expect(head()).not.toContain(OPENED);
+  });
+
+  it("連續開好兩個：從第二個開好時重新算 10 秒", () => {
+    open();
+    pass(8000);
+    open("dispatcher", {}, { n: 3 });
+    pass(9999);
+    expect(newTabs()).toEqual(["d2", "d3"]);
+    expect(head()).toContain(OPENED);
+    pass(1);
     expect(head()).not.toContain(OPENED);
   });
 });

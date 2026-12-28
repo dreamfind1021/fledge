@@ -157,8 +157,8 @@ export interface Asking {
 }
 
 /** 標題列說的事，一次一句。changed＝請求變了而沒開工，卡片自己說不出來；opened＝新的總調度開好了，畫面沒有切過去。
- *  記發生的時刻：面板關掉再開，只說剩下的時間。 */
-export interface HeadNote { text: "changed" | "opened"; at: Moment }
+ *  記發生的時刻：面板關掉再開，只說剩下的時間。opened 記是哪一個程序：它的分頁收掉了就不能再叫人去找。 */
+export type HeadNote = { at: Moment } & ({ text: "changed" } | { text: "opened"; sessionId: string });
 
 interface DispatchStore {
   asking: Asking | null;            // 只有 dispatchLaunch.ts 可以寫

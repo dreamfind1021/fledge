@@ -304,7 +304,7 @@ function spoil(ask: Asking, reason: AskRefusal): void {
 /** 說明原本由卡片（批次是勾選那一列）自己說。那張卡片不見了、或勾選的內容因此換了，就沒有地方說，改由面板說。
  *  不管原因是哪一種：視窗剛好也在這時移動過，查到的原因會是「畫面剛變動」，但一樣沒有卡片可以說。 */
 function tellRefused(ask: Asking, reason: AskRefusal): void {
-  if (hasLostPlace(ask)) tellInHead("changed");
+  if (hasLostPlace(ask)) tellInHead({ text: "changed", at: now() });
   ask.onRefused(reason);
 }
 
@@ -320,7 +320,7 @@ function hasLostPlace({ items }: Asking): boolean {
   });
 }
 
-const tellInHead = (text: HeadNote["text"]) => useDispatchStore.setState({ headNote: { text, at: now() } });
+const tellInHead = (headNote: HeadNote) => useDispatchStore.setState({ headNote });
 export const forgetHeadNote = () => useDispatchStore.setState({ headNote: null });
 
 /** 收掉這一次確認。只收得掉指定的那一次，舊框晚到的動作碰不到新的框。 */
@@ -447,7 +447,7 @@ function judge({ sessionId, runId, role, link }: Arrival) {
 
 /** 讀到新狀態時，決定剛開好的要不要自動掛上。只有這一次機會：之後一律由使用者按。 */
 function welcomeArrivals(dispatcherTitle: (runId: string) => string): void {
-  const { data, sent, arrivals } = useDispatchStore.getState();
+  const { data, sent, arrivals, headNote } = useDispatchStore.getState();
   if (data === null || sent === null) return;
   for (const arrival of arrivals) {
     if (arrival.bootId !== data.boot_id || sent.seq <= arrival.afterSeq) continue;      // 這份內容可能比它還舊
@@ -460,7 +460,11 @@ function welcomeArrivals(dispatcherTitle: (runId: string) => string): void {
       role: arrival.role, runId: arrival.runId, reattach: false, launchedAt: arrival.launchedAt,
       activate: false,        // 畫面留在原處，不搶焦點：手還按著的鍵、連按的下一下，都不會落進剛開好的程式
     });
-    if (arrival.role === "dispatcher") tellInHead("opened");      // 草稿那張卡片開成就收掉了，沒有別的地方說
+    // 草稿那張卡片開成就收掉了，沒有別的地方說。同一份狀態也讓開著的確認框作廢的話，那一句先說：
+    // 眼前的框突然不見，只說「開好了」會讓人以為開的是那一張
+    const latest = useDispatchStore.getState().headNote;
+    const isJustRefused = latest !== headNote && latest?.text === "changed";
+    if (arrival.role === "dispatcher" && !isJustRefused) tellInHead({ text: "opened", at: now(), sessionId: arrival.sessionId });
   }
 }
 

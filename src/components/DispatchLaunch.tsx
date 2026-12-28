@@ -158,6 +158,9 @@ const HEAD_NOTE_MS = 10_000;
 export function HeadNote() {
   const { t } = useTranslation("dispatch");
   const note = useDispatchStore((s) => s.headNote);
+  const opened = note?.text === "opened" ? note.sessionId : null;
+  const isMounted = useAppStore((s) => opened === null || isDispatchMounted(s.tabs, opened));
+  const isAlive = useDispatchStore((s) => opened === null || !!s.data?.runs.some((r) => r.dispatcher.session_id === opened && r.dispatcher.alive));
   useLayoutEffect(() => {      // 面板關掉期間到期的，再開時畫出來之前就收掉
     if (note === null) return;
     const left = HEAD_NOTE_MS - elapsed(note.at);
@@ -165,7 +168,7 @@ export function HeadNote() {
     const timer = window.setTimeout(forgetHeadNote, left);
     return () => window.clearTimeout(timer);
   }, [note]);
-  return note !== null && <p className={`${note.text === "changed" ? "dispatch-warn" : "dispatch-note"} dispatch-head-note`}>{t(`status.${note.text}`)}</p>;
+  return note !== null && isMounted && isAlive && <p className={`${note.text === "changed" ? "dispatch-warn" : "dispatch-note"} dispatch-head-note`}>{t(`status.${note.text}`)}</p>;
 }
 
 /** 按下「同意」：打開確認框。 */
