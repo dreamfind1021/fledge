@@ -1,7 +1,8 @@
 // 調度面板的型別與全部 HTTP 呼叫。型別的欄位名稱與 sidecar 回的 JSON 相同。
 //
 // 跟一般分頁用的呼叫不同，這裡失敗一律拋 DispatchError：面板要靠結果決定能不能重送、要顯示哪句話。
-import { authHeaders } from "./sidecar";
+import { isUsableConfig } from "./appConfigGuard";
+import { authHeaders, type AppConfigData } from "./sidecar";
 
 export { readDispatcherProject } from "./appConfigGuard";
 
@@ -225,6 +226,13 @@ export async function settleAttempt(
   port: number, bootId: string, { attempt_id, kind, run_id, id }: Omit<LaunchRequestItem, "fingerprint">,
 ): Promise<{ boot_id: string; result: LaunchResult }> {
   return request(port, "POST", `/api/dispatch/attempts/${seg(attempt_id)}/settle`, { boot_id: bootId, kind, run_id, id });
+}
+
+/** 設總調度專案；空字串＝清除，等於關閉調度。回更新後的整份設定。 */
+export async function putDispatcherProject(port: number, path: string): Promise<AppConfigData> {
+  const config = await request<unknown>(port, "PUT", "/api/config/dispatcher-project", { path });
+  if (!isUsableConfig(config)) throw new DispatchError(null, 200);
+  return config;
 }
 
 export async function redrawSession(

@@ -162,5 +162,19 @@
     "title_many": "Start these {{n}}?",
     "go": "Start work",
     "renewed": "The content was just updated. Read the new version on the card first."
+  },
+  "setting": {
+    "title": "Dispatcher project",
+    "hint": "Pick a project to act as the dispatcher, and \"Dispatch\" appears in the sidebar.",
+    "none": "Off",
+    "missing": "This project is no longer in the sidebar list, so the dispatcher can't start. Pick another one, or choose \"Off\".",
+    "save": "Save",
+    "saved": "Saved",
+    "errors": {
+      "dispatch_in_use": "Dispatch tabs are still open, so this can't be changed or cleared. Close the dispatcher and the work it started, then save again.",
+      "unknown_project": "This project is no longer in the sidebar list, so nothing was saved. Pick another one.",
+      "no_reply": "No response, so it's unclear whether this was saved. Press \"Save\" again.",
+      "save_failed": "Not saved. The setting hasn't changed."
+    }
   }
 }

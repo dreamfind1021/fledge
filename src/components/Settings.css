@@ -196,6 +196,13 @@
   line-height: 1.55;
 }
 
+/* 控制項下面的一行：不用往上貼標題；路徑很長時要能斷行 */
+.st-note.is-path,
+.st-note.is-result {
+  margin: 6px 0 0;
+  overflow-wrap: anywhere;
+}
+
 /* 窄視窗：分類改成頂部橫排、可左右捲（比縮成純圖示好認，五個分類的字也不長） */
 @media (max-width: 640px) {
   .st-shell {
@@ -241,6 +248,12 @@
   display: flex;
   align-items: center;
   gap: 7px;
+}
+
+/* 標題裡的小標籤維持原本的大小寫，和調度面板上的一樣 */
+.settings-sec-title .dispatch-tag {
+  letter-spacing: normal;
+  text-transform: none;
 }
 
 /* 第一個 sec-title 不需要上 margin（用 modifier class，不靠 :first-child——
@@ -371,6 +384,12 @@
   border-radius: 6px;
   font-size: 13px;
   font-family: var(--font-ui);
+}
+
+/* 整列只有一個下拉選單時（總調度專案）：占滿剩下的寬度，專案名稱才看得完 */
+.settings-add-select.is-wide {
+  flex: 1;
+  min-width: 0;
 }
 
 .settings-add-select:focus-visible {

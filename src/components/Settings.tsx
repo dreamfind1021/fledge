@@ -7,6 +7,7 @@ import { putKmsRoot, DEFAULT_ACCOUNT_KEY } from "../lib/sidecar";
 import { AccountsEditor } from "./AccountsEditor";
 import { BackupCard } from "./BackupCard";
 import { DevEnvSection } from "./DevEnvSection";
+import { DispatchCard } from "./DispatchCard";
 import { LangSwitch } from "./LangSwitch";
 import { ThemePicker } from "./ThemePicker";
 import { RestoreCard, type MigrationResume } from "./RestoreCard";
@@ -352,6 +353,8 @@ export function Settings({ onClose, onRerunOnboarding, onResumeMigration }: Sett
                   className="settings-btn-primary"
                 >加入</button>
               </div>
+
+              <DispatchCard />
             </section>
 
             <section

@@ -5,6 +5,7 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import i18n from "../i18n";
 import zhDash from "../locales/zh-TW/dashboard.json";
 import zhBackup from "../locales/zh-TW/backup.json";
+import zhDispatch from "../locales/zh-TW/dispatch.json";
 import zhRestore from "../locales/zh-TW/restore.json";
 import enBackup from "../locales/en/backup.json";
 import enRestore from "../locales/en/restore.json";
@@ -131,6 +132,16 @@ describe("設定視窗的左側分類", () => {
     expect(general.getByRole("button", { name: "中文" })).toBeTruthy();
     expect(general.getByRole("button", { name: "English" })).toBeTruthy();
     expect(container.querySelector(".settings-head .lang-switch")).toBeNull();
+  });
+
+  it("總調度專案的卡片在「專案」最下面，不在別的分類", () => {
+    const container = mount();
+    const title = screen.getByText(zhDispatch.setting.title);
+    const pane = container.querySelector('.st-pane[data-pane="projects"]')!;
+    expect(pane.contains(title)).toBe(true);
+    const titles = [...pane.querySelectorAll(".settings-sec-title")];
+    expect(titles.length).toBeGreaterThan(1);
+    expect(titles[titles.length - 1].contains(title)).toBe(true);
   });
 
   it("沒有底部「完成」", () => {
