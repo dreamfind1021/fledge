@@ -151,6 +151,12 @@ export interface Press { clientY: number }
 /** 用鍵盤觸發的 click 沒有位置（`detail` 是 0）。 */
 export const pressOf = (e: Press & { detail: number }): Press | null => (e.detail === 0 ? null : { clientY: e.clientY });
 
+/** 按住不放造成的重複按鍵不算。框裡的按鈕要用：在「同意」上按住 Enter，不能一路按到「取消」或「確認開工」。
+ *  會打開框的按鈕也要用：在「取消」上按住 Enter，框關掉、焦點回到「同意」，不能又把框打開。 */
+export const ignoreRepeat = (e: Pick<KeyboardEvent, "repeat" | "key" | "preventDefault">): void => {
+  if (e.repeat && (e.key === "Enter" || e.key === " ")) e.preventDefault();
+};
+
 /** 框的上緣釘在視窗的固定高度，不跟著標題列。會開框的按鈕都在面板的捲動區裡，捲動區的上緣最少是
  *  分頁列 40＋標題列 52＝92；「確認開工」的下緣是 50＋4＋30＝84。上面的東西變高，只會離得更遠，
  *  所以在「同意」上不管連按幾下，都碰不到「確認開工」。 */

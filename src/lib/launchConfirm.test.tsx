@@ -776,6 +776,21 @@ describe("鍵盤", () => {
   });
 });
 
+describe("會打開框的按鈕也不吃重複按鍵", () => {
+  it.each(EACH_PATH)("%s：按住 Enter 或空白鍵的重複不算，單按照舊", async (name) => {
+    await PATHS[name].show();
+    await settle();
+    for (const key of ["Enter", " "]) {
+      const [held, single] = [true, false].map((repeat) => {
+        const e = new KeyboardEvent("keydown", { key, repeat, bubbles: true, cancelable: true });
+        act(() => { PATHS[name].button().dispatchEvent(e); });
+        return e.defaultPrevented;
+      });
+      expect([held, single]).toEqual([true, false]);
+    }
+  });
+});
+
 describe("沒開成的說明", () => {
   it("視窗太小：讀到新內容還在；視窗大小變了、或卡片換版就收掉", () => {
     start([item("a")]);

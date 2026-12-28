@@ -1,10 +1,10 @@
 // 開工的確認框。「確認開工」釘在視窗的固定高度，平常就蓋在面板標題列那一格：會打開這個框的按鈕都在下面的捲動區，
 // 到不了那裡；那一列沒有可以按的東西，連按「確認開工」的第二下也碰不到別的。
 // 什麼時候作廢由 dispatchLaunch 的 `watch` 決定，這裡只負責畫。
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { LaunchItem } from "../lib/dispatchApi";
-import { BAR, confirmAsk, endAsk, PIN, pressOf, settleAsk } from "../lib/dispatchLaunch";
+import { BAR, confirmAsk, endAsk, ignoreRepeat, PIN, pressOf, settleAsk } from "../lib/dispatchLaunch";
 import { useDispatchStore, type Asking } from "../store/useDispatchStore";
 import "./LaunchConfirm.css";
 
@@ -65,11 +65,6 @@ function useEscape(onEscape: () => void): void {
     };
   }, []);
 }
-
-/** 按住不放造成的重複按鍵不算：「同意」上按住 Enter，不能一路按到框裡的按鈕。 */
-const ignoreRepeat = (e: ReactKeyboardEvent) => {
-  if (e.repeat && (e.key === "Enter" || e.key === " ")) e.preventDefault();
-};
 
 function ConfirmBox({ ask }: { ask: Asking }) {
   const { t } = useTranslation("dispatch");

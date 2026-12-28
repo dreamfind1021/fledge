@@ -4,7 +4,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type Rea
 import { Trans, useTranslation } from "react-i18next";
 import { fetchManualDraft, readDispatcherProject, type DispatchLang, type LaunchItem, type LaunchResult, type RunView } from "../lib/dispatchApi";
 import {
-  askLaunch, canLaunch, cardKey, dismissResult, endAskAbout, isArriving, isDone, isManualPending, isOffered, isSeenVersion, lastFailure,
+  askLaunch, canLaunch, cardKey, dismissResult, endAskAbout, ignoreRepeat, isArriving, isDone, isManualPending, isOffered, isSeenVersion, lastFailure,
   LAUNCH_BATCH_MAX, markSeen, pressOf, useAttemptStatus, type AttemptStatus,
 } from "../lib/dispatchLaunch";
 import { currentLang } from "../lib/dispatchPoll";
@@ -256,7 +256,7 @@ function ProposalCard({ item, isPicked, canPickMore, onPick }: {
         </label>
       )}
       actions={isOpen ? (
-        <button type="button" className="dispatch-btn dispatch-btn-primary" data-guard={guardKey("agree", item)}
+        <button type="button" className="dispatch-btn dispatch-btn-primary" data-guard={guardKey("agree", item)} onKeyDown={ignoreRepeat}
           disabled={!isSeen || !canLaunch(item)}
           onClick={(e) => openConfirm(e, [item], report)}>{t("card.agree")}</button>
       ) : undefined}
@@ -293,7 +293,7 @@ export function ProposalCards({ run }: { run: RunView }) {
       ))}
       {chosen.length > 0 && (
         <div className="dispatch-batch">
-          <button type="button" className="dispatch-btn dispatch-btn-primary" data-guard="batch"
+          <button type="button" className="dispatch-btn dispatch-btn-primary" data-guard="batch" onKeyDown={ignoreRepeat}
             disabled={!chosen.every((i) => canLaunch(i))}
             onClick={(e) => openConfirm(e, chosen, report, { onSent: () => setPicked([]) })}>{t("card.agree_picked", { n: chosen.length })}</button>
           <span className="dispatch-note">{t("card.pick_max", { n: LAUNCH_BATCH_MAX })}</span>
@@ -356,7 +356,7 @@ function InboxCard({ item }: { item: LaunchItem }) {
       actions={isOffered(item) ? (
         <>
           {willMarkSeen && <MovedNote />}
-          <button type="button" className="dispatch-btn dispatch-btn-primary" data-guard={guardKey(item.maybe_processed ? "ask" : "agree", item)}
+          <button type="button" className="dispatch-btn dispatch-btn-primary" data-guard={guardKey(item.maybe_processed ? "ask" : "agree", item)} onKeyDown={ignoreRepeat}
             disabled={(!isSeen && !item.maybe_processed) || (willMarkSeen && isMoving) || !canLaunch(item)}
             onClick={(e) => openConfirm(e, [item], report)}>{t("card.agree")}</button>
         </>
@@ -424,7 +424,7 @@ function DraftCard({ draft, onClose, onRetry }: { draft: Draft; onClose: () => v
               }}>{t(isLost ? "new.dismiss" : "card.cancel")}</button>
             )}
             {isOffered(item) && (
-              <button type="button" className="dispatch-btn dispatch-btn-primary" data-guard={guardKey("start", item)} disabled={!canLaunch(item, lang)}
+              <button type="button" className="dispatch-btn dispatch-btn-primary" data-guard={guardKey("start", item)} onKeyDown={ignoreRepeat} disabled={!canLaunch(item, lang)}
                 onClick={(e) => openConfirm(e, [item], report, { lang })}>{t("new.confirm")}</button>
             )}
           </>
