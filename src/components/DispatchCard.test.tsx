@@ -9,6 +9,7 @@ import type { AppConfigData, Project } from "../lib/sidecar";
 import { useDispatchPoller } from "../lib/dispatchPoll";
 import { useAppStore } from "../store/useAppStore";
 import { useDispatchStore } from "../store/useDispatchStore";
+import { useDispatcherSetting } from "../store/useDispatcherSetting";
 import { DispatchCard } from "./DispatchCard";
 import { Sidebar } from "./Sidebar";
 import { Workspace } from "./Workspace";
@@ -28,6 +29,7 @@ const reply = (status: number, body: unknown) => ({ ok: status < 300, status, js
 // 假的背景服務：設定的端點與狀態共用 `saved`，和真的一樣由存好的值決定有沒有啟用
 let saved: string;
 let onPut: (path: string) => Response | Promise<Response>;
+let onGet: () => Response | Promise<Response>;
 let calls: { url: string; init?: RequestInit }[];
 const puts = () => calls.filter((c) => c.init?.method === "PUT")
   .map((c) => [c.url.replace("http://127.0.0.1:1234", ""), JSON.parse(c.init!.body as string)]);
@@ -47,16 +49,19 @@ beforeEach(async () => {
   saved = "";
   calls = [];
   onPut = (path) => { saved = path; return reply(200, config(path)); };
+  onGet = () => reply(200, config(saved));
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
     calls.push({ url, init });
     if (init?.method === "PUT") return onPut(JSON.parse(init.body as string).path);
     if (url.includes("/api/dispatch/state")) {
       return reply(200, { enabled: saved !== "", boot_id: "b1", config_readable: true, limits: { per_run: 3, total: 6 }, total_active: 0, inbox: folder, runs: [] });
     }
+    if (url.endsWith("/api/config")) return onGet();
     return reply(200, { projects: [], permissionError: false });
   }));
   useAppStore.setState({ startup: "ready", port: 1234, backendStatus: "up", tabs: [], activeTabId: null,
     projects: [project("hub"), project("app")], projectsLoaded: true, config: config("") });
+  useDispatcherSetting.setState({ choice: null, isSaving: false, isUnsure: false, note: null });
   useDispatchStore.setState({ data: null, sent: null, failures: 0, localEnded: [], pendingEnds: [], attempts: {}, arrivals: [] });
 });
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
@@ -130,6 +135,11 @@ describe("總調度專案的設定卡", () => {
     expect(shown()).not.toContain(en.setting.saved);
     choose("/p/app");
     expect(shown()).not.toContain(en.setting.errors.dispatch_in_use);  // 改選之後，舊的說明不再對應
+    await pressSave();
+    await pressSave();      // 沒有重新選就再按，送的是原本的專案：所以說明要叫人重新選
+    expect(puts().map(([, body]) => body.path)).toEqual(["/p/app", "/p/app", "/p/hub"]);
+    expect(en.setting.errors.dispatch_in_use).toContain("select a project");
+    expect(zh.setting.errors.dispatch_in_use).toContain("重新選擇");
   });
 
   it("unknown_project 顯示專案已不在清單", async () => {
@@ -139,6 +149,7 @@ describe("總調度專案的設定卡", () => {
     await pressSave();
     expect(screen.getByText(en.setting.errors.unknown_project)).toBeTruthy();
     expect(useAppStore.getState().config?.dispatcher_project).toBe("");
+    expect(picker().value).toBe("");
   });
 
   it("存好的專案後來不在清單：照樣顯示它的路徑並說明，不會變成「不使用」；清單還沒讀到時不說", () => {
@@ -154,20 +165,113 @@ describe("總調度專案的設定卡", () => {
     expect(shown()).not.toContain(en.setting.missing);
   });
 
-  it("沒收到回應：說不知道有沒有存好，選的留著可以再按", async () => {
-    onPut = () => { throw new TypeError("Load failed"); };
+  // 每一種「不知道有沒有存」都一樣：先說不確定、選的留著；讀到之後顯示真正的值
+  it.each([
+    ["沒收到回應", () => { throw new TypeError("Load failed"); }],
+    ["背景服務出錯", () => reply(500, {})],
+    ["回來的設定缺這一欄", () => reply(200, config())],
+  ])("%s：說不確定，選的留著可以再按；讀到沒有改，就顯示原本的值並請使用者重新選", async (_name, answer) => {
+    onPut = answer;
+    onGet = () => { throw new TypeError("Load failed"); };
     render(<DispatchCard />);
     choose("/p/hub");
     await pressSave();
-    expect(screen.getByText(en.setting.errors.no_reply)).toBeTruthy();
-    expect(picker().value).toBe("/p/hub");
+    expect(screen.getByText(en.setting.errors.unsure)).toBeTruthy();
+    expect([picker().value, picker().disabled]).toEqual(["/p/hub", false]);
+    onGet = () => reply(200, config(saved));
+    await tick(3000);
+    expect(screen.getByText(en.setting.errors.unchanged)).toBeTruthy();
+    expect(picker().value).toBe("");
+    const reads = calls.filter((c) => c.url.endsWith("/api/config")).length;
+    await tick(10_000);
+    expect(calls.filter((c) => c.url.endsWith("/api/config"))).toHaveLength(reads);      // 讀到就停
     onPut = (path) => reply(200, config(path));
+    choose("/p/hub");
     await pressSave();
     expect(screen.getByText(en.setting.saved)).toBeTruthy();
-    expect(shown()).not.toContain(en.setting.errors.no_reply);
   });
 
-  it.each([["沒見過的判別碼", () => reply(400, { error: "who_knows" })], ["沒有判別碼", () => reply(500, {})]])(
+  it("還不確定時再存一次而且成功：較早那次的重讀晚到也不算", async () => {
+    onPut = () => { throw new TypeError("Load failed"); };
+    let late!: (r: Response) => void;
+    onGet = () => new Promise((r) => { late = r; });
+    render(<DispatchCard />);
+    choose("/p/hub");
+    await pressSave();
+    choose("/p/app");
+    onPut = (path) => reply(200, config(path));
+    await pressSave();
+    late(reply(200, config("/p/hub")));
+    await tick();
+    expect([useAppStore.getState().config?.dispatcher_project, picker().value]).toEqual(["/p/app", "/p/app"]);
+    expect(screen.getByText(en.setting.saved)).toBeTruthy();
+  });
+
+  it("還不確定時改選別的：讀到之後，新選的留著、不顯示結果", async () => {
+    onPut = (path) => { saved = path; throw new TypeError("Load failed"); };
+    onGet = () => { throw new TypeError("Load failed"); };
+    render(<DispatchCard />);
+    choose("/p/hub");
+    await pressSave();
+    choose("/p/app");
+    onGet = () => reply(200, config(saved));
+    await tick(3000);
+    expect([useAppStore.getState().config?.dispatcher_project, picker().value]).toEqual(["/p/hub", "/p/app"]);
+    for (const text of [en.setting.saved, en.setting.errors.unsure, en.setting.errors.unchanged]) expect(shown()).not.toContain(text);
+  });
+
+  it("還沒按儲存就關掉設定：再打開是存好的值；等結果時關掉，再打開看得到結果", async () => {
+    let finish!: (r: Response) => void;
+    onPut = () => new Promise((r) => { finish = r; });
+    const first = render(<DispatchCard />);
+    choose("/p/app");
+    first.unmount();
+    const second = render(<DispatchCard />);
+    expect(picker().value).toBe("");
+    choose("/p/hub");
+    await pressSave();
+    second.unmount();
+    const third = render(<DispatchCard />);
+    expect([picker().value, picker().disabled]).toEqual(["/p/hub", true]);
+    third.unmount();
+    finish(reply(200, config("/p/hub")));
+    await tick();
+    const fourth = render(<DispatchCard />);
+    expect(screen.getByText(en.setting.saved)).toBeTruthy();
+    fourth.unmount();
+    render(<DispatchCard />);
+    expect(shown()).not.toContain(en.setting.saved);      // 看過一次就不留
+  });
+
+  it("儲存只換這一欄，別的設定不動", async () => {
+    const kept = { ...config(""), kms_root: "/kms" };
+    useAppStore.setState({ config: kept });
+    render(<DispatchCard />);
+    choose("/p/hub");
+    await pressSave();
+    expect(useAppStore.getState().config).toEqual({ ...kept, dispatcher_project: "/p/hub" });
+  });
+
+  it("換過連線，先前的「已儲存」就不再顯示", async () => {
+    render(<DispatchCard />);
+    choose("/p/hub");
+    await pressSave();
+    expect(shown()).toContain(en.setting.saved);
+    act(() => { useAppStore.setState({ port: 5678 }); });
+    expect(shown()).not.toContain(en.setting.saved);
+  });
+
+  it("存好的值之後被別的回應換掉：不再說已儲存", async () => {
+    render(<DispatchCard />);
+    choose("/p/hub");
+    await pressSave();
+    expect(shown()).toContain(en.setting.saved);
+    act(() => { useAppStore.setState({ config: config("") }); });
+    expect(picker().value).toBe("");
+    expect(shown()).not.toContain(en.setting.saved);
+  });
+
+  it.each([["沒見過的判別碼", () => reply(400, { error: "who_knows" })], ["沒有判別碼", () => reply(422, {})]])(
     "%s：說沒有存成，不把代碼當成說明", async (_name, answer) => {
       onPut = answer;
       render(<DispatchCard />);
@@ -214,6 +318,73 @@ describe("總調度專案的設定卡", () => {
     await tick();
     expect(useAppStore.getState().config?.dispatcher_project).toBe("");
     expect(shown()).not.toContain(en.setting.saved);
+  });
+
+  it("存到一半關掉設定再開、選了別的：畫面、設定快取與真正存好的值一致", async () => {
+    const finish: (() => void)[] = [];
+    onPut = (path) => { saved = path; const r = reply(200, config(path)); return new Promise((ok) => finish.push(() => ok(r))); };
+    const first = render(<DispatchCard />);
+    choose("/p/hub");
+    await pressSave();
+    first.unmount();
+    render(<DispatchCard />);
+    choose("/p/app");
+    await pressSave();
+    for (const done of [...finish].reverse()) { done(); await tick(); }      // 後送的先回來
+    expect([useAppStore.getState().config?.dispatcher_project, picker().value]).toEqual([saved, saved]);
+  });
+
+  // 舊的一段連線回來的，成功或失敗都不能當成現在的結果
+  it.each([
+    ["換過 port 又換回來，舊的成功才回來", [5678, 1234], () => reply(200, config("/p/hub"))],
+    ["換了 port，舊的成功才回來", [5678], () => reply(200, config("/p/hub"))],
+    ["換了 port，舊的拒絕才回來", [5678], () => reply(400, { error: "unknown_project" })],
+  ])("存到一半%s：顯示重新讀到的值，不說已儲存、也不說舊的原因", async (_name, ports, answer) => {
+    let finish!: (r: Response) => void;
+    onPut = () => new Promise((r) => { finish = r; });
+    render(<DispatchCard />);
+    choose("/p/hub");
+    await pressSave();
+    saved = "/p/app";
+    for (const port of ports) act(() => { useAppStore.setState({ port }); });
+    act(() => { useAppStore.setState({ config: config("/p/app") }); });      // 換好之後 App 會重讀一次
+    finish(answer());
+    await tick();
+    expect([useAppStore.getState().config?.dispatcher_project, picker().value]).toEqual(["/p/app", "/p/app"]);
+    expect(shown()).not.toContain(en.setting.saved);
+    expect(shown()).not.toContain(en.setting.errors.unknown_project);
+  });
+
+  it("已經存進去、回應卻不見了：重試被拒絕，也不會顯示成「不使用」", async () => {
+    onPut = (path) => { saved = path; throw new TypeError("Load failed"); };
+    onGet = () => { throw new TypeError("Load failed"); };
+    render(<DispatchCard />);
+    choose("/p/hub");
+    await pressSave();
+    act(() => { useAppStore.setState({ projects: [project("app")] }); });
+    onPut = () => reply(400, { error: "unknown_project" });
+    await pressSave();
+    expect(picker().value).toBe("/p/hub");
+    onGet = () => reply(200, config(saved));
+    await tick(3000);
+    expect([useAppStore.getState().config?.dispatcher_project, picker().value]).toEqual(["/p/hub", "/p/hub"]);
+  });
+
+  it("已經存進去、回應卻不見了：自己重讀，入口與輪詢恢復，也說得出已儲存", async () => {
+    function Whole() {
+      useDispatchPoller();
+      return <DndContext><Sidebar onOpenPicker={() => {}} onOpenSettings={() => {}} /><DispatchCard /></DndContext>;
+    }
+    render(<Whole />);
+    await tick();
+    onPut = (path) => { saved = path; throw new TypeError("Load failed"); };
+    choose("/p/hub");
+    await pressSave();
+    const before = asked();
+    await tick(6000);
+    expect(document.querySelector(".dispatch-entry")).not.toBeNull();
+    expect(asked()).toBeGreaterThan(before);
+    expect(screen.getByText(en.setting.saved)).toBeTruthy();
   });
 
   it("中文介面整張卡是中文", async () => {

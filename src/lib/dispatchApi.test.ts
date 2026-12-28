@@ -65,7 +65,7 @@ describe("端點的請求形狀", () => {
     ["resize", () => resizeDispatchSession(1234, "s1", 24, 80), { resized: "s1" },
       "POST", "/api/sessions/s1/resize", { rows: 24, cols: 80 }],
     ["dispatcher-project", () => putDispatcherProject(1234, "/p/hub"),
-      { version: 1, roots: [], accounts: {}, manual_projects: [], project_overrides: {}, ui: { theme: "nightfall" } },
+      { version: 1, roots: [], accounts: {}, manual_projects: [], project_overrides: {}, ui: { theme: "nightfall" }, dispatcher_project: "/p/hub" },
       "PUT", "/api/config/dispatcher-project", { path: "/p/hub" }],
     ["close", () => closeDispatchWorker(1234, "s1"), { closed: "s1" },
       "DELETE", "/api/sessions/s1", undefined],
@@ -81,6 +81,11 @@ describe("端點的請求形狀", () => {
 });
 
 describe("失敗一律拋 DispatchError", () => {
+  it.each([["沒有", {}], ["是數字", { dispatcher_project: 5 }]])("設總調度專案的回應裡那一欄%s：不算成功", async (_name, over) => {
+    stubFetch(200, { version: 1, roots: [], accounts: {}, manual_projects: [], project_overrides: {}, ...over });
+    expect(await putDispatcherProject(1234, "/p/hub").then(() => null, (e: unknown) => e)).toBeInstanceOf(DispatchError);
+  });
+
   it.each([
     [503, { boot_id: "b1", error: "busy" }, "busy"],
     [409, { error: "still_running" }, "still_running"],

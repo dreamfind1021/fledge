@@ -1,8 +1,7 @@
 // 調度面板的型別與全部 HTTP 呼叫。型別的欄位名稱與 sidecar 回的 JSON 相同。
 //
 // 跟一般分頁用的呼叫不同，這裡失敗一律拋 DispatchError：面板要靠結果決定能不能重送、要顯示哪句話。
-import { isUsableConfig } from "./appConfigGuard";
-import { authHeaders, type AppConfigData } from "./sidecar";
+import { authHeaders } from "./sidecar";
 
 export { readDispatcherProject } from "./appConfigGuard";
 
@@ -228,11 +227,21 @@ export async function settleAttempt(
   return request(port, "POST", `/api/dispatch/attempts/${seg(attempt_id)}/settle`, { boot_id: bootId, kind, run_id, id });
 }
 
-/** 設總調度專案；空字串＝清除，等於關閉調度。回更新後的整份設定。 */
-export async function putDispatcherProject(port: number, path: string): Promise<AppConfigData> {
-  const config = await request<unknown>(port, "PUT", "/api/config/dispatcher-project", { path });
-  if (!isUsableConfig(config)) throw new DispatchError(null, 200);
-  return config;
+/** 回應是整份設定，只取這一欄：其他欄位可能比畫面上的舊，拿去用會蓋掉別張卡剛存好的。 */
+function dispatcherProjectOf(config: unknown): string {
+  const path = (config as { dispatcher_project?: unknown } | null)?.dispatcher_project;
+  if (typeof path !== "string") throw new DispatchError(null, 200);
+  return path;
+}
+
+/** 設總調度專案；空字串＝清除，等於關閉調度。回存好的值。 */
+export async function putDispatcherProject(port: number, path: string): Promise<string> {
+  return dispatcherProjectOf(await request(port, "PUT", "/api/config/dispatcher-project", { path }));
+}
+
+/** 重新讀存好的總調度專案。 */
+export async function fetchDispatcherProject(port: number): Promise<string> {
+  return dispatcherProjectOf(await request(port, "GET", "/api/config"));
 }
 
 export async function redrawSession(

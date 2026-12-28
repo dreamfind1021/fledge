@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import i18n from "../i18n";
+import zhDash from "../locales/zh-TW/dashboard.json";
+import zhDispatch from "../locales/zh-TW/dispatch.json";
 import zhBackup from "../locales/zh-TW/backup.json";
 import zhOnb from "../locales/zh-TW/onboarding.json";
 import zhRestore from "../locales/zh-TW/restore.json";
@@ -147,6 +149,57 @@ beforeEach(async () => {
 afterEach(cleanup);   // vitest 無 globals，cleanup 要自己掛
 
 describe("Settings 整合（真卡片）", () => {
+  it("總調度專案的回應比別張卡的晚到：不蓋掉剛存好的訂閱費，之後再加也不會少", async () => {
+    const back = { ...CONFIG, subscriptions: [] as { name: string; monthly_cost: number }[], dispatcher_project: "" };
+    const sentSubs: unknown[] = [];
+    let finish!: () => void;
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
+      const body = JSON.parse(init!.body as string);
+      if (url.endsWith("/dispatcher-project")) back.dispatcher_project = body.path;
+      else { sentSubs.push(body.subscriptions); back.subscriptions = body.subscriptions; }
+      const resp = { ok: true, status: 200, json: async () => answer } as unknown as Response;
+      const answer = structuredClone(back);      // 處理完那一刻的整份設定，和真的背景服務一樣
+      return url.endsWith("/dispatcher-project") ? new Promise<Response>((r) => { finish = () => r(resp); }) : resp;
+    }));
+    fetchConfig.mockImplementation(async () => structuredClone(back));
+    useAppStore.setState({ config: structuredClone(back), projectsLoaded: true, projects: [{ name: "hub", path: "/p/hub", account: "work", source: "manual", root: null, recent: null }] });
+    const pane = (id: string) => document.querySelector(`.st-pane[data-pane="${id}"]`) as HTMLElement;
+    const flush = () => act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+    const names = () => [...pane("accounts").querySelectorAll<HTMLInputElement>(".settings-subs-name")].map((e) => e.value);
+    const addSub = async (name: string, cost: string) => {
+      fireEvent.click(nav("accounts"));
+      const all = within(pane("accounts"));
+      fireEvent.click(all.getByRole("button", { name: zhDash.settings.add }));
+      const last = (cls: string) => [...pane("accounts").querySelectorAll<HTMLInputElement>(cls)].slice(-1)[0];
+      fireEvent.change(last(".settings-subs-name"), { target: { value: name } });
+      fireEvent.change(last(".settings-subs-cost"), { target: { value: cost } });
+      fireEvent.click(all.getByRole("button", { name: zhDash.settings.save }));
+      await flush();
+    };
+    try {
+      const first = mount();
+      await settled();
+      fireEvent.click(nav("projects"));
+      fireEvent.change(screen.getByRole("combobox", { name: zhDispatch.setting.title }), { target: { value: "/p/hub" } });
+      fireEvent.click(within(pane("projects")).getByRole("button", { name: zhDispatch.setting.save }));
+      await flush();
+      await addSub("X", "9");
+      expect(useAppStore.getState().config?.subscriptions).toEqual([{ name: "X", monthly_cost: 9 }]);
+      finish();
+      await flush();
+      expect(useAppStore.getState().config?.subscriptions).toEqual([{ name: "X", monthly_cost: 9 }]);
+      expect(useAppStore.getState().config?.dispatcher_project).toBe("/p/hub");
+      first.unmount();
+      mount();
+      await settled();
+      expect(names()).toEqual(["X"]);
+      await addSub("Y", "7");
+      expect(sentSubs[sentSubs.length - 1]).toEqual([{ name: "X", monthly_cost: 9 }, { name: "Y", monthly_cost: 7 }]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("初開設定：零次 createSession；切遍 5 個分類不增加任何載入請求", async () => {
     mount();
     await settled();
