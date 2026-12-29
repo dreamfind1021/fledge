@@ -573,17 +573,21 @@ describe("調度分頁", () => {
       act(() => flushRaf());
       await settle();
       await open();
+      const before = current();
       await drop();                                              // 設定還沒收到就斷
       await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+      expect(current()).not.toBe(before);                        // 真的建了新的連線，不是把舊的替身再打開
+      expect(current().readyState).toBe(0);
       await open();
       act(() => current().receive("prompt> "));                  // 重連後只收得到之後的輸出
       act(() => (term() as unknown as { paste: (t: string) => void }).paste("一\n二\n三"));
-      const sent = new TextDecoder().decode(current().sent[current().sent.length - 1] as Uint8Array);
+      const sent = typed();
+      expect(before.sent).toEqual([]);
       view.unmount();
       return sent;
     };
-    expect(await pasteAfterLoss(element(false))).toBe("\x1b[200~一\r二\r三\x1b[201~");
-    expect(await pasteAfterLoss(<Terminal port={1} sessionId="s1" tabId="t1" isActive zoomable />)).toBe("一\r二\r三");
+    expect(await pasteAfterLoss(element(false))).toEqual(["\x1b[200~一\r二\r三\x1b[201~"]);
+    expect(await pasteAfterLoss(<Terminal port={1} sessionId="s1" tabId="t1" isActive zoomable />)).toEqual(["一\r二\r三"]);
   });
 
   it("reattached：連上後呼叫 redraw 一次，之後用當下的大小再 resize；redraw 失敗也一樣", async () => {

@@ -220,6 +220,7 @@ describe("總調度專案的設定卡", () => {
     choose("/p/hub");
     await pressSave();
     choose("/p/app");
+    expect(screen.getByText(en.setting.errors.unsure)).toBeTruthy();
     onGet = () => reply(200, config(saved));
     await tick(3000);
     expect([useAppStore.getState().config?.dispatcher_project, picker().value]).toEqual(["/p/hub", "/p/app"]);
@@ -233,6 +234,7 @@ describe("總調度專案的設定卡", () => {
     choose("/p/hub");
     await pressSave();
     choose("/p/app");
+    expect(screen.getByText(en.setting.errors.unsure)).toBeTruthy();
     first.unmount();
     render(<DispatchCard />);
     expect(picker().value).toBe("/p/hub");
@@ -255,6 +257,7 @@ describe("總調度專案的設定卡", () => {
     onPut = () => reply(409, { error: "dispatch_in_use" });
     await pressSave();
     expect(shown()).toContain(en.setting.errors.dispatch_in_use);
+    expect(shown()).toContain(en.setting.errors.unsure);
     act(change);
     expect(shown()).toContain(en.setting.errors.unsure);
     expect(shown()).not.toContain(en.setting.errors.dispatch_in_use);
