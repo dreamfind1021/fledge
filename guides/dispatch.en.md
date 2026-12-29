@@ -156,4 +156,6 @@ The panel also can't tell who wrote a proposal: work tabs can write to the same 
 - Once a run has ended, every proposal in it that wasn't handled says "This run has ended, so no new work can be started."; even if the file actually can't be read, you won't see that reason.
 - If you restart the background service right after sending a start, the panel may briefly show the start result from the previous launch, until it reads the new state.
 - Ended dispatchers aren't tucked away separately: they stay in the same row as the running ones, after them, so the row gets long after many runs.
+- If you right-click in a terminal, choose "Paste" and switch to another tab right away, the text may still go into the original tab. Regular tabs do this too.
+- If a regular tab loses its connection just as it opens and then reconnects, pasting several lines afterwards may send them one line at a time. Dispatch tabs don't do this.
 - Dispatchers don't coordinate with each other. The limits count only within one Fledge window and one launch.

@@ -168,7 +168,7 @@ describe("總調度專案的設定卡", () => {
   // 每一種「不知道有沒有存」都一樣：先說不確定、選的留著；讀到之後顯示真正的值
   it.each([
     // 沒等到回應的那一次之後仍可能寫進去，所以再存成功也不說已儲存
-    ["沒收到回應", () => { throw new TypeError("Load failed"); }, en.setting.same],
+    ["沒收到回應", () => { throw new TypeError("Load failed"); }, en.setting.reread],
     ["背景服務出錯", () => reply(500, {}), en.setting.saved],
     ["回來的設定缺這一欄", () => reply(200, config()), en.setting.saved],
   ])("%s：說不確定，選的留著可以再按；讀到沒有改，就顯示原本的值並請使用者重新選", async (_name, answer, result) => {
@@ -181,7 +181,7 @@ describe("總調度專案的設定卡", () => {
     expect([picker().value, picker().disabled]).toEqual(["/p/hub", false]);
     onGet = () => reply(200, config(saved));
     await tick(3000);
-    expect(screen.getByText(en.setting.errors.unchanged)).toBeTruthy();
+    expect(screen.getByText(en.setting.reread)).toBeTruthy();
     expect(picker().value).toBe("");
     const reads = calls.filter((c) => c.url.endsWith("/api/config")).length;
     await tick(10_000);
@@ -190,7 +190,7 @@ describe("總調度專案的設定卡", () => {
     choose("/p/hub");
     await pressSave();
     expect(screen.getByText(result)).toBeTruthy();
-    expect([en.setting.same, en.setting.saved].filter((t) => shown().includes(t))).toEqual([result]);
+    expect([en.setting.reread, en.setting.saved].filter((t) => shown().includes(t))).toEqual([result]);
   });
 
   it.each([["存成功之後", true], ["還在等回應時", false]])("還不確定時再存一次：較早那次的重讀在第二次%s才回來，也不算", async (_name, isAfter) => {
@@ -210,7 +210,7 @@ describe("總調度專案的設定卡", () => {
     expect(useAppStore.getState().config?.dispatcher_project).toBe(isAfter ? "/p/app" : "");
     if (!isAfter) { finish(); await tick(); }
     expect([useAppStore.getState().config?.dispatcher_project, picker().value]).toEqual(["/p/app", "/p/app"]);
-    expect(screen.getByText(en.setting.same)).toBeTruthy();
+    expect(screen.getByText(en.setting.reread)).toBeTruthy();
   });
 
   it("還不確定時改選別的：讀到之後，新選的留著、不顯示結果", async () => {
@@ -224,7 +224,7 @@ describe("總調度專案的設定卡", () => {
     onGet = () => reply(200, config(saved));
     await tick(3000);
     expect([useAppStore.getState().config?.dispatcher_project, picker().value]).toEqual(["/p/hub", "/p/app"]);
-    for (const text of [en.setting.saved, en.setting.same, en.setting.errors.unsure, en.setting.errors.unchanged]) expect(shown()).not.toContain(text);
+    for (const text of [en.setting.saved, en.setting.reread, en.setting.errors.unsure]) expect(shown()).not.toContain(text);
   });
 
   it("還不確定時改選、關掉再開：回到送出去的那一次並說不確定，直接再按儲存不會清掉它", async () => {
@@ -265,6 +265,8 @@ describe("總調度專案的設定卡", () => {
     await tick(3000);
     expect(picker().value).toBe("/p/hub");
     expect(shown()).not.toContain(en.setting.errors.dispatch_in_use);
+    // 最後選的是 /p/app，讀到的是前一次的 /p/hub：不能說和選的一樣
+    expect(screen.getByText(en.setting.reread)).toBeTruthy();
   });
 
   it("逾時的那一次之後才寫進去：重讀到的值不說成已儲存", async () => {
@@ -472,7 +474,7 @@ describe("總調度專案的設定卡", () => {
     expect([useAppStore.getState().config?.dispatcher_project, picker().value]).toEqual(["/p/hub", "/p/hub"]);
   });
 
-  it("已經存進去、回應卻不見了：自己重讀，入口與輪詢恢復，說和選的一樣", async () => {
+  it("已經存進去、回應卻不見了：自己重讀，入口與輪詢恢復，請使用者確認", async () => {
     function Whole() {
       useDispatchPoller();
       return <DndContext><Sidebar onOpenPicker={() => {}} onOpenSettings={() => {}} /><DispatchCard /></DndContext>;
@@ -486,7 +488,7 @@ describe("總調度專案的設定卡", () => {
     await tick(6000);
     expect(document.querySelector(".dispatch-entry")).not.toBeNull();
     expect(asked()).toBeGreaterThan(before);
-    expect(screen.getByText(en.setting.same)).toBeTruthy();
+    expect(screen.getByText(en.setting.reread)).toBeTruthy();
     expect(shown()).not.toContain(en.setting.saved);
   });
 

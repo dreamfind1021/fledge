@@ -266,7 +266,7 @@ describe("同意", () => {
     expect(agree()).toBeNull();
   });
 
-  it("開好的：等更新 → 已開工 → 分頁沒掛上 → 程式結束，各說各的", async () => {
+  it("開好的：等更新 → 分頁已掛上（不說已開工） → 分頁沒掛上 → 程式結束，各說各的", async () => {
     onLaunch = null;
     await open(state());
     onState = () => new Promise(() => {});
@@ -280,6 +280,8 @@ describe("同意", () => {
     current = state({ runs: [run([made], { workers: [worker] })] });
     await wait(14_000);
     expect(text()).toContain(en.status.open);
+    // 工作可能還停在信任詢問：只說知道的事
+    expect([en.status.open, zh.status.open].filter((s) => /started|已開工/i.test(s))).toEqual([]);
     const { tabs } = useAppStore.getState();
     await act(async () => { useAppStore.setState({ tabs: [] }); });
     expect(text()).toContain(en.status.unattached);

@@ -4,7 +4,8 @@
 // 1. 只有「目前這段連線裡最後送出的那一次」能決定存好的值，而且只動 `dispatcher_project` 這一欄。
 // 2. 其他情況（逾時、斷線、5xx、回應缺欄位、中途換過連線）都算不知道：重讀到為止，這段期間一定說不確定，
 //    顯示的是送出去的那一次，不是快取。
-// 3. 有一次沒等到回應就放棄，它之後仍可能寫進去，所以在那之後只說「目前的設定和選的一樣」，不說已儲存。
+// 3. 有一次沒等到回應就放棄，它之後仍可能寫進去，所以在那之後不說已儲存。
+//    重讀到的值也不拿來和選的比：中間可能又選了別的、又被拒絕，比的不一定是最後選的那一個。一律請使用者自己確認。
 // 4. 結果與拒絕的原因只屬於得到它的那一段連線。
 import { create } from "zustand";
 import { DispatchError, fetchDispatcherProject, putDispatcherProject, readDispatcherProject } from "../lib/dispatchApi";
@@ -20,8 +21,8 @@ const REFUSED_KEY: Record<string, string> = {
   unknown_project: "dispatch:setting.errors.unknown_project",
 };
 const SAVED_KEY = "dispatch:setting.saved";
-const SAME_KEY = "dispatch:setting.same";
-export const isGoodNews = (key: string) => key === SAVED_KEY || key === SAME_KEY;
+const REREAD_KEY = "dispatch:setting.reread";
+export const isGoodNews = (key: string) => key === SAVED_KEY || key === REREAD_KEY;
 
 /** `link`＝得到這個結果的那一段連線、`path`＝那時存好的值：任何一個變了，就不再是現在的結果。 */
 interface Note { key: string; link: number; path: string }
@@ -57,9 +58,9 @@ export const useDispatcherSetting = create<DispatcherSetting>((set, get) => {
         if (mine !== latest) return;
         if (stored !== null && link === currentLink()) {
           adopt(stored);
-          set(({ draft, unsure, note }) => {
+          set(({ draft, note }) => {
             const refused = note !== null && note.link === link ? note.key : null;
-            const key = refused ?? (stored === unsure ? SAME_KEY : "dispatch:setting.errors.unchanged");
+            const key = refused ?? REREAD_KEY;
             // 等的時候又選了別的：結果說的不是畫面上選的那一個
             return { unsure: null, note: draft === null ? { key, link, path: stored } : null };
           });
@@ -101,7 +102,7 @@ export const useDispatcherSetting = create<DispatcherSetting>((set, get) => {
       const isCurrent = link === currentLink();
       if (isCurrent && stored !== null) {
         adopt(stored);
-        set((s) => ({ saving: null, unsure: null, note: { key: s.hasLooseWrite ? SAME_KEY : SAVED_KEY, link, path: stored } }));
+        set((s) => ({ saving: null, unsure: null, note: { key: s.hasLooseWrite ? REREAD_KEY : SAVED_KEY, link, path: stored } }));
         return;
       }
       const note = isCurrent && refusedKey !== null ? { key: refusedKey, link, path: cached() } : null;
