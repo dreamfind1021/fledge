@@ -213,6 +213,13 @@ describe("總調度專案的設定卡", () => {
     expect(screen.getByText(en.setting.reread)).toBeTruthy();
   });
 
+  // 畫面的測試拿語系檔當預期，只改文字時兩邊會一起變，所以另外看文字本身
+  it("重新讀到之後的說明不拿來和選的比，請使用者自己確認", () => {
+    for (const text of [zh.setting.reread, en.setting.reread]) expect(text).not.toMatch(/一樣|不同|match|same|differ/i);
+    expect(zh.setting.reread).toContain("請確認");
+    expect(en.setting.reread).toMatch(/check/i);
+  });
+
   it("還不確定時改選別的：讀到之後，新選的留著、不顯示結果", async () => {
     onPut = (path) => { saved = path; throw new TypeError("Load failed"); };
     onGet = () => { throw new TypeError("Load failed"); };
