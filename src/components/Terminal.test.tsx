@@ -566,6 +566,26 @@ describe("調度分頁", () => {
     expect(sockets).toHaveLength(3);
   });
 
+  // 程式只在啟動時說一次「貼上要帶標記」。剛好在它送到之前斷線，那一段就不會再來；重連用的是同一個 xterm
+  it("全新開的分頁，啟動時的設定在路上斷線遺失：自動重連後貼多行仍帶標記，不會一行一行送出；一般分頁會遺失（現況）", async () => {
+    const pasteAfterLoss = async (ui: React.ReactElement) => {
+      const view = render(ui);
+      act(() => flushRaf());
+      await settle();
+      await open();
+      await drop();                                              // 設定還沒收到就斷
+      await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+      await open();
+      act(() => current().receive("prompt> "));                  // 重連後只收得到之後的輸出
+      act(() => (term() as unknown as { paste: (t: string) => void }).paste("一\n二\n三"));
+      const sent = new TextDecoder().decode(current().sent[current().sent.length - 1] as Uint8Array);
+      view.unmount();
+      return sent;
+    };
+    expect(await pasteAfterLoss(element(false))).toBe("\x1b[200~一\r二\r三\x1b[201~");
+    expect(await pasteAfterLoss(<Terminal port={1} sessionId="s1" tabId="t1" isActive zoomable />)).toBe("一\r二\r三");
+  });
+
   it("reattached：連上後呼叫 redraw 一次，之後用當下的大小再 resize；redraw 失敗也一樣", async () => {
     for (const outcome of [200, 404, 500, null]) {
       h.events.length = 0;
