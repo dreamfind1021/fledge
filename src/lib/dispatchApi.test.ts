@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 import {
   DispatchError, REQUEST_TIMEOUT_MS, closeDispatchWorker, endDispatchRun, fetchDispatchState, fetchManualDraft,
-  postLaunch, redrawSession, resizeDispatchSession, settleAttempt,
+  postLaunch, putDispatcherProject, redrawSession, resizeDispatchSession, settleAttempt,
 } from "./dispatchApi";
 import { closeSession, resizeSession, setAuthToken } from "./sidecar";
 import realStates from "./__fixtures__/dispatch-states.json";   // sidecar 的測試產生的，不是手寫的
@@ -64,6 +64,9 @@ describe("端點的請求形狀", () => {
       "POST", "/api/dispatch/sessions/s1/redraw", { boot_id: "b1", rows: 24, cols: 80 }],
     ["resize", () => resizeDispatchSession(1234, "s1", 24, 80), { resized: "s1" },
       "POST", "/api/sessions/s1/resize", { rows: 24, cols: 80 }],
+    ["dispatcher-project", () => putDispatcherProject(1234, "/p/hub"),
+      { version: 1, roots: [], accounts: {}, manual_projects: [], project_overrides: {}, ui: { theme: "nightfall" }, dispatcher_project: "/p/hub" },
+      "PUT", "/api/config/dispatcher-project", { path: "/p/hub" }],
     ["close", () => closeDispatchWorker(1234, "s1"), { closed: "s1" },
       "DELETE", "/api/sessions/s1", undefined],
   ] as const)("%s", async (_name, call, response, method, path, body) => {
@@ -78,6 +81,11 @@ describe("端點的請求形狀", () => {
 });
 
 describe("失敗一律拋 DispatchError", () => {
+  it.each([["沒有", {}], ["是數字", { dispatcher_project: 5 }]])("設總調度專案的回應裡那一欄%s：不算成功", async (_name, over) => {
+    stubFetch(200, { version: 1, roots: [], accounts: {}, manual_projects: [], project_overrides: {}, ...over });
+    expect(await putDispatcherProject(1234, "/p/hub").then(() => null, (e: unknown) => e)).toBeInstanceOf(DispatchError);
+  });
+
   it.each([
     [503, { boot_id: "b1", error: "busy" }, "busy"],
     [409, { error: "still_running" }, "still_running"],

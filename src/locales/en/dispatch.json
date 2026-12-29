@@ -81,7 +81,7 @@
     "sending": "Starting…",
     "unknown": "Not sure yet whether it started. Checking…",
     "arriving": "Created. Waiting for an update…",
-    "open": "Started.",
+    "open": "The process was created and its tab is attached.",
     "unattached": "Created, but its tab isn't attached yet.",
     "exited": "It started, and the process has ended.",
     "never_ran": "It didn't start this time. You can try again.",
@@ -113,8 +113,8 @@
   "code": {
     "unreadable": "This file can't be read.",
     "id_mismatch": "The ID inside the file doesn't match its file name.",
-    "id_reused": "This ID was already used and the content has changed. Submit it again with a new ID.",
-    "start_lost": "Contact was lost while starting. It may have run, so it can't be approved again. It takes up a slot until Fledge restarts. Submit it again with a new ID.",
+    "id_reused": "This ID was already started, or lost contact while starting, and its content has changed since. First check whether the original work is running or already done; submit it with a new ID only if you still need to.",
+    "start_lost": "Contact was lost while starting. The work may still be running, so it can't be approved again. Check the tabs and the project first; submit it again only once you're sure the same work isn't running or already done, using a new ID if it came from a request file. The slot it takes up is freed only when Fledge or its background service restarts.",
     "title_invalid": "The title can't be used. It may be empty, too long, on several lines, or contain invisible characters or command symbols.",
     "brief_empty": "There's no brief.",
     "brief_too_long": "The brief is too long. The limit is 8,000 characters.",
@@ -162,5 +162,20 @@
     "title_many": "Start these {{n}}?",
     "go": "Start work",
     "renewed": "The content was just updated. Read the new version on the card first."
+  },
+  "setting": {
+    "title": "Dispatcher project",
+    "hint": "Pick a project to act as the dispatcher and press \"Save\". \"Dispatch\" then appears in the sidebar.",
+    "none": "Off",
+    "missing": "This project can't be found in the current sidebar list, so the dispatcher may not start. Check that the folder still exists, or pick another one and press \"Save\".",
+    "save": "Save",
+    "saved": "Saved",
+    "reread": "This is the setting as it was just read. Check that it's the one you want.",
+    "errors": {
+      "dispatch_in_use": "A dispatcher or its work is still running, so nothing was changed. Close it first, select a project or \"Off\" again, then press \"Save\".",
+      "unknown_project": "The project you just picked can't be found, so this wasn't saved. Check that the folder exists and is in the sidebar list, then select again and press \"Save\".",
+      "unsure": "It's unclear whether the previous change was saved. Reading the current setting again.",
+      "save_failed": "This wasn't saved. Select again, then press \"Save\"."
+    }
   }
 }

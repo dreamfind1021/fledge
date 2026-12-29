@@ -127,6 +127,7 @@ One paragraph per feature. Step-by-step details live in [`guides/`](guides/).
 - **Multiple accounts** — each account maps to its own Claude config directory and quota. Every project remembers its default account, and you can also "open this one with a different account" on the spot.
 - **The real Claude Code** — the embedded terminal (xterm.js + a PTY bridge) runs the actual Claude Code. Conversations, skills, MCP, permission prompts: exactly what you'd see in a terminal. The parts that tend to break in xterm — CJK input methods, copy/paste, the context menu — have all been fixed.
 - **Tabs + activity indicator** — each "project × account" is a tab; run several at once. A pulsing dot on each tab shows in real time whether the AI is working or idle.
+- **Dispatch panel (experimental)** — let one Claude Code conversation act as the dispatcher and propose which work to start. The panel shows the full brief; read it first, then press "Approve" and "Start work" to open the tab. Off by default; it appears once you set a dispatcher project in Settings. → [`guides/dispatch.en.md`](guides/dispatch.en.md)
 
 **Memory**
 

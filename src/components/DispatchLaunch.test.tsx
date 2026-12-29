@@ -266,7 +266,14 @@ describe("同意", () => {
     expect(agree()).toBeNull();
   });
 
-  it("開好的：等更新 → 已開工 → 分頁沒掛上 → 程式結束，各說各的", async () => {
+  it("失去聯絡的說明：背景服務重新啟動也會釋放名額，只有用請求檔提的要換編號", () => {
+    expect(zh.code.start_lost).toContain("用請求檔提的要換新編號");
+    expect(zh.code.start_lost).toContain("Fledge 或它的背景服務");
+    expect(en.code.start_lost).toContain("a new ID if it came from a request file");
+    expect(en.code.start_lost).toContain("Fledge or its background service");
+  });
+
+  it("開好的：等更新 → 分頁已掛上（不說已開工） → 分頁沒掛上 → 程式結束，各說各的", async () => {
     onLaunch = null;
     await open(state());
     onState = () => new Promise(() => {});
@@ -280,6 +287,8 @@ describe("同意", () => {
     current = state({ runs: [run([made], { workers: [worker] })] });
     await wait(14_000);
     expect(text()).toContain(en.status.open);
+    // 工作可能還停在信任詢問：只說知道的事
+    expect([en.status.open, zh.status.open].filter((s) => /started|已開工/i.test(s))).toEqual([]);
     const { tabs } = useAppStore.getState();
     await act(async () => { useAppStore.setState({ tabs: [] }); });
     expect(text()).toContain(en.status.unattached);
