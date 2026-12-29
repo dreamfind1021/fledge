@@ -4,7 +4,7 @@ import { Workflow } from "lucide-react";
 import { readDispatcherProject } from "../lib/dispatchApi";
 import { useAppStore } from "../store/useAppStore";
 import { useDispatchStore } from "../store/useDispatchStore";
-import { SAVED_KEY, useDispatcherSetting } from "../store/useDispatcherSetting";
+import { isGoodNews, useDispatcherSetting } from "../store/useDispatcherSetting";
 
 /** 設定頁的「總調度專案」卡：調度功能的開關。只能從側欄上已有的專案選，按「儲存」才生效。 */
 export function DispatchCard() {
@@ -13,16 +13,17 @@ export function DispatchCard() {
   const projects = useAppStore((s) => s.projects);
   const isListKnown = useAppStore((s) => s.projectsLoaded);
   const link = useDispatchStore((s) => s.link);
-  const { choice, isSaving, isUnsure, note, choose, save, leave } = useDispatcherSetting();
+  const { draft, saving, unsure, note, choose, save, leave } = useDispatcherSetting();
   useEffect(() => leave, [leave]);
 
-  const value = choice ?? saved;
+  const isSaving = saving !== null;
+  const value = draft ?? saving ?? unsure ?? saved;
   const isListed = (path: string) => projects.some((p) => p.path === path);
   // 同名的專案只看名稱分不出來，才補上路徑
   const label = (name: string, path: string) =>
     projects.filter((p) => p.name === name).length > 1 ? `${name} (${path})` : name;
-  // 換過一段連線、或存好的值又被別的回應換掉，先前的結果就不是現在的；還在重讀的例外
-  const noteKey = note !== null && (isUnsure || (note.link === link && note.path === saved)) ? note.key : null;
+  // 換過一段連線、或存好的值又被別的回應換掉，先前的結果就不是現在的
+  const noteKey = note !== null && note.link === link && note.path === saved ? note.key : null;
 
   return (
     <>
@@ -32,7 +33,8 @@ export function DispatchCard() {
         <span className="dispatch-tag">{t("experimental")}</span>
       </div>
       <p className="st-note">{t("setting.hint")}</p>
-      {noteKey !== null && noteKey !== SAVED_KEY && <div className="settings-error">{t(noteKey)}</div>}
+      {unsure !== null && !isSaving && <div className="settings-error">{t("setting.errors.unsure")}</div>}
+      {noteKey !== null && !isGoodNews(noteKey) && <div className="settings-error">{t(noteKey)}</div>}
       {isListKnown && value !== "" && !isListed(value) && <div className="settings-error">{t("setting.missing")}</div>}
       <div className="settings-add-row">
         <select className="settings-add-select is-wide" aria-label={t("setting.title")} value={value} disabled={isSaving}
@@ -45,7 +47,7 @@ export function DispatchCard() {
         <button type="button" className="settings-btn-primary" aria-disabled={isSaving} onClick={() => void save()}>{t("setting.save")}</button>
       </div>
       {isListed(value) && <p className="st-note is-path">{value}</p>}
-      {noteKey === SAVED_KEY && <p className="st-note is-result">{t(SAVED_KEY)}</p>}
+      {noteKey !== null && isGoodNews(noteKey) && <p className="st-note is-result">{t(noteKey)}</p>}
     </>
   );
 }

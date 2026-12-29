@@ -113,8 +113,8 @@
   "code": {
     "unreadable": "This file can't be read.",
     "id_mismatch": "The ID inside the file doesn't match its file name.",
-    "id_reused": "This ID was already used and the content has changed. Submit it again with a new ID.",
-    "start_lost": "Contact was lost while starting. It may have run, so it can't be approved again. It takes up a slot until Fledge restarts. Submit it again with a new ID.",
+    "id_reused": "This ID was already started, or lost contact while starting, and its content has changed since. First check whether the original work is running or already done; submit it with a new ID only if you still need to.",
+    "start_lost": "Contact was lost while starting. The work may still be running, so it can't be approved again. Check the tabs and the project first; submit it with a new ID only once you're sure the same work isn't running or already done. The slot it takes up is freed only when Fledge restarts.",
     "title_invalid": "The title can't be used. It may be empty, too long, on several lines, or contain invisible characters or command symbols.",
     "brief_empty": "There's no brief.",
     "brief_too_long": "The brief is too long. The limit is 8,000 characters.",
@@ -170,10 +170,11 @@
     "missing": "This project can't be found in the current sidebar list, so the dispatcher may not start. Check that the folder still exists, or pick another one and press \"Save\".",
     "save": "Save",
     "saved": "Saved",
+    "same": "The setting just read matches your selection.",
     "errors": {
       "dispatch_in_use": "A dispatcher or its work is still running, so nothing was changed. Close it first, select a project or \"Off\" again, then press \"Save\".",
       "unknown_project": "This project can't be found right now, so this wasn't saved. Check that the folder exists and is in the sidebar list, then select again and press \"Save\".",
-      "unsure": "It's unclear whether this was saved. Reading the current setting again.",
+      "unsure": "It's unclear whether the previous change was saved. Reading the current setting again.",
       "unchanged": "The current setting differs from what you picked. What's shown here was just read again. To change it, select again and press \"Save\".",
       "save_failed": "This wasn't saved. Select again, then press \"Save\"."
     }

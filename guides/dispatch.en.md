@@ -13,7 +13,7 @@
 4. Press "Start". A confirmation appears; press "Start work" there.
 5. The view stays on the panel, and the header normally says "The dispatcher is ready. Find it in the tabs above." The message goes away after about 10 seconds, and another message may replace it or the confirmation may cover it; if you don't see it, look for the tab above. Go to that tab and tell it what to do.
 
-To turn the feature off, close the dispatcher and the work it started, go back to the same place, choose "Off" and press "Save". While a dispatcher or its work is still running, the setting can't be changed or cleared. After a refusal the menu goes back to the original project, so select again before pressing "Save".
+To turn the feature off, close the dispatcher and the work it started, go back to the same place, choose "Off" and press "Save". While a dispatcher or its work is still running, the setting can't be changed or cleared. After a refusal the menu goes back to the original project, so select again before pressing "Save". The exception is when it's still unclear whether an earlier save went through: the menu then shows what you picked that time, and updates once the current setting has been read.
 
 ## Approving work
 
@@ -27,7 +27,7 @@ Started work is listed under "In progress", where you can go to it, attach it, o
 
 - Each dispatcher can have up to 3 pieces of work at a time, and all dispatchers together up to 6.
 - When you start several at once, each one is checked separately and **only some may start**, for example when the later ones exceed the limit. Check the result on each card; don't assume the whole batch succeeded or failed.
-- If a card's content changes, you are asked to read it again before you can approve it. If it changes while the confirmation is open, the confirmation closes by itself.
+- If a card's content changes, you are asked to read it again before you can approve it. While the confirmation is open, it closes when the panel receives an update and finds that the content changed. Panel updates may lag slightly; the background service checks the content once more when work starts.
 - A new tab has the same permissions as the Claude Code tabs you open yourself. Fledge adds no arguments that loosen permissions, pick a model, or change settings.
 - If the project hasn't been trusted in Claude Code yet, the new tab stops and asks whether to trust it. A program also stops when it needs you to approve a permission. This applies to dispatchers and work alike. **The panel doesn't tell you**; you have to go to the tab and look.
 - Closing the dispatcher's tab ends that run, and proposals you haven't approved can't be started any more. Work that is already open isn't affected.
@@ -76,8 +76,8 @@ The program records the reason as a code; the panel shows a plain explanation.
 |---|---|---|
 | `unreadable` | The file can't be read: wrong format, not UTF-8, too large, not finished, or not yours | It recovers once the file is complete. If it doesn't, check the encoding, the format and the owner |
 | `id_mismatch` | The `id` inside the file differs from the file name | Make them the same |
-| `id_reused` | This ID was already started, and the content has changed | Submit it again with a new ID |
-| `start_lost` | Contact was lost while starting, and it may have run | It can't be approved again. It may still be running, and in rare cases the program can't be stopped: look at the tabs above and at changes in the project, and submit it with a new ID only once you're sure it isn't running. The slot it takes up is freed only when Fledge restarts |
+| `id_reused` | This ID was already started, or lost contact while starting, and its content has changed since | First check whether the original work is running or already done; submit it with a new ID only if you still need to |
+| `start_lost` | Contact was lost while starting, and it may have run | It can't be approved again. It may still be running, and in rare cases the program can't be stopped: look at the tabs above and at changes in the project, and submit it with a new ID only once you're sure it isn't running. The slot it takes up is freed only when Fledge or its background service restarts |
 | `title_invalid` | The title breaks the rules | Fix it using the table above |
 | `brief_empty` | There's no brief | Add one |
 | `brief_too_long` | The brief is over 8,000 characters | Shorten it, or put it in a file in the project and ask for that file to be read |
@@ -135,9 +135,9 @@ The panel also can't tell who wrote a proposal: work tabs can write to the same 
 ### Tabs and closing
 
 - A reattached tab doesn't show its earlier scrollback, and if it was printing at the moment it was disconnected, a little output may be missing.
-- If an unattached tab prints a lot in the first 60 seconds, its program may pause until someone reads the output. After 60 seconds the output is read and not kept; when you reattach it, you see only the current screen.
+- If an unattached tab prints a lot in the first 60 seconds, its program may pause until someone reads the output. After 60 seconds the output is read and not kept the next time the panel updates; if the panel can't update, the program may stay paused. When you reattach it, you see only the current screen.
 - If you press close and it doesn't close, text typed during that time, text still waiting to be sent, and output from that time may all be lost.
-- If the connection drops after a close was sent, the panel lets you act again after about 10 seconds. The original close may arrive later, so **a tab you reattach can still end suddenly**; don't type anything important in it yet.
+- If the connection drops after a close was sent, you can act again only after at least about 10 seconds and once the panel has read the latest state. The original close may arrive later, so **a tab you reattach can still end suddenly**; don't type anything important in it yet.
 - Closing work usually takes up to about 4 seconds, about 8 when it's retried, and longer when things are busy. After closing a dispatcher you may occasionally see "Ended, but the process is still running"; you can close it again, but it may still not close.
 - If a program never reads its input, the input takes up memory until that tab ends. It builds up even if you don't type, because the terminal answers the program's queries automatically, and there's no limit; close such a tab when you see one.
 
@@ -146,8 +146,9 @@ The panel also can't tell who wrote a proposal: work tabs can write to the same 
 - **After Fledge or its background service restarts, earlier runs are no longer shown** and can't be resumed, and the record of what you approved is cleared. The files are still there; open a new dispatcher and submit again. Requests left in the inbox may appear again.
 - Within one run, a proposal ID that has been started can't be used again; different runs can use the same ID. An inbox ID that has been started can't be used again until Fledge or its background service restarts.
 - After you switch the interface language, cards you haven't approved change to the new language and need to be read again.
-- If one start gets stuck, other starts, panel updates and settings changes wait for it. Closing a dispatcher doesn't wait for the checks before it, but does wait while a program is being created.
+- If one start gets stuck, other starts, panel updates and settings changes may have to wait for it, or you may be asked to try again later when things are too busy. Closing a dispatcher doesn't wait for the checks before it, but does wait while a program is being created.
 - With a very large number of proposal files that are near the size limit and packed with tiny pieces of data, the panel's buttons may stay unavailable. Restarting Fledge fixes it. Proposals written in the format above normally don't cause this.
 - Only ordinary file permissions are checked on the dispatch folder, not macOS access control lists (ACLs). A request file that others can write to, or that has a hard link elsewhere, isn't necessarily blocked either, so these checks don't prove who wrote a file. Putting it on a network drive isn't recommended.
 - If the dispatcher project is cleared directly in the settings file while dispatch tabs are open, cards say "This project isn't in the sidebar." The real reason is that no dispatcher project is set.
+- If two settings cards are saved at almost the same time (or you save right after opening Settings) and the one sent first comes back later, "Dispatcher project" may show an old value, and "Dispatch" in the sidebar and the "New dispatcher" button may disappear or reappear with it. The saved setting hasn't changed at that point; closing and reopening Settings fixes the display. **If it looks wrong, don't press "Save" on this card**: that stores the old value and may clear the dispatcher project. While a dispatcher or its work is still running, such a save is refused.
 - Dispatchers don't coordinate with each other. The limits count only within one Fledge window and one launch.
