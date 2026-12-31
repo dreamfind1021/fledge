@@ -352,6 +352,7 @@ describe("用過了的提醒", () => {
     typeFirst("X");
     typeName("新名字");
     expect(said()).toContain(zh.new.used);
+    await wait(1100);                                    // 剛出現的按鈕要停一下才能按
     await click(clear());
     expect(store().manual.text).toEqual({ name: "新名字", brief: "" });
     expect([said().includes(zh.new.used), clear()]).toEqual([false, null]);
@@ -361,20 +362,68 @@ describe("用過了的提醒", () => {
     w.type({ brief: "X" });
     await w.launch("created");
     await w.openDraft();
+    await wait(1100);                                    // 等按鈕能按：這裡看的是原文與鎖定，不是「剛移動過」
     const stale = clear()!;
     act(() => {
+      expect([stale.disabled, store().isMoving]).toEqual([false, false]);
       store().editManual({ brief: "還沒用過" });
       stale.click();
     });
     expect(store().manual.text.brief).toBe("還沒用過");
     act(() => { store().editManual({ brief: "X" }); });
+    await wait(1100);
     const again = clear()!;
     act(() => {
+      expect([again.disabled, store().isMoving]).toEqual([false, false]);
       useDispatchStore.setState({ attempts: { "manual::z": { item: { kind: "manual", run_id: "z", id: "z" }, phase: "sending" } as never } });
       again.click();
     });
     expect(store().manual.text.brief).toBe("X");
     act(() => { useDispatchStore.setState({ attempts: {} }); });
+  });
+});
+
+describe("清空第一句話：不是刻意按的不算", () => {
+  const used = async () => { w.type({ brief: "X" }); await w.launch("created"); await w.openDraft(); await wait(1100); };
+  const flags: Record<string, (isOn: boolean) => void> = {
+    面板被蓋住: (isCovered) => useAppStore.setState({ isCovered }),
+    按鈕剛移動過: (isMoving) => useDispatchStore.setState({ isMoving }),
+  };
+
+  it.each(Object.keys(flags))("%s：停用，按了字還在；過了就能清", async (what) => {
+    await used();
+    act(() => flags[what](true));
+    expect(clear()!.disabled).toBe(true);
+    await click(clear());
+    expect(store().manual.text.brief).toBe("X");
+    act(() => flags[what](false));
+    expect(clear()!.disabled).toBe(false);
+    await click(clear());
+    expect(store().manual.text.brief).toBe("");
+  });
+
+  it.each(Object.keys(flags))("%s，畫面還沒跟上：按下去時重新看，字還在", async (what) => {
+    await used();
+    const stale = clear()!;
+    act(() => {
+      flags[what](true);
+      expect(stale.disabled).toBe(false);                // 還是上一個畫面的按鈕
+      stale.click();
+    });
+    expect(store().manual.text.brief).toBe("X");
+    act(() => flags[what](false));
+  });
+
+  it("剛出現的那一秒按不了：手可能是照上一個畫面按的", async () => {
+    await used();
+    await w.setProject(false);                           // 「保留的內容」沒有開始與更新：冒出來的只有這一顆
+    typeFirst("XY");
+    await wait(1100);
+    typeFirst("X");
+    await wait();
+    expect([store().isMoving, clear()!.disabled]).toEqual([true, true]);
+    await wait(1100);
+    expect(clear()!.disabled).toBe(false);
   });
 });
 

@@ -200,10 +200,12 @@ export async function openWorld({ isUp = true } = {}) {
       act(() => { fireEvent.change(first, { target: { value } }); });
       book.text = { ...book.text, brief: first.value };
     },
-    /** 真的按「清空第一句話」。按鈕只在用過的那段字旁邊；停用時按下去不能有事。 */
+    /** 真的按「清空第一句話」。按鈕只在用過的那段字旁邊；停用時按下去不能有事，等它能按再按一次。 */
     async clearInPlace() {
-      const button = [...document.querySelectorAll<HTMLButtonElement>(".dispatch-write button")][0];
-      if (button === undefined || $(".launch-overlay")) return;
+      const find = () => $(".dispatch-write button");
+      if (find()?.disabled) { await press(find(), AGREE_Y); await wait(1100); }
+      const button = find();
+      if (button === null || $(".launch-overlay")) return;
       if (book.pending !== null || book.text.brief !== book.launched) book.wrong.push("不該有「清空第一句話」");
       if (!button.disabled) book.text = { ...book.text, brief: "" };
       await press(button, AGREE_Y);

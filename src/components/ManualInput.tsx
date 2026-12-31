@@ -2,6 +2,7 @@
 import { useId, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { scheduleNameCheck } from "../lib/manualDraft";
+import { useAppStore } from "../store/useAppStore";
 import { isManualPending, useDispatchStore } from "../store/useDispatchStore";
 
 const NAME_PROBLEMS: readonly string[] = ["too_long", "multiline", "control", "special", "too_big"];
@@ -22,7 +23,14 @@ export function ManualInput({ mode }: { mode: "open" | "kept" }) {
   const id = useId();
   const { text, launchedBrief } = useDispatchStore((s) => s.manual);
   const isLocked = useDispatchStore((s) => isManualPending(s.attempts));
+  const isMoving = useDispatchStore((s) => s.isMoving);
+  const isCovered = useAppStore((s) => s.isCovered);
   const { editManual, clearUsedBrief } = useDispatchStore.getState();
+  // 清掉就拿不回來：面板被蓋住（鍵盤仍走得到這裡）、位置剛變過時按下的都不算。畫面還沒跟上時按到也一樣，所以按下去再看一次
+  const onClear = () => {
+    if (useAppStore.getState().isCovered || useDispatchStore.getState().isMoving) return;
+    clearUsedBrief();
+  };
   return (
     // 不用表單：在格子裡按 Enter 不能送出任何東西
     <div className="dispatch-write">
@@ -37,7 +45,9 @@ export function ManualInput({ mode }: { mode: "open" | "kept" }) {
       {launchedBrief !== null && text.brief === launchedBrief && (
         <div className="dispatch-renewed">
           <p className="dispatch-warn" role="status">{t("new.used")}</p>
-          {!isLocked && <button type="button" className="dispatch-btn" onClick={() => clearUsedBrief()}>{t("new.clear_first")}</button>}
+          {!isLocked && (
+            <button type="button" className="dispatch-btn" data-guard="clear-first" disabled={isMoving || isCovered} onClick={onClear}>{t("new.clear_first")}</button>
+          )}
         </div>
       )}
     </div>
