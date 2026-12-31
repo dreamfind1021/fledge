@@ -28,8 +28,9 @@ export const fields = () => ({ name: document.querySelector<HTMLInputElement>(".
 /** 掛在 App 的那幾個，和面板開不開無關。 */
 function Hooks() { useCoverFlags(false); useDispatchPoller(); useDispatchLaunches(); return <LaunchConfirm />; }
 
-type Answer = "created" | "failed" | "start_lost" | "timeout";
-interface Pending { id: string; attemptId: string; boot: string; hasBrief: boolean; reply: ((r: LaunchResult | null) => void) | null }
+/** `held`＝背景服務收到了，回應卡在路上，等 `release` 才到。 */
+type Answer = "created" | "failed" | "start_lost" | "timeout" | "held";
+interface Pending { id: string; attemptId: string; boot: string; hasBrief: boolean }
 
 let worlds = 0;
 
@@ -40,12 +41,22 @@ export async function openWorld({ isUp = true } = {}) {
   useDispatchStore.setState(useDispatchStore.getInitialState(), true);
 
   /** 背景服務現在的樣子。 */
-  const sidecar = { boot: 1, isUp, hasProject: true, isEnabled: true, cards: 1, drafts: 0, answer: "created" as Answer, late: null as LaunchResult | null };
+  const sidecar = { boot: 1, isUp, hasProject: true, isEnabled: true, cards: 1, drafts: 0, answer: "created" as Answer, late: null as LaunchResult | null,
+    /** 下一次去問結果時，回應也卡在路上。 */
+    isSettleHeld: false };
   // 正式程式會一直記得哪一次啟動已經不在，所以每個世界的編號都要不同
   const mine = (worlds += 1);
   const bootId = () => `w${mine}-b${sidecar.boot}`;
   /** 自己記的帳：兩格現在應該是什麼、上次開成的是什麼、有沒有正在等結果的。 */
-  const book = { text: { name: "", brief: "" } as ManualText, launched: null as string | null, pending: null as Pending | null, sent: 0, created: 0, wrong: [] as string[] };
+  const book = { text: { name: "", brief: "" } as ManualText, launched: null as string | null, pending: null as Pending | null, sent: 0, created: 0, wrong: [] as string[],
+    /** 按下「確認開工」幾次、背景服務收到幾次開工（每一種都算）：收到的不能比按的多。 */
+    confirms: 0, posts: 0,
+    /** 真的收到開工、也回了「開成」的收件匣與提案。 */
+    cards: [] as string[] };
+  /** 卡在路上的回應。 */
+  const held: ((arrive: boolean) => void)[] = [];
+  let delivered = 0;
+  const hold = () => new Promise<boolean>((resolve) => { held.push(resolve); });
   let panel: ReturnType<typeof render> | null = null;
 
   const resultOf = (attemptId: string, over: Partial<LaunchResult>): LaunchResult => ({
@@ -82,13 +93,25 @@ export async function openWorld({ isUp = true } = {}) {
   });
   vi.mocked(postLaunch).mockReset().mockImplementation(async (_port, boot, _lang, items) => {
     const [{ kind, id, attempt_id, brief, name }] = items;
-    if (kind !== "manual") return { boot_id: boot, results: items.map((i) => resultOf(i.attempt_id, {})) };
+    book.posts += 1;
+    if (book.posts > book.confirms) book.wrong.push("沒有按「確認開工」就送出了");
+    if (kind !== "manual") {
+      book.cards.push(...items.map((i) => `${i.kind}:${i.id}`));
+      return { boot_id: boot, results: items.map((i) => resultOf(i.attempt_id, {})) };
+    }
     book.sent += 1;
     if (book.pending !== null) book.wrong.push("還在等結果就又開了一個");
     const want = { brief: manualItem("x", book.text.brief).snapshot!.brief, name: book.text.name.trim() === "" ? "" : book.text.name };
     if (brief !== want.brief || name !== want.name) book.wrong.push(`送出 ${JSON.stringify({ name, brief })}，那兩格是 ${JSON.stringify(book.text)}`);
-    book.pending = { id, attemptId: attempt_id, boot, hasBrief: want.brief !== "", reply: null };
+    book.pending = { id, attemptId: attempt_id, boot, hasBrief: want.brief !== "" };
     if (sidecar.answer === "timeout") throw new DispatchError(null, 0);
+    if (sidecar.answer === "held") {
+      const late = resultOf(attempt_id, {});
+      await hold();
+      close(late);
+      delivered += 1;
+      return { boot_id: boot, results: [late] };
+    }
     const result = resultOf(attempt_id, sidecar.answer === "failed" ? FAILED : sidecar.answer === "start_lost" ? LOST : {});
     close(result);
     return { boot_id: boot, results: [result] };
@@ -96,6 +119,14 @@ export async function openWorld({ isUp = true } = {}) {
   vi.mocked(settleAttempt).mockReset().mockImplementation(async (_port, boot, { attempt_id }) => {
     if (!sidecar.isUp) throw new DispatchError(null, 0);
     if (boot !== bootId()) throw new DispatchError("boot_changed", 409);
+    if (sidecar.isSettleHeld) {
+      sidecar.isSettleHeld = false;
+      const late = resultOf(attempt_id, {});
+      await hold();
+      close(late);
+      delivered += 1;
+      return { boot_id: boot, result: late };
+    }
     if (sidecar.late === null || sidecar.late.attempt_id !== attempt_id) throw new DispatchError("busy", 503);
     close(sidecar.late);
     return { boot_id: boot, result: sidecar.late };
@@ -117,7 +148,10 @@ export async function openWorld({ isUp = true } = {}) {
     });
     if (!isLocked) book.text = { ...book.text, ...change };
   };
-  const go = () => press($(".launch-go"), GO_Y);
+  const go = () => {
+    if ($(".launch-go") !== null) book.confirms += 1;
+    return press($(".launch-go"), GO_Y);
+  };
 
   const world = {
     book, sidecar, type,
@@ -146,9 +180,33 @@ export async function openWorld({ isUp = true } = {}) {
       if (button === null || $(".launch-overlay")) return;
       await press(button, AGREE_Y);
       if (!$(".launch-overlay")) return;
+      const { length } = book.cards;
       await go();
-      sidecar.cards += 1;
+      await wait();
+      sidecar.cards += book.cards.length - length;      // 真的開了才換下一張
       await wait(2000);
+    },
+    /** 卡在路上的回應現在全部送到。回真的送到幾個。 */
+    async release(): Promise<number> {
+      const before = delivered;
+      held.splice(0).forEach((arrive) => arrive(true));
+      await wait();
+      return delivered - before;
+    },
+    /** 真的在格子裡打第一句話：看不到那一格、或它是唯讀，就打不了。 */
+    typeInPlace(value: string) {
+      const { first } = fields();
+      if (first === null || first.readOnly || $(".launch-overlay")) return;
+      act(() => { fireEvent.change(first, { target: { value } }); });
+      book.text = { ...book.text, brief: first.value };
+    },
+    /** 真的按「清空第一句話」。按鈕只在用過的那段字旁邊；停用時按下去不能有事。 */
+    async clearInPlace() {
+      const button = [...document.querySelectorAll<HTMLButtonElement>(".dispatch-write button")][0];
+      if (button === undefined || $(".launch-overlay")) return;
+      if (book.pending !== null || book.text.brief !== book.launched) book.wrong.push("不該有「清空第一句話」");
+      if (!button.disabled) book.text = { ...book.text, brief: "" };
+      await press(button, AGREE_Y);
     },
     clear() {
       const isAllowed = book.pending === null && book.launched !== null && book.text.brief === book.launched;
@@ -196,6 +254,8 @@ export async function openWorld({ isUp = true } = {}) {
       const { data } = store();
       const isStuck = data === null || !data.enabled || !sidecar.hasProject;      // 開不了總調度
       const { first } = fields();
+      const isExpanded = $(".dispatch-new")?.getAttribute("aria-expanded") === "true";
+      if (!isStuck && isExpanded !== (first !== null)) wrong.push(isExpanded ? "開工區打開了，卻沒有第一句話那一格" : "開工區收著，卻看得到第一句話那一格");
       if (first === null) {
         if (isStuck) { if (book.text.brief !== "") wrong.push("開不了總調度時看不到保留的內容"); }
         else if ($(".dispatch-new") === null) wrong.push("沒有入口可以打開開工區");
@@ -203,7 +263,8 @@ export async function openWorld({ isUp = true } = {}) {
         return wrong;
       }
       const want = book.text.brief.replace(/\r\n/g, "\n");      // 多行輸入框一律用 \n
-      first.setSelectionRange(0, want.length);
+      if (first.value !== want) wrong.push(`那一格是 ${JSON.stringify(first.value.slice(0, 60))}（${first.value.length} 字），應該是 ${JSON.stringify(want.slice(0, 60))}（${want.length} 字）`);
+      first.select();
       if (first.value.slice(first.selectionStart, first.selectionEnd) !== want) wrong.push(`選到的是 ${JSON.stringify(first.value.slice(0, 60))}`);
       const isLocked = book.pending !== null;
       if (first.disabled || first.readOnly !== isLocked) wrong.push(isLocked ? "等結果時應該唯讀、不能停用" : "應該可以改字");

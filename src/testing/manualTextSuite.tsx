@@ -5,12 +5,14 @@ import { fields, openWorld, seeded, wait, type World } from "./manualWorld";
 const STEPS = 60;
 const MIN_CREATED = 2;
 const BRIEFS = ["A", "看 @README.md", "第一行\r\n第二行", "", " \n ", "👍好", "長".repeat(8001), "結尾有空白 "];
-const NAMES = ["地端AI", "", " ", "hoopoe", "這個名字超過十二個字一定不能用"];
+const NAMES = ["地端AI", "", " ", "weekly", "這個名字超過十二個字一定不能用"];
 
 type Pick = ReturnType<typeof seeded>["pick"];
 /** 名稱、做什麼、出現幾次（越多越常抽到）。 */
 const STEPS_OF: [string, (w: World, pick: Pick) => unknown, number][] = [
   ["打字", (w, pick) => w.type({ brief: pick(BRIEFS) }), 6],
+  ["真的在格子裡打字", (w, pick) => w.typeInPlace(pick(BRIEFS)), 4],
+  ["真的按清空", (w) => w.clearInPlace(), 3],
   ["接著打一個字", (w) => w.type({ brief: `${w.book.text.brief.slice(0, 50)}字` }), 4],
   ["改名字", async (w, pick) => { w.type({ name: pick(NAMES) }); if (pick([true, false])) await wait(300); }, 4],
   ["清空第一句話", (w) => w.clear(), 3],

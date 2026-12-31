@@ -39,11 +39,13 @@ export function listenToNotices() {
       await during((n) => { notices.push(n); }, run);
       return notices;
     },
-    /** 同一條路再走一次，在第 `at` 次通知時做一次 `disturb`。回傳那一次通知；沒走到就是 null。 */
-    async disturbAt(at: number, disturb: () => void, run: () => Promise<void>): Promise<Notice | null> {
+    /** 同一條路再走一次，在第 `at` 次通知時做一次 `disturb`。回傳那一次通知；沒走到就是 null。
+     *  `each`＝到那一次為止，每一次通知都先叫它。 */
+    async disturbAt(at: number, disturb: () => void, run: () => Promise<void>, each: () => void): Promise<Notice | null> {
       let count = 0;
       let hit: Notice | null = null;
       await during((n) => {
+        if (hit === null) each();
         if (hit !== null || (count += 1) <= at) return;
         hit = n;
         disturb();
@@ -51,5 +53,39 @@ export function listenToNotices() {
       return hit;
     },
     stop: () => offs.forEach((off) => off()),
+  };
+}
+
+/** 現在還有幾個人在聽。不含 React 元件用 hook 訂閱的 store：那些不經過這裡。 */
+export interface Listening { dispatch: number; app: number; language: number; resize: number }
+
+/** 數兩個 store、語言與視窗大小的監聽。只數建立之後才登記的；用完要 `restore`。 */
+export function countListeners() {
+  const live = { dispatch: new Set<object>(), app: new Set<object>(), language: new Set<unknown>(), resize: new Set<unknown>() };
+  const undo: (() => void)[] = [];
+  for (const [name, store] of [["dispatch", useDispatchStore], ["app", useAppStore]] as const) {
+    const api = store as { subscribe: (fn: never) => () => void };
+    const real = api.subscribe;
+    api.subscribe = (fn) => {
+      const off = real(fn);
+      const mark = {};
+      live[name].add(mark);
+      return () => { live[name].delete(mark); off(); };
+    };
+    undo.push(() => { api.subscribe = real; });
+  }
+  /** 換掉一對登記／取消的函式，只數 `event` 這一種。 */
+  const count = (target: object, [on, off]: [string, string], event: string, seen: Set<unknown>) => {
+    const own = target as Record<string, (name: string, fn: unknown, ...rest: unknown[]) => unknown>;
+    const [realOn, realOff] = [own[on], own[off]];
+    own[on] = function (name, fn, ...rest) { if (name === event) seen.add(fn); return realOn.call(target, name, fn, ...rest); };
+    own[off] = function (name, fn, ...rest) { if (name === event) seen.delete(fn); return realOff.call(target, name, fn, ...rest); };
+    undo.push(() => { own[on] = realOn; own[off] = realOff; });
+  };
+  count(i18n, ["on", "off"], "languageChanged", live.language);
+  count(window, ["addEventListener", "removeEventListener"], "resize", live.resize);
+  return {
+    now: (): Listening => ({ dispatch: live.dispatch.size, app: live.app.size, language: live.language.size, resize: live.resize.size }),
+    restore: () => undo.forEach((fn) => fn()),
   };
 }

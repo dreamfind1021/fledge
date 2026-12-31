@@ -51,15 +51,27 @@ describe("固定要有的交錯", () => {
     expect([manual().text.brief, isLocked(), w.book.pending === null, w.check()]).toEqual(["第一句", true, false, []]);
   });
 
-  it("舊開工 → 換背景服務 → 改新字 → 舊結果晚到：新字不受影響", async () => {
+  it.each(["開工的回應", "問結果的回應"])("舊開工 → 換背景服務 → 改新字、要新預覽 → 舊的%s這時才到：什麼都不變", async (what) => {
     w.type({ brief: "舊的" });
-    await w.launch("timeout");
-    const { attemptId } = w.book.pending!;
+    w.sidecar.isSettleHeld = what === "問結果的回應";
+    await w.launch(what === "開工的回應" ? "held" : "timeout");
+    await wait(2000);                                 // 問結果的那一次已經送出去，還沒有回應
+    expect(isLocked()).toBe(true);
     await w.restart();
     w.type({ brief: "新的" });
-    w.sidecar.late = { attempt_id: attemptId, outcome: "created", code: null, role: "dispatcher", run_id: "r", ws: null, session_id: "s", title: "", project_path: "", account: "" };
+    await w.openDraft();
+    await wait(300);
+    const all = () => {
+      const { attempts, results, arrivals } = useDispatchStore.getState();
+      return structuredClone({ manual: manual(), attempts, results, arrivals });
+    };
+    const before = all();
+    expect([before.manual.text.brief, before.manual.launchedBrief, before.manual.draft?.sentBrief, before.attempts, before.results, before.arrivals])
+      .toEqual(["新的", null, "新的", {}, {}, []]);
+    expect(await w.release()).toBe(1);                // 舊的「開成」真的送到了
+    expect(all()).toEqual(before);
     await wait(6000);
-    expect([manual().text.brief, manual().launchedBrief, isLocked(), w.check()]).toEqual(["新的", null, false, []]);
+    expect([manual().text.brief, manual().launchedBrief, isLocked(), w.check(), w.look()]).toEqual(["新的", null, false, [], []]);
   });
 
   it("手動原文在 → 收件匣開成 → 提案開成：兩格與提醒都不變", async () => {
@@ -68,7 +80,10 @@ describe("固定要有的交錯", () => {
     expect(isUsedShown()).toBe(true);
     await w.launchCard("inbox");
     await w.launchCard("proposal");
-    expect(w.sidecar.cards).toBe(3);      // 兩張真的都開了
+    // 兩張背景服務真的都收到了，畫面也真的收到「開成」
+    expect(w.book.cards).toEqual(["inbox:i1", "proposal:p2"]);
+    const { results } = useDispatchStore.getState();
+    expect(["inbox::i1", "proposal:r1:p2"].map((key) => results[key]?.result.outcome)).toEqual(["created", "created"]);
     expect([manual().text, manual().launchedBrief, w.check()]).toEqual([{ name: "地端AI", brief: "用過的" }, "用過的", []]);
   });
 
@@ -100,6 +115,7 @@ describe("成立的那一刻，別的程式自己出錯", () => {
     await w.openDraft();
     await wait(1100);
     await w.start();
+    w.book.confirms += 1;            // 下面直接呼叫 confirmAsk，不經過框上的按鈕
     return useDispatchStore.getState().asking!;
   };
 
