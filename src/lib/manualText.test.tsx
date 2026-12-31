@@ -120,7 +120,19 @@ it("記帳自己的檢查：按了確認卻沒送成的那一次，不能拿去�
   expect([vi.mocked(postLaunch).mock.calls.length, w.check()]).toEqual([0, []]);
   const { item } = manual().draft!;
   void postLaunch(1, "b1", "zh-TW", [{ kind: "manual", run_id: item.run_id, id: item.id, fingerprint: item.fingerprint, attempt_id: "x", name: "", brief: "X" }]);
-  expect(w.check()).toContain("沒有按「確認開工」就送出了");
+  expect(w.check()).toContain("沒有按「確認開工」就送出了，或送出的不是框上那幾張");
+});
+
+it.each([["輪次", { run_id: "r2" }], ["指紋", { fingerprint: "別的" }], ["編號", { id: "p9" }]])("記帳自己的檢查：確認的和送出的%s不同，要說得出來", async (_what, over) => {
+  await act(async () => { askLaunch([useDispatchStore.getState().data!.runs[0].proposals.items[0]], { opener: document.body, press: null }, { onSent: vi.fn(), onRefused: vi.fn() }); });
+  const { kind, run_id, id, fingerprint } = useDispatchStore.getState().asking!.items[0];
+  const send = (change: object) => void postLaunch(1, "b1", "zh-TW", [{ kind, run_id, id, fingerprint, attempt_id: "x", ...change }]);
+  w.allow();
+  send({});
+  expect(w.check()).toEqual([]);
+  w.allow();
+  send(over);
+  expect(w.check()).toEqual(["沒有按「確認開工」就送出了，或送出的不是框上那幾張"]);
 });
 
 describe("成立的那一刻，別的程式自己出錯", () => {

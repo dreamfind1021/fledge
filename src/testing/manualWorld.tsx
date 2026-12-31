@@ -30,7 +30,8 @@ function Hooks() { useCoverFlags(false); useDispatchPoller(); useDispatchLaunche
 
 /** `held`＝背景服務收到了，回應卡在路上，等 `release` 才到。 */
 type Answer = "created" | "failed" | "start_lost" | "timeout" | "held";
-const keysOf = (items: { kind: string; id: string }[]) => items.map((i) => `${i.kind}:${i.id}`).join();
+/** 哪幾張、哪一版，連順序。 */
+const keysOf = (items: { kind: string; run_id: string; id: string; fingerprint: string }[]) => JSON.stringify(items.map((i) => [i.kind, i.run_id, i.id, i.fingerprint]));
 interface Pending { id: string; attemptId: string; boot: string; hasBrief: boolean }
 
 let worlds = 0;
@@ -94,7 +95,7 @@ export async function openWorld({ isUp = true } = {}) {
   });
   vi.mocked(postLaunch).mockReset().mockImplementation(async (_port, boot, _lang, items) => {
     const [{ kind, id, attempt_id, brief, name }] = items;
-    if (book.allowed !== keysOf(items)) book.wrong.push("沒有按「確認開工」就送出了");
+    if (book.allowed !== keysOf(items)) book.wrong.push("沒有按「確認開工」就送出了，或送出的不是框上那幾張");
     book.allowed = null;
     if (kind !== "manual") {
       book.cards.push(...items.map((i) => `${i.kind}:${i.id}`));
