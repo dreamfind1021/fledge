@@ -9,9 +9,21 @@
 
 1. Open Settings → "Projects" and scroll to "Dispatcher project" at the bottom.
 2. Pick a project and press "Save". Only projects already in the sidebar can be picked, including ones Fledge found by scanning, so check the full path under the menu before saving. Once saved, "Dispatch" appears in the sidebar.
-3. Click "Dispatch" to open the panel, then press "New dispatcher". The card lists the project, the account, and the text Fledge adds at the start.
+3. Click "Dispatch" to open the panel, then press "New dispatcher". There are two boxes at the top, both optional; the card below lists the project, the account, and the text Fledge adds at the start.
+   - **Task name**: up to 12 characters; if it can't be used, you're told why right away. It only helps you recognize the tab; the dispatcher isn't told.
+   - **First message**: given to the dispatcher as soon as it opens, up to 8,000 characters, line breaks allowed. After you change it, "Start" becomes "Update"; press it and read the new full text on the card before you can start. If you change it back to the same text, you don't have to press it.
 4. Press "Start". A confirmation appears; press "Start work" there.
-5. The view stays on the panel, and the header normally says "The dispatcher is ready. Find it in the tabs above." The message goes away after about 10 seconds, and another message may replace it or the confirmation may cover it; if you don't see it, look for the tab above. Go to that tab and tell it what to do.
+5. The view stays on the panel, and the header normally says "The dispatcher is ready. Find it in the tabs above." The message goes away after about 10 seconds, and another message may replace it or the confirmation may cover it; if you don't see it, look for the tab above. If you didn't write a first message, go to that tab and tell it what to do.
+
+If you gave it a name, the tab shows "Dispatcher: name", and hovering over the tab shows its ID; the panel buttons, "In progress" and the confirmation for closing show the ID and the name on separate lines. You can't rename it once it's open. A dispatcher opened from the inbox takes the request's title as its name.
+
+### Both boxes keep their text after it opens
+
+Fledge doesn't clear these two boxes for you: the text stays whether or not the dispatcher opened, after a lost connection, after you switch languages, and after you close the panel. It's lost only when you change or delete it yourself, reload the window, quit Fledge, or Fledge ends unexpectedly.
+
+- If the first message is the same as the last time a dispatcher opened, a note says "You already used this first message the last time you started a dispatcher here." The confirmation says so too, but nothing stops you. "Clear first message" next to it clears only that box, and you can't get the text back.
+- While it's unclear whether a dispatcher you sent has opened, you can't change either box, but you can select and copy the text.
+- While the background service is restarting, when the feature is off, or when no dispatcher project is set, a first message you wrote is shown in the panel under "Your saved text". As long as that box has text, "Dispatch" stays in the sidebar.
 
 To turn the feature off, close the dispatcher and the work it started, go back to the same place, choose "Off" and press "Save". While a dispatcher or its work is still running, the setting can't be changed or cleared. After a refusal the menu goes back to the original project, so select again before pressing "Save". The exception is when it's still unclear whether an earlier save went through: the menu then shows what you picked that time, and updates once the current setting has been read.
 
@@ -29,8 +41,19 @@ Started work is listed under "In progress", where you can go to it, attach it, o
 - When you start several at once, each one is checked separately and **only some may start**, for example when the later ones exceed the limit. Check the result on each card; don't assume the whole batch succeeded or failed.
 - If a card's content changes, you are asked to read it again before you can approve it. While the confirmation is open, it closes when the panel receives an update and finds that the content changed. Panel updates may lag slightly; the background service checks the content once more when work starts.
 - A new tab has the same permissions as the Claude Code tabs you open yourself. Fledge adds no arguments that loosen permissions, pick a model, or change settings.
-- If the project hasn't been trusted in Claude Code yet, the new tab stops and asks whether to trust it. A program also stops when it needs you to approve a permission. This applies to dispatchers and work alike. **The panel doesn't tell you**; you have to go to the tab and look.
+- If the project hasn't been trusted in Claude Code yet, the new tab stops and asks whether to trust it. A program also stops when it needs you to approve a permission. This applies to dispatchers and work alike. The panel tries to tell you, as described under "When a tab is waiting for you" below; **no message doesn't mean it isn't stuck**.
 - Closing the dispatcher's tab ends that run, and proposals you haven't approved can't be started any more. Work that is already open isn't affected.
+
+### When a tab is waiting for you
+
+About every 2 seconds Fledge asks Claude Code itself and writes the result in that row under "In progress". It's what was seen most recently, and may be a few seconds behind.
+
+| What it says | What it means |
+|---|---|
+| "Waiting for your answer. Switch to this tab to check." | Claude Code says it has stopped to wait for you, for example to approve a permission |
+| "This tab's status isn't available yet. It may be asking you to trust the folder. Switch to it to check." | It has been open for 10 seconds or more and has never been on Claude Code's list. That's what happens while it asks about trust, but there may be another reason |
+| "Can't tell whether this tab is waiting for you. Switch to it to check." | Not asked yet, couldn't be asked, or the result is too old |
+| Nothing | Nothing to report. **It doesn't mean it isn't stuck** |
 
 ## Request file format
 
@@ -80,8 +103,8 @@ The program records the reason as a code; the panel shows a plain explanation.
 | `start_lost` | Contact was lost while starting, and it may have run | It can't be approved again. It may still be running, and in rare cases the program can't be stopped: look at the tabs above and at changes in the project, and submit it again only once you're sure the same work isn't running or already done, using a new ID if it came from a request file. The slot it takes up is freed only when Fledge or its background service restarts |
 | `title_invalid` | The title breaks the rules | Fix it using the table above |
 | `brief_empty` | There's no brief | Add one |
-| `brief_too_long` | The brief is over 8,000 characters | Shorten it, or put it in a file in the project and ask for that file to be read |
-| `brief_has_control` | The brief contains invisible characters | Remove them; text copied from web pages often has them |
+| `brief_too_long` | The brief (or first message) is over 8,000 characters | Shorten it, or put it in a file in the project and ask for that file to be read |
+| `brief_has_control` | The brief (or first message) contains invisible characters | Remove them; text copied from web pages often has them |
 | `project_unknown` | The project isn't in the sidebar | Add the project to Fledge first |
 | `project_missing` | The project's folder can't be found, or the request has no project or not a full path | Check that `project` is there, that it's a full path, and that the folder still exists |
 | `project_is_dispatcher` | This is the dispatcher's own project | Use another project |
@@ -114,12 +137,21 @@ The panel also can't tell who wrote a proposal: work tabs can write to the same 
 - The click right after the system folder picker or context menu closes, or after you drop something you dragged or cancel the drag, may also hit a button underneath. At most it opens a confirmation, but it may also tick or untick a box or mark a card as read. Check which items are selected before you approve. Whether opening and closing a system menu over the confirmation can hit "Start work" hasn't been verified.
 - If the window is too narrow or too short for the confirmation, you're asked to enlarge it or collapse the sidebar.
 - With the keyboard only, focus doesn't come back by itself after a checkbox or "I've read it" is paused; press Tab once more. While the Settings window is open, Tab can still reach the panel underneath, so check where the focus is before you press.
+- Both boxes keep their text after it opens, so if you forget to change them and start again, you get another dispatcher with the same first message and the same name. The confirmation reminds you, but doesn't show the first message itself.
+- The "already used" note compares exactly what you typed: changing `@` to `＠` counts as different, so there's no note, although what gets sent is the same.
+- Text your input method hasn't committed yet doesn't count: if you press a button, lose the connection or switch views while composing, those characters may be lost.
 - Not every invisible character can be caught, and a few legitimate ones are blocked, such as the flag of England emoji.
 
 ### After work starts
 
 - Your approval applies to the exact content shown on the card, not to the files in the project: later changes to those files aren't blocked. Fledge checks again that it's the same folder before starting, but a very short gap remains between that check and the program starting.
-- Fledge only knows that the program was opened, not whether it has started working.
+- Fledge only knows that the program was opened, not whether it has started working, or whether the dispatcher really read the first message.
+- When a tab shows a name you can't see its ID, so two dispatchers with the same name look the same, and a title from the inbox may be written to look like another dispatcher. To tell them apart, hover over the tab, or look at the panel or the confirmation for closing. Only the first four characters of the ID are shown, and in very rare cases they're the same.
+- A name that doesn't fit in the tab is cut off. With a short account name and the Chinese interface, 12 Chinese characters fit; with the English interface or a longer account name, fewer do. A very long account name is cut off too; the panel shows it in full.
+- In Claude Code's own list of conversations, a dispatcher is still called `dispatcher-` plus its ID, not the name you gave it.
+- The messages about waiting may be missed, and a tab that is working normally may be reported as having no status. If Claude Code changes the format of its list, you'll see "Can't tell whether this tab is waiting for you."
+- If the account's config folder has no `.claude.json` yet (an account that has never been used), Fledge doesn't ask and says it can't tell; once the file exists, it works as usual. If the config folder doesn't exist or can't be read when work starts, or is replaced by another one afterwards, that tab always says it can't tell.
+- While any dispatcher or work is running, whether or not the panel is open, Fledge runs `claude agents --json` about every 2 seconds for each account in use, and force-quits it if it takes longer than 2 seconds or hasn't finished when Fledge quits. Whether this query can rewrite an existing `.claude.json` in the account's config folder hasn't been fully verified, and what happens if it's force-quit while writing that file hasn't been tested.
 - When a start is refused, Fledge doesn't tell the dispatcher; you have to.
 - In rare cases a tab that was just opened doesn't appear by itself. Press "Attach" under "In progress".
 - The first time you go to a tab opened in the background, its layout may be redrawn.
