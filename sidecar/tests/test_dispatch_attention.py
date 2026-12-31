@@ -9,6 +9,7 @@ import threading
 import time
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -59,8 +60,15 @@ class Lab:
     def fill(self, path: Path) -> None:
         """已經用過的設定目錄，加上假程式要看的檔。"""
         (path / "code").write_text("0")
-        (path / ".claude.json").write_text("{}")
+        self.settings(path)
         self.reply([], path)
+
+    def settings(self, folder: Path | None = None, text: str = "{}", *, is_known: bool = True) -> None:
+        """寫設定檔。`is_known`＝當成上一輪就看過這個樣子了，這一輪可以直接查。"""
+        path = folder or self.config
+        (path / ".claude.json").write_text(text)
+        if is_known and hasattr(attention, "_settings_stamp"):
+            attention._watcher._stamps[folder_identity(str(path))] = attention._settings_stamp(str(path))
 
     def reply(self, rows, folder: Path | None = None) -> None:
         """`rows` 是 [(pid, status)]，或原封不動的文字。"""
@@ -162,6 +170,8 @@ def test_two_rows_with_the_same_pid_are_not_a_match(lab):
     pytest.param(lambda lab: lab.reply("[1]"), id="not-objects"),
     pytest.param(lambda lab: lab.reply('[{"process": 101, "status": "idle", "kind": "interactive"}]'), id="no-pid"),
     pytest.param(lambda lab: lab.reply('[{"pid": true, "kind": "interactive"}]'), id="bool-pid"),
+    pytest.param(lambda lab: lab.reply('[{"pid": 0, "status": "idle", "kind": "interactive"}]'), id="zero-pid"),
+    pytest.param(lambda lab: lab.reply('[{"pid": -101, "status": "idle", "kind": "interactive"}]'), id="negative-pid"),
     pytest.param(lambda lab: lab.monkeypatch.setattr(attention, "find_command", lambda: None), id="no-claude"),
     pytest.param(lambda lab: lab.monkeypatch.setattr(attention, "find_command", lambda: ["/nowhere/claude"]), id="cannot-run"),
 ])
@@ -194,7 +204,74 @@ def test_folder_never_used_by_claude_is_not_asked(lab, what):
     elif what == "broken-link":
         settings.unlink()
     settings.write_text("{}")
+    assert lab.ask(target) == ["unknown"]                    # 剛出現：可能還在寫，先看一輪
+    assert len(lab.calls()) == 1
     assert lab.ask(target) == ["waiting"]
+
+
+def test_empty_settings_are_not_asked(lab):
+    """查詢會把空的設定檔換成一份新的。"""
+    lab.reply([(101, "waiting")])
+    target = lab.target()
+    assert lab.ask(target) == ["waiting"]
+    lab.settings(text="")
+    assert [lab.ask(target) for _ in range(3)] == [["unknown"]] * 3
+    assert len(lab.calls()) == 1
+    lab.settings(is_known=False)
+    assert [lab.ask(target) for _ in range(2)] == [["unknown"], ["waiting"]]
+
+
+@pytest.mark.parametrize("change", [
+    pytest.param(lambda lab, n: lab.settings(text="{}" + " " * n, is_known=False), id="size"),
+    pytest.param(lambda lab, n: os.utime(lab.config / ".claude.json", ns=(n, n)), id="mtime"),
+    pytest.param(lambda lab, n: _replace_same(lab.config / ".claude.json"), id="inode"),
+])
+def test_settings_that_keep_changing_are_not_asked_and_the_old_answer_only_gets_older(lab, change):
+    """可能有人正在寫：這一輪不查，連續兩輪一樣才查。舊的答案留著，但不能被說成剛看到的。"""
+    lab.reply([(101, "waiting")])
+    target = lab.target()
+    assert lab.ask(target) == ["waiting"]
+    lab.reply([(101, "idle")])
+    for n in range(1, 4):
+        change(lab, n)
+        assert lab.ask(target) == ["waiting"]
+        assert attention.read("s1")[1] == 2000 * n           # 從真的看到的那一次算起，一直變舊
+    assert len(lab.calls()) == 1
+    assert lab.ask(target) == ["none"] and attention.read("s1")[1] == 0
+
+
+def _replace_same(path: Path) -> None:
+    """換成大小與時間都一樣的另一個檔案。"""
+    old, new = path.stat(), path.with_name("new")
+    new.write_bytes(path.read_bytes())
+    os.utime(new, ns=(old.st_mtime_ns, old.st_mtime_ns))
+    new.replace(path)
+
+
+def test_a_replaced_folder_loses_its_answer_even_when_nothing_is_asked(lab):
+    """設定檔剛變過而沒查的那一輪，換掉的目錄還是不能留著舊答案。"""
+    first, second, link = _swapped(lab)
+    direct, linked = lab.target("direct", 101, first), lab.target("linked", 101, link)
+    assert lab.ask(direct, linked) == ["none", "none"]
+    _point(link, second)
+    lab.settings(first, text="{ }", is_known=False)
+    assert lab.ask(direct, linked) == ["none", "unknown"]
+    assert len(lab.calls()) == 1
+
+
+def test_settings_are_looked_at_after_the_command_is_found(lab, monkeypatch):
+    """找指令可能很慢。先看設定檔再去找的話，等真的查的時候，檔案可能早就不在了。"""
+    lab.reply([(101, "waiting")])
+    real = attention.find_command
+    monkeypatch.setattr(attention, "find_command", lambda: ((lab.config / ".claude.json").unlink(), real())[1])
+    assert lab.ask(lab.target()) == ["unknown"] and lab.calls() == []
+
+
+def test_folder_is_looked_at_after_the_command_is_found(lab, monkeypatch):
+    _first, second, link = _swapped(lab)
+    target, real = lab.target(folder=link), attention.find_command
+    monkeypatch.setattr(attention, "find_command", lambda: (_point(link, second), real())[1])
+    assert lab.ask(target) == ["unknown"] and lab.calls() == []
 
 
 def test_settings_kept_elsewhere_through_a_link_count(lab):
@@ -221,6 +298,59 @@ def test_timeout_replaces_the_old_answer_and_kills_the_whole_group(lab, monkeypa
     assert child.read_text().strip(), "假程式還沒走到開子程序那一步，這次不算"
     _assert_gone(int(lab.calls()[-1][0]), int(child.read_text()))
     assert not attention._watcher._processes
+
+
+class Clock:
+    """查詢用的單調時鐘，只有自己撥才會走。"""
+
+    def __init__(self, monkeypatch) -> None:
+        self.now = 1_000.0
+        monkeypatch.setattr(attention, "time", SimpleNamespace(monotonic=lambda: self.now))
+
+    def spend(self, seconds: float, result=None):
+        self.now += seconds
+        return result
+
+
+@pytest.fixture
+def clock(lab, monkeypatch):
+    monkeypatch.setattr(attention, "QUERY_LIMIT_SECONDS", 2.0)
+    return Clock(monkeypatch)
+
+
+@pytest.mark.parametrize("where", ["thread", "command", "folder", "settings"])
+def test_time_spent_before_asking_counts(lab, clock, monkeypatch, where):
+    """開執行緒、找指令、看目錄與設定檔都算在兩秒裡：用完了就不建立程序。"""
+    lab.reply([(101, "waiting")])
+    target, opened, real_open = lab.target(), [], attention.subprocess.Popen
+    owner, name = {"thread": (threading.Thread, "start"), "command": (attention, "find_command"),
+                   "folder": (attention, "identity_of"), "settings": (attention, "_settings_stamp")}[where]
+    real = getattr(owner, name)
+    monkeypatch.setattr(owner, name, lambda *args: (clock.spend(2.0), real(*args))[1])
+    monkeypatch.setattr(attention.subprocess, "Popen", lambda *a, **k: (opened.append(a), real_open(*a, **k))[1])
+    assert lab.ask(target) == ["unknown"] and opened == []
+
+
+def test_waiting_for_the_answer_only_gets_what_is_left(lab, clock, monkeypatch):
+    real, limits = attention.find_command, []
+    monkeypatch.setattr(attention, "find_command", lambda: clock.spend(1.5, real()))
+    wait = attention.subprocess.Popen.communicate
+    monkeypatch.setattr(attention.subprocess.Popen, "communicate",
+                        lambda self, timeout=None: (limits.append(timeout), wait(self, timeout=20))[1])
+    lab.ask(lab.target())
+    assert limits == [0.5]
+
+
+def test_an_answer_that_is_too_late_is_dropped(lab, clock, monkeypatch):
+    """拿到答案之後、寫回之前拖過期限。"""
+    lab.reply([(101, "waiting")])
+    target = lab.target()
+    assert lab.ask(target) == ["waiting"]
+    real, count = attention.identity_of, len(lab.calls())
+    monkeypatch.setattr(attention, "identity_of",
+                        lambda path: clock.spend(2.0 if len(lab.calls()) > count else 0, real(path)))
+    assert lab.ask(target) == ["unknown"]
+    assert len(lab.calls()) == count + 1
 
 
 def _assert_gone(*pids: int) -> None:
@@ -458,6 +588,31 @@ def test_shutdown_ends_the_running_query_at_once(lab):
     assert not attention._watcher._running                   # 連執行緒都不開
 
 
+@pytest.mark.parametrize("where", ["find_command", "identity_of", "_settings_stamp"], ids=["command", "folder", "settings"])
+def test_nothing_is_started_once_shutdown_has_returned(lab, monkeypatch, where):
+    """關閉時還卡在建立程序之前的步驟：之後就算走得下去，也不能再開程序。"""
+    real, reached, go, opened = getattr(attention, where), threading.Event(), threading.Event(), []
+
+    def slow(*args):
+        reached.set()
+        go.wait(5)
+        return real(*args)
+    target = lab.target()
+    monkeypatch.setattr(attention, where, slow)
+
+    def refuse(*args, **_kwargs):
+        opened.append(args)
+        raise OSError("不該走到這裡")
+    monkeypatch.setattr(attention.subprocess, "Popen", refuse)
+    attention.watch([target])
+    assert reached.wait(5)
+    attention.shutdown()
+    assert attention._watcher._running                       # 還卡著，shutdown 沒有等它
+    go.set()
+    lab.settle()
+    assert opened == []
+
+
 def test_query_that_was_just_starting_is_ended_too(lab, monkeypatch):
     """關閉時它還不在清單裡：開出來之後要自己結束。"""
     lab.hold()
@@ -600,6 +755,20 @@ def test_folder_replaced_after_launch_stays_unknown(desk):
     assert [desk.seen(run["run_id"])["value"] for _ in range(2)] == ["unknown"] * 2
 
 
+def test_folder_replaced_while_launching_stays_unknown(desk, monkeypatch):
+    """身分取了之後、程序建立之前被換掉：認的是取的那時候的，不拿換過的補上。"""
+    def swap_then_open(session_id):
+        desk.home.rename(desk.tmp / "moved")
+        shutil.copytree(desk.tmp / "moved", desk.home)
+        desk.lab.settings(desk.home)                         # 不是因為設定檔剛出現才不查
+        return desk.fake(session_id)
+    monkeypatch.setattr(dispatch_routes.launcher, "spawn", lambda _s, sid, gate: gate(lambda: swap_then_open(sid)))
+    run = desk.launch_from_panel()
+    desk.lab.reply([(desk.fakes[run["session_id"]].pid, "waiting")], desk.home)
+    assert [desk.seen(run["run_id"])["value"] for _ in range(3)] == ["unknown"] * 3
+    assert desk.lab.calls() == []
+
+
 def test_ended_dispatcher_is_forgotten_though_its_run_is_kept(desk):
     run = desk.launch_from_panel()
     desk.seen(run["run_id"])
@@ -623,4 +792,3 @@ def test_worker_has_its_own_answer(desk):
     desk.lab.reply([(desk.fakes[run["session_id"]].pid, "busy"), (desk.fakes[result["session_id"]].pid, "waiting")], desk.home)
     assert desk.seen(run["run_id"])["value"] == "none"
     assert [w["attention"]["value"] for w in desk.run(run["run_id"])["workers"]] == ["waiting"]
-

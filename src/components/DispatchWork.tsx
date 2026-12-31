@@ -12,6 +12,12 @@ const CLOSING_TEXT = {
   sending: "closing", closed: "closing", unknown: "checking", unsure: "unsure", failed: "failed",
 } as const satisfies Record<Closing["phase"], string>;
 
+const ATTENTION_VALUES: readonly unknown[] = ["waiting", "not_listed", "unknown", "none"] satisfies AttentionView["value"][];
+
+/** 看得懂的觀測。看不懂的只當成不知道，不為了一句提示丟掉整份狀態。 */
+const isUsableAttention = (view: AttentionView | null | undefined): view is AttentionView & { age_ms: number } =>
+  ATTENTION_VALUES.includes(view?.value) && Number.isFinite(view!.age_ms) && view!.age_ms! >= 0;
+
 /** 觀測超過這麼久就不算數。和「內容超過 6 秒不能操作」是兩回事。 */
 const ATTENTION_MAX_AGE_MS = 10_000;
 
@@ -20,8 +26,7 @@ const ATTENTION_MAX_AGE_MS = 10_000;
 export function attentionOf(view: AttentionView | undefined, sent: Sent | null): AttentionView["value"] {
   const { link, failures } = useDispatchStore.getState();
   if (sent === null || sent.link !== link || failures >= READ_FAILED_AFTER) return "unknown";
-  if (view === undefined || view.age_ms === null || !(view.age_ms + elapsed(sent) <= ATTENTION_MAX_AGE_MS)) return "unknown";
-  return view.value;
+  return isUsableAttention(view) && view.age_ms + elapsed(sent) <= ATTENTION_MAX_AGE_MS ? view.value : "unknown";
 }
 
 /** 要說的那一句；沒有就是 null。 */

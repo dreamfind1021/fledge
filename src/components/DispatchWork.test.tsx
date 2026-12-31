@@ -442,8 +442,12 @@ describe("分頁停著等你", () => {
     expect(said()).toEqual(["none", "waiting"]);
   });
 
-  it.each([["沒給", undefined], ["還沒有結果", { value: "none" as const, age_ms: null }]])("%s：說不知道，面板照常", async (_what, attention) => {
-    await open(state({ dispatcher: { ...run().dispatcher, attention }, workers: [{ ...worker(), attention }] }));
+  it.each<[string, unknown]>([
+    ["沒給", undefined], ["還沒有結果", { value: "none", age_ms: null }], ["是空的", null], ["不是物件", "waiting"], ["沒看過的值", { value: "sleeping", age_ms: 0 }],
+    ["值不是字", { value: ["waiting"], age_ms: 0 }], ["物件本來就有的名字", { value: "toString", age_ms: 0 }],
+    ["時間是負的", { value: "waiting", age_ms: -1 }], ["時間不是數字", { value: "waiting", age_ms: "0" }], ["時間不是有限的", { value: "waiting", age_ms: Infinity }], ["沒有時間", { value: "waiting" }],
+  ])("%s：說不知道，面板照常", async (_what, attention) => {
+    await open(state({ dispatcher: { ...run().dispatcher, attention } as never, workers: [{ ...worker(), attention } as never] }));
     expect(said()).toEqual(["unknown", "unknown"]);
   });
 

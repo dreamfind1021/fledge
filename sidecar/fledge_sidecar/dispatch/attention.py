@@ -11,8 +11,12 @@
 資料夾，那裡的清單說的不是這個分頁；所以查詢前與寫回前各比一次，對不上就不採用。建立時沒取到的一直是
 `unknown`，不拿後來看到的補上。
 
-**設定目錄裡還沒有 `.claude.json` 就不查**：查詢自己會建一份，而剛開的 claude 可能正在建同一個檔。看過之後到查詢
-真的執行之間仍有空檔，檔案剛好在那時被刪掉的話，擋不住。
+**設定目錄裡的 `.claude.json` 還沒有、是空的、或剛變過，就不查**：查詢自己會建一份、會把空的換成新的，而剛開的
+claude 可能正在寫同一個檔。連續兩輪看到的一樣才查；這降低碰到半份檔案的機會，不能證明已經寫完。看過之後到查詢
+真的執行之間仍有空檔，檔案剛好在那時被刪掉或換掉的話，擋不住。
+
+**兩秒是從安排查詢算起的**，看目錄、找指令、執行、解析都在內：用完了就不開始下一步，拿到的答案也不要。但是卡在
+檔案系統裡的那一步沒辦法中斷，要等它自己回來；那段時間同一個目錄不會再查，讀狀態的人不受影響。
 
 `_lock` 只在讀寫記憶體的那一下握著，查身分、執行指令時都不握，讀狀態的人不會等查詢。
 """
@@ -23,6 +27,7 @@ import json
 import logging
 import os
 import signal
+import stat
 import subprocess
 import threading
 import time
@@ -41,9 +46,10 @@ logger = logging.getLogger(__name__)
 
 Value = Literal["waiting", "not_listed", "unknown", "none"]
 Identity = tuple[int, int]
+Stamp = tuple[int, int, int, int]
 
 QUERY_INTERVAL_SECONDS = 2.0     # 同一個設定目錄，兩次查詢的開始至少隔這麼久
-QUERY_LIMIT_SECONDS = 2.0
+QUERY_LIMIT_SECONDS = 2.0        # 從安排查詢到答案可以用
 STARTUP_SECONDS = 10.0           # 程序開了這麼久還沒出現在清單上，才說查不到
 _SHUTDOWN_SECONDS = 0.3          # 關閉時等查詢收尾的上限；其他分頁還等著清理
 
@@ -78,6 +84,17 @@ def identity_of(config_dir: str | None) -> Identity | None:
     return None if config_dir is None else folder_identity(config_dir)
 
 
+def _settings_stamp(config_dir: str) -> Stamp | None:
+    """設定檔現在的樣子，不讀內容。沒有、不是檔案、是空的都回 None。"""
+    try:
+        found = os.stat(os.path.join(config_dir, ".claude.json"))
+    except OSError:
+        return None
+    if not stat.S_ISREG(found.st_mode) or found.st_size == 0:
+        return None
+    return found.st_dev, found.st_ino, found.st_size, found.st_mtime_ns
+
+
 def find_command() -> list[str] | None:
     """查詢用的指令。測試會換掉它，不得真的執行 claude。"""
     claude = sessions._resolve_command("claude")
@@ -89,6 +106,10 @@ def _since(start: Moment, end: Moment) -> float:
     return max(end.wall - start.wall, end.mono - start.mono)
 
 
+def _left(deadline: float) -> float:
+    return deadline - time.monotonic()
+
+
 def _by_pid(output: bytes) -> dict[int, list[Any]]:
     """清單上每個程序編號的 `status`。形狀不對就拋 ValueError。"""
     rows = json.loads(output)
@@ -97,7 +118,7 @@ def _by_pid(output: bytes) -> dict[int, list[Any]]:
     found: dict[int, list[Any]] = {}
     for row in rows:
         pid = row.get("pid")
-        if type(pid) is int:
+        if type(pid) is int and pid > 0:
             found.setdefault(pid, []).append(row.get("status"))
         elif row.get("kind") != "background":     # 只有背景的可以沒有程序。其他的沒有編號，就不能說誰不在清單上
             raise ValueError("session without pid")
@@ -114,13 +135,14 @@ class _Watcher:
         self._seen: dict[str, _Seen] = {}                       # 只留活著的 session
         self._started: dict[Identity, Moment] = {}              # 每個目錄最近一次查詢的開始
         self._running: dict[Identity, threading.Thread] = {}
+        self._stamps: dict[Identity, Stamp | None] = {}         # 每個目錄的設定檔，上一輪看到的樣子
         self._processes: set[subprocess.Popen[bytes]] = set()
 
     # ---- 給組狀態的路徑用 ----
 
     def watch(self, targets: Sequence[Target]) -> None:
         """`targets` 是現在活著的全部。該查的在背景查，不等結果。呼叫時不得握著登記表的鎖。"""
-        now = moment()
+        now, deadline = moment(), time.monotonic() + QUERY_LIMIT_SECONDS
         groups: dict[Identity, list[Target]] = {}
         for target in targets:
             if target.identity is not None:
@@ -134,7 +156,7 @@ class _Watcher:
             for identity, members in groups.items():
                 if identity in self._running or identity in self._started:
                     continue
-                thread = threading.Thread(target=self._query, args=(identity, members, now),
+                thread = threading.Thread(target=self._query, args=(identity, members, now, deadline),
                                           name="dispatch-attention", daemon=True)
                 self._started[identity] = now
                 self._running[identity] = thread
@@ -170,17 +192,31 @@ class _Watcher:
 
     # ---- 背景的一次查詢 ----
 
-    def _query(self, identity: Identity, members: list[Target], asked_at: Moment) -> None:
+    def _query(self, identity: Identity, members: list[Target], asked_at: Moment, deadline: float) -> None:
         """答案只給開始時的那些 session，而且程序編號以那時的為準：之後同一個編號可能是別的程式。"""
         values: dict[str, tuple[Value, bool]] = {}
         try:
+            # 找指令可能很慢，所以排在最前面：看過目錄與設定檔之後，要緊接著建立程序
+            command = find_command()
+            if command is None:
+                raise FileNotFoundError("claude")
             current = [t for t in members if identity_of(t.config_dir) == identity]
-            if current and os.path.isfile(os.path.join(current[0].config_dir, ".claude.json")):
-                listed = self._ask(current[0].config_dir)
+            stamp = _settings_stamp(current[0].config_dir) if current else None
+            with self._lock:
+                is_steady = self._stamps.get(identity) == stamp
+                self._stamps[identity] = stamp
+            if stamp is not None and not is_steady:
+                # 不是查不到，是這一輪先不查：舊的答案留著，觀測時刻不動，太久沒有新的前端自己會說看不出來
+                kept = {t.session_id for t in current}
+                members = [t for t in members if t.session_id not in kept]
+            elif stamp is not None:
+                listed = self._ask(command, current[0].config_dir, deadline)
                 # 問的那個目錄中途換掉的話，整份清單都不算
                 if identity_of(current[0].config_dir) == identity:
                     values = {t.session_id: self._judge(t, listed, asked_at) for t in current
                               if identity_of(t.config_dir) == identity}
+                if _left(deadline) <= 0:
+                    values = {}
         except Exception as e:       # 只記類別：訊息裡會有路徑
             logger.debug("調度查不到分頁的狀態：%s", type(e).__name__)
         finally:
@@ -213,11 +249,12 @@ class _Watcher:
             return "unknown", False
         return "none" if _since(target.created_at, asked_at) < STARTUP_SECONDS else "not_listed", False
 
-    def _ask(self, config_dir: str) -> dict[int, list[Any]]:
+    def _ask(self, command: list[str], config_dir: str, deadline: float) -> dict[int, list[Any]]:
         """問一次。逾時、結束碼不是 0、形狀不對都拋錯；返回或拋錯時程序都已經回收。"""
-        command = find_command()
-        if command is None:
-            raise FileNotFoundError("claude")
+        with self._lock:                          # 前面的步驟可能卡了很久，那段時間裡可能已經關閉完了
+            is_shut_down = self._is_shut_down
+        if is_shut_down or _left(deadline) <= 0:
+            raise InterruptedError("too late to start")
         process = subprocess.Popen(
             command, cwd="/", env=child_env({"CLAUDE_CONFIG_DIR": config_dir}), start_new_session=True,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -227,7 +264,7 @@ class _Watcher:
                 is_shut_down = self._is_shut_down
             if is_shut_down:                      # 開出來的途中開始關閉：那邊的清單裡沒有它
                 raise InterruptedError("shutting down")
-            output, _ = process.communicate(timeout=QUERY_LIMIT_SECONDS)
+            output, _ = process.communicate(timeout=max(0.0, _left(deadline)))
         finally:
             _kill(process)                        # 已經回收的不會送
             process.stdout.close()
