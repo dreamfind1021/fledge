@@ -50,7 +50,7 @@ const stateOf = (boot: string, askId: number) => ({
   inbox: { status: "absent", truncated: false, skipped: 0, items: [] },
   runs: [{
     run_id: `r-${boot}`, active: true, ended_reason: null,
-    dispatcher: { session_id: "s", alive: true, project_path: "/p", account: "w" },
+    dispatcher: { session_id: "s", alive: true, title: "", project_path: "/p", account: "w" },
     proposals: { status: "ok", truncated: false, skipped: 0, items: [] }, workers: [],
   }],
 });

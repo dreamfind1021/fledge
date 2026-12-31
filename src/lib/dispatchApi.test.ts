@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 import {
   DispatchError, REQUEST_TIMEOUT_MS, closeDispatchWorker, endDispatchRun, fetchDispatchState, fetchManualDraft,
-  postLaunch, putDispatcherProject, redrawSession, resizeDispatchSession, settleAttempt,
+  checkName, postLaunch, putDispatcherProject, redrawSession, resizeDispatchSession, settleAttempt,
 } from "./dispatchApi";
 import { closeSession, resizeSession, setAuthToken } from "./sidecar";
 import realStates from "./__fixtures__/dispatch-states.json";   // sidecar 的測試產生的，不是手寫的
@@ -27,7 +27,7 @@ const item = { kind: "proposal", run_id: "r1", id: "p1", title: "t", mtime: null
   maybe_processed: false, fingerprint: "f", snapshot, result: null };
 const draft = { boot_id: "b1", item: { ...item, kind: "manual" } };
 const folder = { status: "ok", items: [item] };
-const run = { run_id: "r1", active: true, dispatcher: { session_id: "s1", alive: true }, workers: [], proposals: folder };
+const run = { run_id: "r1", active: true, dispatcher: { session_id: "s1", alive: true, title: "" }, workers: [], proposals: folder };
 const state = { boot_id: "b1", enabled: false, config_readable: true, limits: { per_run: 3 }, runs: [run],
   inbox: { status: "absent", items: [] } };
 /** 同一個壞掉的資料夾，放在收件匣與提案各一次。 */
@@ -52,8 +52,12 @@ describe("端點的請求形狀", () => {
       "GET", "/api/dispatch/state?lang=zh-TW", undefined],
     ["end", () => endDispatchRun(1234, "r1", "b1"), { boot_id: "b1", run_id: "r1", ended: true },
       "POST", "/api/dispatch/runs/r1/end", { boot_id: "b1" }],
-    ["manual", () => fetchManualDraft(1234, "en"), draft,
-      "GET", "/api/dispatch/manual-draft?lang=en", undefined],
+    ["manual", () => fetchManualDraft(1234, "en", "看 @x\n"), draft,
+      "POST", "/api/dispatch/manual-draft", { lang: "en", brief: "看 @x\n" }],
+    ["manual，換第一句話", () => fetchManualDraft(1234, "en", "", "m1"), draft,
+      "POST", "/api/dispatch/manual-draft", { lang: "en", brief: "", id: "m1" }],
+    ["name-check", () => checkName(1234, " 名字 "), { name: "", problem: "too_long", max: 12 },
+      "POST", "/api/dispatch/name-check", { name: " 名字 " }],
     ["launch", () => postLaunch(1234, "b1", "en", [{ kind: "inbox", run_id: "r1", id: "p1", fingerprint: "f", attempt_id: "a" }]),
       { boot_id: "b1", results: [] }, "POST", "/api/dispatch/launch",
       { boot_id: "b1", lang: "en", items: [{ kind: "inbox", run_id: "r1", id: "p1", fingerprint: "f", attempt_id: "a" }] }],
@@ -117,9 +121,10 @@ describe("失敗一律拋 DispatchError", () => {
     ["run 是 null", { ...state, runs: [run, null] }],
     ["run 沒有 run_id", { ...state, runs: [{ ...run, run_id: undefined }] }],
     ["run 沒有 dispatcher", { ...state, runs: [run, { ...run, dispatcher: undefined }] }],
-    ["dispatcher 沒有 alive", { ...state, runs: [{ ...run, dispatcher: { session_id: "s1" } }] }],
-    ["dispatcher 沒有 session_id", { ...state, runs: [{ ...run, dispatcher: { alive: true } }] }],
-    ["dispatcher 的 session_id 是空的", { ...state, runs: [{ ...run, dispatcher: { alive: true, session_id: "" } }] }],
+    ["dispatcher 沒有 alive", { ...state, runs: [{ ...run, dispatcher: { session_id: "s1", title: "" } }] }],
+    ["dispatcher 沒有 session_id", { ...state, runs: [{ ...run, dispatcher: { alive: true, title: "" } }] }],
+    ["dispatcher 的 session_id 是空的", { ...state, runs: [{ ...run, dispatcher: { alive: true, session_id: "", title: "" } }] }],
+    ["dispatcher 沒有 title", { ...state, runs: [{ ...run, dispatcher: { alive: true, session_id: "s1" } }] }],
     ["有一個工作是 null", { ...state, runs: [{ ...run, workers: [null] }] }],
     ["有一個工作沒有 session_id", { ...state, runs: [{ ...run, workers: [{ session_id: "s2" }, { ws: "w1" }] }] }],
     ["run 沒有 workers", { ...state, runs: [{ ...run, workers: undefined }] }],
@@ -173,17 +178,24 @@ describe("失敗一律拋 DispatchError", () => {
     }
     const { kind } = broken as { kind?: string };
     stubFetch(200, { boot_id: "b1", item: { ...broken, kind: kind === "proposal" ? "manual" : kind } });
-    expect(await fetchManualDraft(1234, "en").catch((e) => e)).toBeInstanceOf(DispatchError);
+    expect(await fetchManualDraft(1234, "en", "").catch((e) => e)).toBeInstanceOf(DispatchError);
   });
 
   it("草稿：不是手動的、沒有啟動編號的不採用；被擋下的（沒有快照）照收", async () => {
     for (const whole of [{ boot_id: "b1", item }, { item: draft.item }, null, { boot_id: "b1" }]) {
       stubFetch(200, whole);
-      expect(await fetchManualDraft(1234, "en").catch((e) => e)).toBeInstanceOf(DispatchError);
+      expect(await fetchManualDraft(1234, "en", "").catch((e) => e)).toBeInstanceOf(DispatchError);
     }
     const blocked = { boot_id: "b1", item: { ...draft.item, blocked: "config_unreadable", snapshot: null } };
     stubFetch(200, blocked);
-    expect(await fetchManualDraft(1234, "en")).toEqual(blocked);
+    expect(await fetchManualDraft(1234, "en", "")).toEqual(blocked);
+  });
+
+  it.each([
+    ["沒有 name", { problem: null, max: 12 }], ["沒有 problem", { name: "", max: 12 }], ["沒有 max", { name: "", problem: null }], ["不是物件", null],
+  ])("名字檢查的回應%s：當成問不到，不能算合格", async (_name, body) => {
+    stubFetch(200, body);
+    expect(await checkName(1234, "x").catch((e) => e)).toBeInstanceOf(DispatchError);
   });
 
   it("sidecar 真的會回的每一種狀態都收得下", async () => {

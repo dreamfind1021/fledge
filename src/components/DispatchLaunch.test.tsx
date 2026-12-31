@@ -37,7 +37,7 @@ const draftItem = (over: Partial<LaunchItem> = {}) =>
 const folder = (items: LaunchItem[]) => ({ status: "ok" as const, truncated: false, skipped: 0, items });
 const run = (items: LaunchItem[], over: Partial<RunView> = {}): RunView => ({
   run_id: "r1", active: true, ended_reason: null,
-  dispatcher: { session_id: "d-r1", alive: true, project_path: "/p/hub", account: "work" },
+  dispatcher: { session_id: "d-r1", alive: true, title: "", project_path: "/p/hub", account: "work" },
   proposals: folder(items), workers: [], ...over,
 });
 const state = (over: Partial<DispatchState> = {}): DispatchState => ({
@@ -61,7 +61,7 @@ let onDraft: () => Response | Promise<Response>;
 let onLaunch: (() => Response | Promise<Response>) | null;
 let onSettle: () => Response;
 let launched: LaunchRequestItem[][];
-let drafts: string[];
+let drafts: { method?: string; body: unknown }[];
 
 const wait = (ms = 0) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
 const show = async (next: DispatchState) => { current = next; await wait(2000); };
@@ -106,7 +106,7 @@ beforeEach(async () => {
   drafts = [];
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
     if (url.includes("/api/dispatch/state")) return onState ? onState() : reply(200, current);
-    if (url.includes("/manual-draft")) { drafts.push(url); return onDraft(); }
+    if (url.includes("/manual-draft")) { drafts.push({ method: init?.method, body: JSON.parse(String(init?.body)) }); return onDraft(); }
     if (url.endsWith("/api/dispatch/launch")) {
       const { items } = JSON.parse(String(init!.body)) as { items: LaunchRequestItem[] };
       launched.push(items);

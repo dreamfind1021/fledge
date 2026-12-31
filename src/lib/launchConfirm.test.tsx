@@ -30,7 +30,7 @@ const folder = (items: LaunchItem[]) => ({ status: "ok" as const, truncated: fal
 const state = (items: LaunchItem[], letters: LaunchItem[] = [], over: Partial<DispatchState> = {}): DispatchState => ({
   enabled: true, boot_id: "b1", config_readable: true, limits: { per_run: 3, total: 6 }, total_active: 0, inbox: folder(letters),
   runs: [{ run_id: "r1", active: true, ended_reason: null, proposals: folder(items), workers: [],
-    dispatcher: { session_id: "d", alive: true, project_path: "/p/hub", account: "work" } }], ...over,
+    dispatcher: { session_id: "d", alive: true, title: "", project_path: "/p/hub", account: "work" } }], ...over,
 });
 
 let layout: LaunchLayout;

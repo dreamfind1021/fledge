@@ -17,7 +17,7 @@ const HOURS = 3_600_000;
 
 const run = (runId: string) => ({
   run_id: runId, active: true, ended_reason: null,
-  dispatcher: { session_id: `d-${runId}`, alive: true, project_path: "/p", account: "w" },
+  dispatcher: { session_id: `d-${runId}`, alive: true, title: "", project_path: "/p", account: "w" },
   proposals: { status: "ok" as const, truncated: false, skipped: 0, items: [] },
   workers: [],
 });

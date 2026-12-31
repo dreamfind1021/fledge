@@ -21,7 +21,7 @@ from fledge_sidecar.dispatch.compose import (
 )
 from fledge_sidecar.dispatch.files import FileStamp, RawFile
 from fledge_sidecar.dispatch.registry import RegistryView, RequestKey, RequestKind, RunRecord, registry
-from fledge_sidecar.dispatch.schema import Request, has_banned, parse_request
+from fledge_sidecar.dispatch.schema import Request, check_brief, has_banned, parse_request
 from fledge_sidecar.paths import dir_identity, probe_dir
 from fledge_sidecar.project_scanner import scan_all
 
@@ -327,7 +327,7 @@ class _Reading:
     def run(self, run: RunRecord) -> dict[str, Any]:
         return {
             "run_id": run.run_id, "active": run.active, "ended_reason": run.ended_reason,
-            "dispatcher": {"session_id": run.session_id, "alive": run.alive,
+            "dispatcher": {"session_id": run.session_id, "alive": run.alive, "title": run.title,
                            "project_path": run.snapshot.project_path, "account": run.snapshot.account},
             "proposals": self.folder("proposal", run.run_id),
             "workers": [{"ws": worker.ws, "session_id": worker.session_id, "title": worker.title,
@@ -365,24 +365,30 @@ def build_state(lang: Lang) -> dict[str, Any]:
     }
 
 
-def _manual_request(request_id: str) -> Request:
-    return Request(request_id, "", "", "", None)
+def _manual_request(request_id: str, brief: str) -> Request:
+    """名字不放進來：它只給人看，不是同意的內容，也不能進到 claude 收得到的任何地方。"""
+    text, problem = check_brief(brief)
+    return Request(request_id, "", "", text, problem)
 
 
-def manual_draft(lang: Lang) -> dict[str, Any]:
-    """使用者自己要開的總調度，還沒同意的那一張卡片。每次都是新的一份。"""
+def manual_draft(lang: Lang, brief: str, request_id: str | None) -> dict[str, Any]:
+    """使用者自己要開的總調度，還沒同意的那一張卡片。只算出內容，不記住。
+
+    帶著原本的編號＝同一張換了第一句話，總調度的編號才不會每改一次就換；沒帶就是新的一張。"""
     reading = _Reading(lang, _read_config()[0], registry.view())
-    request = _manual_request(files.new_id())
+    request = _manual_request(request_id or files.new_id(), brief)
     return reading._card(reading.judge(("manual", "", request.id), request, None))
 
 
-def load_launch(kind: RequestKind, run_id: str, request_id: str, lang: Lang) -> LoadedLaunch | None:
+def load_launch(kind: RequestKind, run_id: str, request_id: str, lang: Lang, *,
+                brief: str = "") -> LoadedLaunch | None:
     """重新讀檔、讀設定、掃專案，算出現在會開的內容。None＝請求不存在。
 
-    `run_id` 只有提案用得到；inbox 與 manual 的編號以登記表配的為準。"""
+    `run_id` 只有提案用得到；inbox 與 manual 的編號以登記表配的為準。
+    `brief` 只有 manual 用得到：它沒有檔案，內容由畫面送回來。"""
     if kind == "manual":
         key: RequestKey = (kind, "", request_id)
-        request, stamp = _manual_request(request_id), None
+        request, stamp = _manual_request(request_id, brief), None
     else:
         raw = files.read_request("inbox" if kind == "inbox" else "proposals", request_id, run_id)
         if raw is None:

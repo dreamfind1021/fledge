@@ -26,7 +26,7 @@ const proposal = (id: string) => ({
 const state = {
   enabled: true, boot_id: "b1", config_readable: true, limits: { per_run: 3, total: 6 }, total_active: 0, inbox: folder([]),
   runs: [{ run_id: "r1", active: true, ended_reason: null, workers: [], proposals: folder([proposal("第一張"), proposal("第二張")]),
-    dispatcher: { session_id: "d1", alive: true, project_path: "/p/hub", account: "work" } }],
+    dispatcher: { session_id: "d1", alive: true, title: "", project_path: "/p/hub", account: "work" } }],
 } as unknown as DispatchState;
 
 let launched: string[][];

@@ -43,7 +43,7 @@ const config = (dispatcher?: string): AppConfigData => ({
 
 const run = (runId: string, active = true) => ({
   run_id: runId, active, ended_reason: null,
-  dispatcher: { session_id: "s", alive: true, project_path: "/p/demo", account: "work" },
+  dispatcher: { session_id: "s", alive: true, title: "", project_path: "/p/demo", account: "work" },
   proposals: { status: "ok" as const, truncated: false, skipped: 0, items: [] },
   workers: [],
 });

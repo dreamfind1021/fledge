@@ -73,6 +73,7 @@
     "dispatcher": {
      "session_id": "session-id-1",
      "alive": true,
+     "title": "",
      "project_path": "/fledge-test/projects/hub",
      "account": "work"
     },
@@ -109,6 +110,7 @@
     "dispatcher": {
      "session_id": "session-id-1",
      "alive": true,
+     "title": "",
      "project_path": "/fledge-test/projects/hub",
      "account": "work"
     },
@@ -127,6 +129,7 @@
     "dispatcher": {
      "session_id": "session-id-2",
      "alive": true,
+     "title": "",
      "project_path": "/fledge-test/projects/hub",
      "account": "work"
     },
@@ -199,6 +202,7 @@
     "dispatcher": {
      "session_id": "session-id-1",
      "alive": true,
+     "title": "",
      "project_path": "/fledge-test/projects/hub",
      "account": "work"
     },
@@ -217,6 +221,7 @@
     "dispatcher": {
      "session_id": "session-id-2",
      "alive": true,
+     "title": "",
      "project_path": "/fledge-test/projects/hub",
      "account": "work"
     },
@@ -321,6 +326,7 @@
     "dispatcher": {
      "session_id": "session-id-1",
      "alive": true,
+     "title": "",
      "project_path": "/fledge-test/projects/hub",
      "account": "work"
     },
@@ -339,6 +345,7 @@
     "dispatcher": {
      "session_id": "session-id-2",
      "alive": true,
+     "title": "",
      "project_path": "/fledge-test/projects/hub",
      "account": "work"
     },
@@ -421,6 +428,7 @@
     "dispatcher": {
      "session_id": "session-id-1",
      "alive": true,
+     "title": "",
      "project_path": "/fledge-test/projects/hub",
      "account": "work"
     },
@@ -439,6 +447,7 @@
     "dispatcher": {
      "session_id": "session-id-2",
      "alive": true,
+     "title": "",
      "project_path": "/fledge-test/projects/hub",
      "account": "work"
     },

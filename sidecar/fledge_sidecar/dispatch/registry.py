@@ -89,6 +89,7 @@ class RunRecord:
     active: bool
     ended_reason: EndedReason | None
     session_id: str                  # 總調度的
+    title: str                       # 總調度的名字；沒取就是空字串
     snapshot: LaunchSnapshot         # 總調度的
     alive: bool                      # 總調度的程序；角色撤銷後可能還是 True
     workers: tuple[WorkerRecord, ...]   # 程序還沒確認結束的
@@ -543,7 +544,7 @@ class DispatchRegistry:
     def _describe(run_id: str, run: _Run, live: set[str]) -> RunRecord:
         return RunRecord(
             run_id=run_id, active=run.ended_reason is None, ended_reason=run.ended_reason,
-            session_id=run.dispatcher.session_id, snapshot=run.dispatcher.snapshot,
+            session_id=run.dispatcher.session_id, title=run.dispatcher.title, snapshot=run.dispatcher.snapshot,
             alive=run.dispatcher.session_id in live,
             workers=tuple(WorkerRecord(w.snapshot.ws or "", w.session_id, w.title, w.snapshot)
                           for w in run.workers if w.session_id in live))

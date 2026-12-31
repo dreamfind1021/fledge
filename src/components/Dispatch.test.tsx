@@ -33,7 +33,7 @@ const folder = (items: LaunchItem[] = [], over: Partial<RunView["proposals"]> = 
 const worker = (ws: string) => ({ ws, session_id: `s-${ws}`, title: ws, project_path: "/p/demo", account: "work" });
 const run = (runId: string, over: Partial<RunView> = {}): RunView => ({
   run_id: runId, active: true, ended_reason: null,
-  dispatcher: { session_id: `d-${runId}`, alive: true, project_path: "/p/demo", account: "work" },
+  dispatcher: { session_id: `d-${runId}`, alive: true, title: "", project_path: "/p/demo", account: "work" },
   proposals: folder(), workers: [], ...over,
 });
 const state = (over: Partial<DispatchState> = {}): DispatchState => ({

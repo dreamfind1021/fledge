@@ -299,7 +299,7 @@ def test_live_sessions_stay_visible_when_setting_vanishes(rig):
     assert seen["workers"] == [{
         "ws": worker.ws, "session_id": worker.session_id, "title": "標題 p1",
         "project_path": rig.path("app-a"), "account": "work"}]
-    assert seen["dispatcher"] == {"session_id": run.session_id, "alive": True,
+    assert seen["dispatcher"] == {"session_id": run.session_id, "alive": True, "title": "",
                                   "project_path": rig.path("hub"), "account": "work"}
     by_id = {i["id"]: i for i in seen["proposals"]["items"]}
     assert by_id["p2"]["blocked"] == "project_unknown" and by_id["p2"]["snapshot"] is None
@@ -2013,7 +2013,8 @@ def test_dispatch_code_never_writes_pty(rig, monkeypatch):
     rig.write("i1")
     rig.state()
     assert rig.redraw(run.session_id).status_code == 200
-    draft = rig.client.get("/api/dispatch/manual-draft", params={"lang": ZH}).json()["item"]
+    draft = rig.client.post("/api/dispatch/manual-draft", json={"lang": ZH, "brief": ""}).json()["item"]
+    assert rig.client.post("/api/dispatch/name-check", json={"name": "x"}).status_code == 200
     monkeypatch.setenv("FLEDGE_TEST_COMMAND", "cat")
     item = {name: draft[name] for name in ("kind", "run_id", "id", "fingerprint")} | {"attempt_id": "a1"}
     body = {"boot_id": registry.boot_id, "lang": ZH, "items": [item]}
@@ -2026,7 +2027,7 @@ def test_dispatch_code_never_writes_pty(rig, monkeypatch):
     # 加了端點就要一起跑過
     assert _dispatch_routes() == {
         ("GET", "/api/dispatch/state"), ("POST", "/api/dispatch/runs/{run_id}/end"),
-        ("GET", "/api/dispatch/manual-draft"), ("POST", "/api/dispatch/launch"),
+        ("POST", "/api/dispatch/manual-draft"), ("POST", "/api/dispatch/name-check"), ("POST", "/api/dispatch/launch"),
         ("POST", "/api/dispatch/attempts/{attempt_id}/settle"),
         ("POST", "/api/dispatch/sessions/{session_id}/redraw")}
 

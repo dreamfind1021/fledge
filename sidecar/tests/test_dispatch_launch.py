@@ -18,8 +18,12 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from fledge_sidecar import pty_bridge
 from fledge_sidecar.dispatch import files, launcher, limits, schema, view
+from fledge_sidecar.dispatch import registry as registry_module
+from fledge_sidecar.dispatch.compose import LaunchSnapshot, dispatcher_preamble, fingerprint
 from fledge_sidecar.dispatch.registry import registry
+from fledge_sidecar.paths import dir_identity
 from fledge_sidecar.routes import config as config_routes
 from fledge_sidecar.routes import dispatch as dispatch_routes
 from fledge_sidecar.routes import sessions as sr
@@ -67,8 +71,14 @@ class LaunchRig(Rig):
 
     # --- 端點 ---
 
-    def draft(self, lang: str = ZH) -> dict:
-        response = self.client.get("/api/dispatch/manual-draft", params={"lang": lang})
+    def ask_draft(self, lang: str = ZH, brief: str = "", client=None, **body):
+        return (client or self.client).post("/api/dispatch/manual-draft", json={"lang": lang, "brief": brief} | body)
+
+    def check_name(self, name: str):
+        return self.client.post("/api/dispatch/name-check", json={"name": name})
+
+    def draft(self, lang: str = ZH, brief: str = "", request_id: str | None = None) -> dict:
+        response = self.ask_draft(lang, brief, **({} if request_id is None else {"id": request_id}))
         assert response.status_code == 200, response.text
         assert response.json()["boot_id"] == registry.boot_id
         return response.json()["item"]
@@ -85,9 +95,16 @@ class LaunchRig(Rig):
     def post(self, *cards: dict, lang: str = ZH, attempts: list[str] | None = None, client=None, **body):
         attempts = attempts or [str(uuid.uuid4()) for _ in cards]
         items = [{"kind": c["kind"], "run_id": c["run_id"], "id": c["id"], "fingerprint": c["fingerprint"],
-                  "attempt_id": a} for c, a in zip(cards, attempts)]
+                  "attempt_id": a} | self._written(c) for c, a in zip(cards, attempts)]
         return (client or self.client).post(
             "/api/dispatch/launch", json={"boot_id": registry.boot_id, "lang": lang, "items": items} | body)
+
+    @staticmethod
+    def _written(card: dict) -> dict:
+        """使用者自己寫的兩格，只有手動的有。`name` 不在卡片上，測試自己加。"""
+        if card["kind"] != "manual":
+            return {}
+        return {"name": card.get("name", ""), "brief": (card["snapshot"] or {"brief": ""})["brief"]}
 
     def launch(self, *cards: dict, lang: str = ZH, attempts: list[str] | None = None) -> list[dict]:
         response = self.post(*cards, lang=lang, attempts=attempts)
@@ -377,7 +394,7 @@ def test_launch_finishes_while_holding_the_config_lock(rig):
     seen = []
     real = view.load_launch
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(view, "load_launch", lambda *a: (seen.append(config_routes._config_lock.locked()), real(*a))[1])
+        patch.setattr(view, "load_launch", lambda *a, **k: (seen.append(config_routes._config_lock.locked()), real(*a, **k))[1])
         request = Background(lambda: rig.launch(rig.draft()))
         assert _answer(request.result(10)[0]) == ("created", None)
     assert seen == [True]
@@ -432,7 +449,7 @@ def test_unexpected_error_in_one_does_not_stop_the_others(rig, monkeypatch, brok
     cards, attempts = [rig.card("proposal", name, run_id) for name in ("p1", "p2")], ["a1", "a2"]
     if broken == "load_launch":
         real_load = view.load_launch
-        monkeypatch.setattr(view, "load_launch", lambda kind, run, i, lang: 1 / 0 if i == "p1" else real_load(kind, run, i, lang))
+        monkeypatch.setattr(view, "load_launch", lambda kind, run, i, lang, **k: 1 / 0 if i == "p1" else real_load(kind, run, i, lang, **k))
     else:
         real_launch = registry.launch
 
@@ -456,7 +473,7 @@ def test_reused_attempt_never_gets_the_other_cards_result(rig, monkeypatch, brok
     [created] = rig.launch(mine, attempts=["same"])
     if broken:
         real = view.load_launch
-        monkeypatch.setattr(view, "load_launch", lambda kind, run, i, lang: 1 / 0 if i == theirs["id"] else real(kind, run, i, lang))
+        monkeypatch.setattr(view, "load_launch", lambda kind, run, i, lang, **k: 1 / 0 if i == theirs["id"] else real(kind, run, i, lang, **k))
     [refused] = rig.launch(theirs, attempts=["same"])
     assert _answer(refused) == ("rejected", "attempt_cancelled") and refused["session_id"] is None
     assert _answer(rig.settle("same", theirs)) == ("rejected", "attempt_cancelled")
@@ -587,6 +604,163 @@ def test_manual_draft_then_launch_uses_same_run_id(rig):
     assert rig.launch(other)[0]["run_id"] == other["run_id"]             # 同時可以有兩輪
 
 
+# --- 新的總調度：使用者自己寫的名字與第一句話 ---
+
+@pytest.fixture
+def spawned(rig, monkeypatch):
+    """在真的建立程序的那一下攔住，回（指令, 工作目錄, 環境變數）。每次從乾淨的登記表、固定的編號開始。"""
+    seen: list[tuple] = []
+
+    def stop(_control, *asked):
+        seen.append(asked)
+        raise RuntimeError("stop here")
+
+    monkeypatch.setattr(pty_bridge, "_spawn_tracked", stop)
+    monkeypatch.setattr(registry_module, "new_id", lambda prefix="", length=12: prefix + "0" * length)
+
+    def spawn(name: str, brief: str) -> tuple:
+        registry_module.reset_for_tests()
+        shutil.rmtree(rig.dispatch / "runs", ignore_errors=True)
+        [result] = rig.launch(rig.draft(brief=brief, request_id="m1") | {"name": name})
+        assert (_answer(result), result["title"]) == (("failed", "start_lost"), name)
+        return seen[-1]
+    return spawn
+
+
+def test_empty_fields_change_nothing(rig):
+    """兩格都沒填：快照、前言與指紋都和還沒有這兩格時相同。"""
+    card = rig.draft()
+    snapshot = LaunchSnapshot(
+        role="dispatcher", run_id=card["run_id"], ws=None, project_path=rig.path("hub"),
+        project_identity=dir_identity(rig.path("hub")), account="work", config_dir=str(rig.tmp / "claude-work"),
+        session_name=f"dispatcher-{card['run_id']}",
+        preamble=dispatcher_preamble(ZH, run_id=card["run_id"], has_brief=False,
+                                     run_dir=str(rig.dispatch / "runs" / card["run_id"])), brief="")
+    assert card["snapshot"] == {name: getattr(snapshot, name) for name in card["snapshot"]}
+    assert card["fingerprint"] == fingerprint("manual", card["run_id"], card["id"], "", snapshot)
+    assert card["title"] == ""
+    assert rig.draft(brief=" \r\n\u3000", request_id=card["id"]) == card          # 只有空白也算沒寫
+
+
+@pytest.mark.parametrize("brief, kept", [
+    ("-x --help", "-x --help"), ("/help", "/help"), ("第一行\r\n第二行", "第一行\n第二行"),
+    ("看 @README.md", "看 ＠README.md"), ("\U0001f468\u200d\U0001f469 好", "\U0001f468\u200d\U0001f469 好"), ("字" * 8000, "字" * 8000),
+], ids=["dash", "slash", "crlf", "at", "emoji", "8000"])
+def test_first_message_reaches_the_program_as_shown(rig, brief, kept):
+    card = rig.draft(brief=brief)
+    assert card["snapshot"]["brief"] == kept
+    assert _answer(rig.launch(card | {"name": "地端AI"})[0]) == ("created", None)
+    assert rig.program(1)["argv"] == ["--name", f"dispatcher-{card['run_id']}", "--", card["snapshot"]["preamble"] + kept]
+
+
+@pytest.mark.parametrize("brief, code", [("字" * 8001, "brief_too_long"), ("a\u200bb", "brief_has_control")], ids=["long", "hidden"])
+def test_unusable_first_message_is_blocked(rig, brief, code):
+    card = rig.draft(brief=brief)
+    assert (card["blocked"], card["snapshot"]) == (code, None)
+    item = {name: card[name] for name in ("kind", "run_id", "id", "fingerprint")}
+    response = rig.client.post("/api/dispatch/launch", json={"boot_id": registry.boot_id, "lang": ZH, "items": [
+        item | {"attempt_id": "a1", "name": "", "brief": brief}]})
+    assert _answer(response.json()["results"][0]) == ("rejected", code)
+    rig.assert_no_program()
+
+
+def test_changed_first_message_is_stale(rig):
+    card = rig.draft(brief="內容A")
+    forged = card | {"snapshot": card["snapshot"] | {"brief": "內容B"}}
+    assert _answer(rig.launch(forged)[0]) == ("rejected", "stale")
+    rig.assert_no_program()
+
+
+def test_updating_keeps_the_numbers(rig):
+    """按「更新內容」：同一張卡片換一版，舊的那一版不能再開。"""
+    first = rig.draft(brief="內容A")
+    second = rig.draft(brief="內容B", request_id=first["id"])
+    assert (second["id"], second["run_id"]) == (first["id"], first["run_id"])
+    assert second["fingerprint"] != first["fingerprint"]
+    [result] = rig.launch(second)
+    assert (result["outcome"], result["run_id"]) == ("created", first["run_id"])
+
+
+@pytest.mark.parametrize("name", ["整理週報", "x" * 12, "x" * 13, "a\nb", "a\u200bb", "看 @x", "`x`", "/clear", " ", " " * 13],
+                         ids=["ok", "12", "13", "newline", "hidden", "at", "tick", "command", "blank", "long-blank"])
+def test_name_check_and_launch_agree(rig, name):
+    answer = rig.check_name(name).json()
+    [result] = rig.launch(rig.draft() | {"name": name})
+    assert answer["max"] == 12
+    if answer["problem"] is None:
+        assert (result["outcome"], result["title"]) == ("created", answer["name"])
+    else:
+        assert (*_answer(result), result["title"], answer["name"]) == ("rejected", "title_invalid", "", "")
+        rig.assert_no_program()
+
+
+def test_name_never_reaches_the_program(rig, spawned):
+    calls = [spawned(name, "看 @README.md") for name in ("", "地端AI", "hoopoe")]
+    assert calls[0] == calls[1] == calls[2]
+    command, _cwd, env = calls[0]
+    assert command[-1].endswith("看 ＠README.md") and "CLAUDE_CONFIG_DIR" in env
+
+
+@pytest.mark.parametrize("extra", [{"name": ""}, {"name": None}, {"brief": ""}, {"brief": None}], ids=["n", "n-null", "b", "b-null"])
+@pytest.mark.parametrize("kind", ["proposal", "inbox"])
+def test_only_manual_launch_may_carry_content(rig, kind, extra):
+    item = {"kind": kind, "run_id": "r1", "id": "x1", "fingerprint": "f", "attempt_id": "a1"}
+    assert rig.post(items=[item]).status_code == 200                # 沒帶的照常處理
+    assert rig.post(items=[item | extra]).status_code == 422
+    rig.assert_no_program()
+
+
+@pytest.mark.parametrize("size, status", [(131_072, 200), (131_073, 422)])
+def test_oversized_text_is_refused(rig, size, status):
+    """以字元計，不是位元組。"""
+    text, card = "字" * size, rig.draft()
+    item = {name: card[name] for name in ("kind", "run_id", "id", "fingerprint")}
+    assert rig.check_name(text).status_code == status
+    assert rig.ask_draft(brief=text).status_code == status
+    for number, field in enumerate(("name", "brief")):
+        assert rig.post(items=[item | {"attempt_id": f"a{number}", field: text}]).status_code == status
+    rig.assert_no_program()
+
+
+@pytest.mark.parametrize("body", [{"brief": None}, {"brief": "a\ud800"}, {"id": "../x"}, {"name": "x"}, {"lang": "fr"}],
+                         ids=["null", "surrogate", "id", "name", "lang"])
+def test_invalid_draft_request_is_refused(rig, body):
+    # 自己轉成 ASCII：半個字元不能直接編成 UTF-8
+    response = rig.client.post("/api/dispatch/manual-draft", content=json.dumps({"lang": ZH, "brief": ""} | body),
+                               headers={"Content-Type": "application/json"})
+    assert (response.status_code, response.json()) == (422, {"boot_id": registry.boot_id, "error": "invalid_request"})
+
+
+def test_draft_and_name_check_leave_nothing_behind(rig):
+    for _ in range(3):
+        rig.draft(brief="內容")
+        assert rig.check_name("地端AI").json() == {"name": "地端AI", "problem": None, "max": 12}
+    assert rig.state()["runs"] == [] and not (rig.dispatch / "runs").exists()
+    rig.assert_no_program()
+
+
+def test_name_check_does_not_wait_for_anything(rig):
+    """草稿與開工的名額都滿、設定檔的鎖被握著、設定檔也讀不到時，照常回答。"""
+    rig.config_path.unlink()
+    turns = [dispatch_routes._draft_turn, *[dispatch_routes._launch_turns] * 6, config_routes._config_lock, registry._lock]
+    with contextlib.ExitStack() as held:
+        for turn in turns:
+            held.enter_context(turn)
+        assert rig.ask_draft().status_code == 503
+        assert Background(lambda: rig.check_name("地端AI")).result(5).status_code == 200
+
+
+def test_panel_knows_the_name_of_each_dispatcher(rig):
+    rig.write("x1", title="標" * 80)
+    named, plain = rig.launch(rig.draft() | {"name": "地端AI"}), rig.launch(rig.draft())
+    asked = rig.launch(rig.card("inbox"))
+    want = {named[0]["run_id"]: "地端AI", plain[0]["run_id"]: "", asked[0]["run_id"]: "標" * 80}
+    assert {r["run_id"]: r["dispatcher"]["title"] for r in rig.state()["runs"]} == want
+    assert rig.end(named[0]["run_id"]).status_code == 200
+    _until(lambda: not rig.run(named[0]["run_id"])["dispatcher"]["alive"], what="總調度結束")
+    assert rig.run(named[0]["run_id"])["dispatcher"]["title"] == "地端AI"
+
+
 # --- 沒啟用、參數不對、重啟過 ---
 
 def _ask_all(rig: LaunchRig, card: dict, **body) -> list:
@@ -596,7 +770,7 @@ def _ask_all(rig: LaunchRig, card: dict, **body) -> list:
 def test_disabled_rejects_launch_and_draft(rig):
     card = rig.draft()
     rig.save_config(dispatcher_project="")
-    draft = rig.client.get("/api/dispatch/manual-draft", params={"lang": ZH})
+    draft = rig.ask_draft()
     for response in (rig.post(card), draft):
         assert (response.status_code, response.json()) == (400, {"boot_id": registry.boot_id, "error": "disabled"})
     rig.assert_no_program()
@@ -741,8 +915,7 @@ def test_every_kind_of_waiting_has_its_own_places(rig):
                     return rig.ask_settle(attempt, card, client)
                 if kind == "end":
                     return client.post(f"/api/dispatch/runs/{run_id}/end", json={"boot_id": registry.boot_id})
-                path = {"draft": "/api/dispatch/manual-draft", "state": "/api/dispatch/state"}[kind]
-                return client.get(path, params={"lang": ZH})
+                return rig.ask_draft(client=client) if kind == "draft" else client.get("/api/dispatch/state", params={"lang": ZH})
 
             # 一筆已經卡著，所以開工只剩 5 個位置
             places = {"launch": 5, "settle": 4, "draft": 1, "state": 1}

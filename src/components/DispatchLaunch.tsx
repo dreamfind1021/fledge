@@ -500,7 +500,7 @@ export function NewDispatcherButton() {
     const mine = (asked.current += 1);
     const lang = currentLang();
     setPhase("loading");
-    fetchManualDraft(port, lang)
+    fetchManualDraft(port, lang, "")
       .then(({ boot_id, item }) => {
         if (mine !== asked.current) return;
         // 草稿的請求不帶啟動編號，要自己核對：別次啟動的不能用

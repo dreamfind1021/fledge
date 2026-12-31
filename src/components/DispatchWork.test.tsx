@@ -21,7 +21,7 @@ import { Dispatch } from "./Dispatch";
 const worker = (n = 1) => ({ ws: `w${n}`, session_id: `s${n}`, title: `工作 ${n}`, project_path: `/p/app${n}`, account: "work" });
 const run = (over: Partial<RunView> = {}): RunView => ({
   run_id: "r1", active: true, ended_reason: null,
-  dispatcher: { session_id: "d1", alive: true, project_path: "/p/hub", account: "work" },
+  dispatcher: { session_id: "d1", alive: true, title: "", project_path: "/p/hub", account: "work" },
   proposals: { status: "ok", truncated: false, skipped: 0, items: [] }, workers: [worker()], ...over,
 });
 const state = (over: Partial<RunView> = {}, top: Partial<DispatchState> = {}): DispatchState => ({

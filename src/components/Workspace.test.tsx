@@ -250,7 +250,7 @@ describe("調度分頁", () => {
         if (!url.includes("/api/dispatch/state")) return new Promise(() => {});       // 結束的請求一直沒回來
         return Promise.resolve({ ok: true, status: 200, json: async () => ({
           enabled: true, boot_id: "b1", config_readable: true, limits: { per_run: 3, total: 6 },
-          runs: [{ run_id: "r1", active: true, dispatcher: { session_id: "s1", alive: true }, workers: [], proposals: { status: "ok", items: [] } }],
+          runs: [{ run_id: "r1", active: true, dispatcher: { session_id: "s1", alive: true, title: "" }, workers: [], proposals: { status: "ok", items: [] } }],
           inbox: { status: "ok", items: [] } }) });
       }));
       const isOperable = () => useDispatchStore.getState().isRunOperable("r1");

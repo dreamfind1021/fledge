@@ -1,6 +1,6 @@
-"""調度面板的端點：讀狀態、同意開工、查開工的結果、結束一輪、讓重新掛上的分頁重畫。
+"""調度面板的端點：讀狀態、新的總調度的草稿與名字檢查、同意開工、查開工的結果、結束一輪、讓重新掛上的分頁重畫。
 
-每個回應都帶 `boot_id`，前端才分得出 sidecar 是不是重啟過。讀狀態會等進行中的開工，關閉會等程序結束，
+每個回應都帶 `boot_id`，前端才分得出 sidecar 是不是重啟過；只有檢查名字的不帶，它跟哪一次啟動無關。讀狀態會等進行中的開工，關閉會等程序結束，
 重畫中間要停一下，都不能占住事件迴圈：會等的都在執行緒裡做，可能等很久的另外用自己的名額。
 
 鎖的順序：設定檔的鎖 → 登記表的鎖 → 建立閘門。開工三把都會拿，不得反過來。
@@ -21,11 +21,12 @@ from fastapi import APIRouter, BackgroundTasks, Path, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
 from fledge_sidecar.dispatch import launcher, limits, view
 from fledge_sidecar.dispatch.compose import Lang
 from fledge_sidecar.dispatch.registry import Outcome, RequestKey, registry
+from fledge_sidecar.dispatch.schema import check_name
 from fledge_sidecar.pty_bridge import ResizeFailed
 from fledge_sidecar.routes import config, sessions
 
@@ -105,9 +106,34 @@ class SettleBody(_RequestRef):
     boot_id: str
 
 
+# 使用者自己寫的字：這裡只擋超大的，能不能用由內容檢查說
+_Written = Annotated[str, StringConstraints(max_length=limits.MANUAL_TEXT_MAX_CHARS)]
+
+
+class DraftBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    lang: Lang
+    brief: _Written
+    id: _Id | None = None
+
+
+class NameBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: _Written
+
+
 class LaunchItem(_RequestRef):
     fingerprint: Annotated[str, StringConstraints(max_length=64)]
     attempt_id: _AttemptId
+    # 只有 manual 能帶：其他種類的內容以檔案為準，不收畫面送來的
+    name: _Written = ""
+    brief: _Written = ""
+
+    @model_validator(mode="after")
+    def _only_manual_is_written_here(self) -> LaunchItem:
+        if self.kind != "manual" and self.model_fields_set & {"name", "brief"}:
+            raise ValueError("only a manual launch may carry name or brief")
+        return self
 
 
 class LaunchBody(BootBody):
@@ -156,13 +182,21 @@ def _read_state(lang: Lang) -> _AsciiJSON:
     return _AsciiJSON(view.build_state(lang))
 
 
-@router.get("/manual-draft")
-def get_manual_draft(lang: Lang) -> JSONResponse:
+@router.post("/manual-draft")
+def make_manual_draft(body: DraftBody) -> JSONResponse:
+    """新的總調度的卡片內容。用 POST 是因為第一句話不能放在網址裡，網址可能進紀錄。"""
     def work() -> JSONResponse:
         if not view.is_enabled():
             return _error(400, "disabled")
-        return _AsciiJSON({"boot_id": registry.boot_id, "item": view.manual_draft(lang)})
+        return _AsciiJSON({"boot_id": registry.boot_id, "item": view.manual_draft(body.lang, body.brief, body.id)})
     return _in_turn(_draft_turn, work)
+
+
+@router.post("/name-check")
+def check_manual_name(body: NameBody) -> JSONResponse:
+    """打字當下問名字能不能用。只算字，不讀檔也不排隊：別的事卡住時照樣要回答。"""
+    name, problem = check_name(body.name)
+    return _AsciiJSON({"name": name, "problem": problem, "max": limits.MANUAL_NAME_MAX})
 
 
 @router.post("/launch")
@@ -194,14 +228,19 @@ def _launch_one(item: LaunchItem, lang: Lang) -> Outcome:
 def _launch_if_unchanged(item: LaunchItem, lang: Lang) -> Outcome:
     """重新算一次，和使用者看到的完全相同才開。要握著設定檔的鎖。"""
     key = item.key
-    loaded = view.load_launch(*key, lang)
+    loaded = view.load_launch(*key, lang, brief=item.brief)
     if loaded is None:
         return registry.reject(key, item.attempt_id, "", "gone")
     if loaded.blocked is not None:
         return registry.reject(key, item.attempt_id, loaded.title, loaded.blocked)
     if loaded.snapshot is None or loaded.fingerprint != item.fingerprint:
         return registry.reject(key, item.attempt_id, loaded.title, "stale")
-    return registry.launch(key, item.attempt_id, loaded.snapshot, loaded.title, loaded.digest, loaded.stamp,
+    title = loaded.title
+    if item.kind == "manual":        # 名字不在指紋裡，要另外檢查
+        title, problem = check_name(item.name)
+        if problem is not None:
+            return registry.reject(key, item.attempt_id, "", "title_invalid")
+    return registry.launch(key, item.attempt_id, loaded.snapshot, title, loaded.digest, loaded.stamp,
                            launcher.spawn)
 
 

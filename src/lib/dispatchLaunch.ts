@@ -116,8 +116,10 @@ function launchItems(items: LaunchItem[], lang: DispatchLang): number {
     return { results, lastManualKey: manual ? cardKey(manual.item) : s.lastManualKey, attempts: { ...s.attempts, ...Object.fromEntries(attempts.map((a) => [cardKey(a.item), a])) } };
   });
 
-  void postLaunch(port, data.boot_id, lang, ready.map(({ kind, run_id, id, fingerprint }, i) => (
-    { kind, run_id, id, fingerprint, attempt_id: attempts[i].attemptId })))
+  void postLaunch(port, data.boot_id, lang, ready.map(({ kind, run_id, id, fingerprint, snapshot }, i) => ({
+    kind, run_id, id, fingerprint, attempt_id: attempts[i].attemptId,
+    ...(kind === "manual" ? { name: "", brief: snapshot!.brief } : {}),      // 送回的是確認過的那一份；其他種類帶了會被拒絕
+  })))
     .then(({ results }) => {
       attempts.forEach((a) => conclude(a, results.find((r) => r.attempt_id === a.attemptId)));
     })
