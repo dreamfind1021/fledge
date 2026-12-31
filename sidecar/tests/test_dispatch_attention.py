@@ -259,6 +259,24 @@ def test_a_replaced_folder_loses_its_answer_even_when_nothing_is_asked(lab):
     assert len(lab.calls()) == 1
 
 
+def test_folder_replaced_while_looking_at_settings_that_changed(lab, monkeypatch):
+    """比過身分之後、看設定檔之前換掉：看到的是別的目錄的檔。那一輪不查，但也不能留著舊答案，
+    也不能把那個檔記成原本目錄的樣子。"""
+    first, second, link = _swapped(lab)
+    linked, direct = lab.target("linked", 101, link), lab.target("direct", 101, first)
+    assert lab.ask(linked, direct) == ["none", "none"]
+    before, real = dict(attention._watcher._stamps), attention._settings_stamp
+
+    def swap_then_look(path):
+        _point(link, second)
+        return real(path)
+    monkeypatch.setattr(attention, "_settings_stamp", swap_then_look)
+    assert lab.ask(linked, direct) == ["unknown", "none"]
+    assert attention.read("direct")[1] == 2000               # 沒有換的那個：舊的留著，繼續變舊
+    assert len(lab.calls()) == 1
+    assert attention._watcher._stamps[folder_identity(str(first))] == before[folder_identity(str(first))]
+
+
 def test_settings_are_looked_at_after_the_command_is_found(lab, monkeypatch):
     """找指令可能很慢。先看設定檔再去找的話，等真的查的時候，檔案可能早就不在了。"""
     lab.reply([(101, "waiting")])
@@ -351,6 +369,100 @@ def test_an_answer_that_is_too_late_is_dropped(lab, clock, monkeypatch):
                         lambda path: clock.spend(2.0 if len(lab.calls()) > count else 0, real(path)))
     assert lab.ask(target) == ["unknown"]
     assert len(lab.calls()) == count + 1
+
+
+@pytest.mark.parametrize("where", ["thread", "command", "folder", "settings"])
+def test_too_late_wins_over_keeping_the_old_answer(lab, clock, monkeypatch, where):
+    """設定檔剛變過而不查的那一輪，如果同時也逾時，就是失敗：舊的「在等你」不能留著。"""
+    lab.reply([(101, "waiting")])
+    target = lab.target()
+    assert lab.ask(target) == ["waiting"]
+    lab.settings(text="{ }", is_known=False)
+    owner, name = {"thread": (threading.Thread, "start"), "command": (attention, "find_command"),
+                   "folder": (attention, "identity_of"), "settings": (attention, "_settings_stamp")}[where]
+    real = getattr(owner, name)
+    monkeypatch.setattr(owner, name, lambda *args: (real(*args), clock.spend(2.1))[0])
+    assert lab.ask(target) == ["unknown"] and attention.read("s1")[1] == 0
+    assert len(lab.calls()) == 1
+
+
+def test_settings_are_forgotten_once_no_tab_uses_the_folder(lab):
+    """分頁都關了再開：claude 可能更新過、新的分頁可能還沒整理完設定檔，所以不能拿以前看到的樣子來比。"""
+    other = lab.folder("other")
+    kept = lab.target("kept", 201, other)
+    lab.reply([(101, "idle"), (102, "idle")])
+    lab.reply([(201, "idle")], other)
+    assert lab.ask(lab.target(), kept) == ["none", "none"]
+    assert lab.ask(kept) == ["none"]                         # 只剩另一個目錄的分頁
+    count = len(lab.calls())
+    reopened = lab.target("s2", 102)
+    assert lab.ask(reopened, kept) == ["unknown", "none"]    # 剛開的這一輪不查；另一個不受影響
+    assert len(lab.calls()) == count + 1
+    assert lab.ask(reopened, kept) == ["none", "none"]
+
+
+def test_a_look_that_ends_after_the_tab_closed_is_not_remembered(lab, monkeypatch):
+    target = lab.target()
+    lab.reply([(101, "idle")])
+    assert lab.ask(target) == ["none"]
+    lab.settings(text="{ }", is_known=False)
+    looking, go, real = threading.Event(), threading.Event(), attention._settings_stamp
+
+    def slow(path):
+        looking.set()
+        go.wait(5)
+        return real(path)
+    monkeypatch.setattr(attention, "_settings_stamp", slow)
+    lab.tick(2)
+    attention.watch([target])
+    assert looking.wait(5)
+    attention.watch([])
+    go.set()
+    lab.settle()
+    assert attention._watcher._stamps == {}
+
+
+def test_steps_stop_once_time_is_up(lab, clock, monkeypatch):
+    """找指令就用完了兩秒：不再去看目錄與設定檔，那裡可能更慢。"""
+    target, looked = lab.target(), []
+    real = attention.find_command
+    monkeypatch.setattr(attention, "find_command", lambda: clock.spend(2.0, real()))
+    monkeypatch.setattr(attention, "identity_of", lambda path: looked.append(path))
+    monkeypatch.setattr(attention, "_settings_stamp", lambda path: looked.append(path))
+    assert lab.ask(target) == ["unknown"] and looked == []
+
+
+def test_settings_are_not_looked_at_once_time_is_up(lab, clock, monkeypatch):
+    target, looked, real = lab.target(), [], attention.identity_of
+    monkeypatch.setattr(attention, "identity_of", lambda path: clock.spend(2.0, real(path)))
+    monkeypatch.setattr(attention, "_settings_stamp", lambda path: looked.append(path))
+    assert lab.ask(target) == ["unknown"] and looked == []
+
+
+def test_an_answer_that_expires_while_waiting_for_the_lock_is_dropped(lab, clock, monkeypatch):
+    """最後一次看時間之後，等鎖的那一下才過期。"""
+    lab.reply([(101, "waiting")])
+    target = lab.target()
+    assert lab.ask(target) == ["waiting"]
+    count, real_lock, real_identity, late = len(lab.calls()), attention._watcher._lock, attention.identity_of, []
+
+    class SlowLock:
+        def __enter__(self):
+            real_lock.acquire()
+            if len(late) == 2:                               # 查完之後，兩次比對身分都做完了
+                clock.spend(2.0)
+
+        def __exit__(self, *_):
+            real_lock.release()
+
+    def identity(path):
+        if len(lab.calls()) > count:
+            late.append(path)
+        return real_identity(path)
+    monkeypatch.setattr(attention, "identity_of", identity)
+    monkeypatch.setattr(attention._watcher, "_lock", SlowLock())
+    assert lab.ask(target) == ["unknown"]
+    assert (len(late), len(lab.calls())) == (2, count + 1)
 
 
 def _assert_gone(*pids: int) -> None:
@@ -613,20 +725,28 @@ def test_nothing_is_started_once_shutdown_has_returned(lab, monkeypatch, where):
     assert opened == []
 
 
-def test_query_that_was_just_starting_is_ended_too(lab, monkeypatch):
-    """關閉時它還不在清單裡：開出來之後要自己結束。"""
+@pytest.mark.parametrize("where", ["env", "open"])
+def test_query_that_was_just_starting_is_ended_too(lab, monkeypatch, where):
+    """最後一次看過「有沒有在關閉」之後才關的，擋不住：開出來之後要自己結束。"""
     lab.hold()
     real, reached, go, opened = attention.subprocess.Popen, threading.Event(), threading.Event(), []
+    real_env = attention.child_env
+
+    def pause(here):
+        if here == where:
+            reached.set()
+            go.wait(5)
 
     def slow(*args, **kwargs):
-        reached.set()
-        go.wait(5)
+        pause("open")
         opened.append(real(*args, **kwargs))
         return opened[0]
+    monkeypatch.setattr(attention, "child_env", lambda extra: (pause("env"), real_env(extra))[1])
     monkeypatch.setattr(attention.subprocess, "Popen", slow)
     attention.watch([lab.target()])
     assert reached.wait(5)
     attention.shutdown()
+    assert opened == []                                      # 關閉已經返回，程序還沒開
     go.set()
     lab.settle()
     assert opened[0].returncode == -9

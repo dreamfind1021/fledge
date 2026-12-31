@@ -110,6 +110,12 @@ def _left(deadline: float) -> float:
     return deadline - time.monotonic()
 
 
+def _check_time(deadline: float) -> None:
+    """兩步之間呼叫：時間用完就不做下一步。"""
+    if _left(deadline) <= 0:
+        raise TimeoutError("out of time")
+
+
 def _by_pid(output: bytes) -> dict[int, list[Any]]:
     """清單上每個程序編號的 `status`。形狀不對就拋 ValueError。"""
     rows = json.loads(output)
@@ -135,7 +141,7 @@ class _Watcher:
         self._seen: dict[str, _Seen] = {}                       # 只留活著的 session
         self._started: dict[Identity, Moment] = {}              # 每個目錄最近一次查詢的開始
         self._running: dict[Identity, threading.Thread] = {}
-        self._stamps: dict[Identity, Stamp | None] = {}         # 每個目錄的設定檔，上一輪看到的樣子
+        self._stamps: dict[Identity, Stamp] = {}                # 每個目錄的設定檔，上一輪看到的樣子。只留有活著的分頁的
         self._processes: set[subprocess.Popen[bytes]] = set()
 
     # ---- 給組狀態的路徑用 ----
@@ -149,6 +155,7 @@ class _Watcher:
                 groups.setdefault(target.identity, []).append(target)
         with self._lock:
             self._seen = {t.session_id: self._seen.get(t.session_id) or _Seen() for t in targets}
+            self._stamps = {identity: stamp for identity, stamp in self._stamps.items() if identity in groups}
             if self._is_shut_down:
                 return
             self._started = {identity: at for identity, at in self._started.items()
@@ -195,33 +202,44 @@ class _Watcher:
     def _query(self, identity: Identity, members: list[Target], asked_at: Moment, deadline: float) -> None:
         """答案只給開始時的那些 session，而且程序編號以那時的為準：之後同一個編號可能是別的程式。"""
         values: dict[str, tuple[Value, bool]] = {}
+        kept: set[str] = set()
         try:
             # 找指令可能很慢，所以排在最前面：看過目錄與設定檔之後，要緊接著建立程序
             command = find_command()
             if command is None:
                 raise FileNotFoundError("claude")
+            _check_time(deadline)
             current = [t for t in members if identity_of(t.config_dir) == identity]
+            _check_time(deadline)
             stamp = _settings_stamp(current[0].config_dir) if current else None
             with self._lock:
                 is_steady = self._stamps.get(identity) == stamp
-                self._stamps[identity] = stamp
-            if stamp is not None and not is_steady:
-                # 不是查不到，是這一輪先不查：舊的答案留著，觀測時刻不動，太久沒有新的前端自己會說看不出來
-                kept = {t.session_id for t in current}
-                members = [t for t in members if t.session_id not in kept]
-            elif stamp is not None:
+            if stamp is None:
+                with self._lock:
+                    self._stamps.pop(identity, None)
+            elif not is_steady:
+                # 不是查不到，是這一輪先不查：舊的答案留著，觀測時刻不動，太久沒有新的前端自己會說看不出來。
+                # 看設定檔的途中目錄可能換掉，所以再比一次：換掉的不留答案，看到的那個檔也不算這個目錄的
+                still = [t for t in current if identity_of(t.config_dir) == identity]
+                if current[0] in still:
+                    with self._lock:
+                        if any(t.session_id in self._seen for t in still):      # 看的途中分頁都關了：不記
+                            self._stamps[identity] = stamp
+                kept = {t.session_id for t in still}
+            else:
                 listed = self._ask(command, current[0].config_dir, deadline)
                 # 問的那個目錄中途換掉的話，整份清單都不算
                 if identity_of(current[0].config_dir) == identity:
                     values = {t.session_id: self._judge(t, listed, asked_at) for t in current
                               if identity_of(t.config_dir) == identity}
-                if _left(deadline) <= 0:
-                    values = {}
         except Exception as e:       # 只記類別：訊息裡會有路徑
             logger.debug("調度查不到分頁的狀態：%s", type(e).__name__)
         finally:
             with self._lock:
-                self._store(members, values, asked_at)
+                # 握著鎖才看最後一次時間：等鎖的時候也可能過期。逾時就是失敗，連原本要留著的舊答案也不留
+                if _left(deadline) <= 0:
+                    values, kept = {}, set()
+                self._store([t for t in members if t.session_id not in kept], values, asked_at)
                 self._running.pop(identity, None)
 
     def _store(self, members: list[Target], values: dict[str, tuple[Value, bool]], asked_at: Moment) -> None:
@@ -251,10 +269,11 @@ class _Watcher:
 
     def _ask(self, command: list[str], config_dir: str, deadline: float) -> dict[int, list[Any]]:
         """問一次。逾時、結束碼不是 0、形狀不對都拋錯；返回或拋錯時程序都已經回收。"""
+        _check_time(deadline)
         with self._lock:                          # 前面的步驟可能卡了很久，那段時間裡可能已經關閉完了
             is_shut_down = self._is_shut_down
-        if is_shut_down or _left(deadline) <= 0:
-            raise InterruptedError("too late to start")
+        if is_shut_down:
+            raise InterruptedError("shutting down")
         process = subprocess.Popen(
             command, cwd="/", env=child_env({"CLAUDE_CONFIG_DIR": config_dir}), start_new_session=True,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
