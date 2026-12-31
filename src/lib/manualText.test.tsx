@@ -1,0 +1,274 @@
+// @vitest-environment jsdom
+// 新的總調度的兩格原文：一定要測到的交錯順序。隨機排列的在 manualText.random*.test.tsx。
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act } from "@testing-library/react";
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+vi.mock("./dispatchApi", async (original) => ({
+  ...(await original<typeof import("./dispatchApi")>()),
+  fetchDispatchState: vi.fn(), postLaunch: vi.fn(), settleAttempt: vi.fn(), fetchManualDraft: vi.fn(), checkName: vi.fn(),
+}));
+
+import i18n from "../i18n";
+import { useDispatchStore } from "../store/useDispatchStore";
+import { manualWorldHooks } from "../testing/manualTextSuite";
+import { openWorld, wait, type World } from "../testing/manualWorld";
+import { checkName, fetchManualDraft } from "./dispatchApi";
+import { effectiveName, isManualCurrent, isNameReady } from "./dispatchLaunch";
+import { NAME_CHECK_DELAY_MS, scheduleNameCheck } from "./manualDraft";
+
+manualWorldHooks();
+let w: World;
+beforeEach(async () => { w = await openWorld(); });
+afterEach(() => w.close());
+const manual = () => useDispatchStore.getState().manual;
+const isLocked = () => { let isTaken = true; act(() => { isTaken = useDispatchStore.getState().editManual({}); }); return !isTaken; };
+const isUsedShown = () => manual().text.brief === manual().launchedBrief;
+
+describe("固定要有的交錯", () => {
+  it("送出 → 結果不明 → 關面板 → 換語言 → 晚到的開成：重開後原文相同，舊預覽不在", async () => {
+    w.type({ name: "地端AI", brief: "看 @x" });
+    await w.launch("timeout");
+    expect(isLocked()).toBe(true);
+    w.closePanel();
+    await w.switchLanguage();
+    await w.late("created");
+    expect([w.book.created, w.check()]).toEqual([1, []]);
+    expect(manual().draft).toBeNull();
+    await w.openPanel();
+    expect([manual().text, manual().draft, isUsedShown()]).toEqual([{ name: "地端AI", brief: "看 @x" }, null, true]);
+    await w.openDraft();
+    expect(manual().draft!.item.id).toBe("m2");
+  });
+
+  it("送出 → 斷線 → 拿掉專案 → 停用功能：原文還在，仍然鎖住", async () => {
+    w.type({ brief: "第一句" });
+    await w.launch("timeout");
+    await w.disconnect();
+    await w.setProject(false);
+    await w.reconnect();
+    await w.setEnabled(false);
+    expect([manual().text.brief, isLocked(), w.book.pending === null, w.check()]).toEqual(["第一句", true, false, []]);
+  });
+
+  it("舊開工 → 換背景服務 → 改新字 → 舊結果晚到：新字不受影響", async () => {
+    w.type({ brief: "舊的" });
+    await w.launch("timeout");
+    const { attemptId } = w.book.pending!;
+    await w.restart();
+    w.type({ brief: "新的" });
+    w.sidecar.late = { attempt_id: attemptId, outcome: "created", code: null, role: "dispatcher", run_id: "r", ws: null, session_id: "s", title: "", project_path: "", account: "" };
+    await wait(6000);
+    expect([manual().text.brief, manual().launchedBrief, isLocked(), w.check()]).toEqual(["新的", null, false, []]);
+  });
+
+  it("手動原文在 → 收件匣開成 → 提案開成：兩格與提醒都不變", async () => {
+    w.type({ name: "地端AI", brief: "用過的" });
+    await w.launch("created");
+    expect(isUsedShown()).toBe(true);
+    await w.launchCard("inbox");
+    await w.launchCard("proposal");
+    expect(w.sidecar.cards).toBe(3);      // 兩張真的都開了
+    expect([manual().text, manual().launchedBrief, w.check()]).toEqual([{ name: "地端AI", brief: "用過的" }, "用過的", []]);
+  });
+
+  it("開成 → 只改名字 → 清空第一句話：新名字還在", async () => {
+    w.type({ name: "整理舊案", brief: "X" });
+    await w.launch("created");
+    w.type({ name: "十二月交接" });
+    w.clear();
+    expect([manual().text, w.check()]).toEqual([{ name: "十二月交接", brief: "" }, []]);
+  });
+
+  it("開成 → 換成純空白再開成 → 關面板再打開：不說用過了", async () => {
+    w.type({ brief: "X" });
+    await w.launch("created");
+    expect(isUsedShown()).toBe(true);
+    w.type({ brief: "   " });
+    await w.launch("created");
+    w.closePanel();
+    await w.openPanel();
+    expect([w.book.created, manual().text.brief, manual().launchedBrief, isUsedShown(), w.check()]).toEqual([2, "   ", null, false, []]);
+  });
+});
+
+describe("清空第一句話：按下去時重新檢查", () => {
+  it("還沒用過的字、已經改過的字、鎖住的時候：都不做", async () => {
+    w.type({ brief: "X" });
+    w.clear();
+    expect(manual().text.brief).toBe("X");
+    await w.launch("created");
+    w.type({ brief: "Y" });
+    w.clear();
+    expect(manual().text.brief).toBe("Y");
+    w.type({ brief: "X" });
+    await w.launch("timeout");
+    w.clear();
+    expect([manual().text.brief, w.check()]).toEqual(["X", []]);
+  });
+});
+
+describe("預覽是不是眼前的內容", () => {
+  const isCurrent = () => manual().draft !== null && isManualCurrent(manual().draft!.item);
+  const hold = () => {
+    const releases: (() => void)[] = [];
+    const real = vi.mocked(fetchManualDraft).getMockImplementation()!;
+    vi.mocked(fetchManualDraft).mockImplementation(async (...args) => { const answer = await real(...args); await new Promise<void>((r) => { releases.push(r); }); return answer; });
+    return releases;
+  };
+  const release = (r: () => void) => act(async () => { r(); });
+
+  it("更新帶原本的編號；失敗就拿掉舊的，改回舊字也不能開始", async () => {
+    w.type({ brief: "舊" });
+    await w.openDraft();
+    expect(isCurrent()).toBe(true);
+    w.type({ brief: "新" });
+    expect(isCurrent()).toBe(false);
+    await w.update();
+    expect([vi.mocked(fetchManualDraft).mock.lastCall!.slice(2), isCurrent()]).toEqual([["新", "m1"], true]);
+    w.sidecar.isUp = false;
+    await w.update();
+    w.type({ brief: "舊" });
+    expect([manual().draft, manual().draftProblem, isCurrent()]).toEqual([null, "failed", false]);
+  });
+
+  it("等回應時又改字：回來的那份照樣顯示，不能開始；改回送出時的字就可以", async () => {
+    w.type({ brief: "一" });
+    await w.openDraft();
+    const releases = hold();
+    w.type({ brief: "二" });
+    const updating = w.update();
+    await wait();
+    expect([manual().isUpdating, manual().draft?.sentBrief, isCurrent()]).toEqual([true, "一", false]);
+    w.type({ brief: "一" });
+    expect(isCurrent()).toBe(false);                 // 更新中，改回舊卡片的字也不行
+    w.type({ brief: "三" });
+    await release(releases[0]);
+    await updating;
+    expect([manual().draft?.sentBrief, isCurrent()]).toEqual(["二", false]);
+    w.type({ brief: "二" });
+    expect(isCurrent()).toBe(true);
+  });
+
+  it.each(["再更新一次", "關面板", "換語言", "背景服務換過"])("晚到的回應不算數：%s", async (what) => {
+    w.type({ brief: "一" });
+    await w.openDraft();
+    const releases = hold();
+    w.type({ brief: "二" });
+    void w.update();
+    await wait();
+    if (what === "再更新一次") {
+      w.type({ brief: "三" });
+      void w.update();
+      await wait();
+      await release(releases[1]);
+      expect(manual().draft?.sentBrief).toBe("三");
+      await release(releases[0]);
+      expect([manual().draft?.sentBrief, isCurrent()]).toEqual(["三", true]);
+      return;
+    }
+    if (what === "關面板") w.closePanel();
+    if (what === "換語言") await act(async () => { await i18n.changeLanguage("en"); });
+    if (what === "背景服務換過") await w.restart();
+    await release(releases[0]);
+    expect([manual().draft, manual().isUpdating]).toEqual([null, false]);
+  });
+
+  it("太長、忙、連不上：各記各的原因，原文都還在", async () => {
+    for (const [brief, isUp, problem] of [["字".repeat(131_073), true, "too_big"], ["x", false, "failed"]] as const) {
+      w.type({ brief });
+      w.sidecar.isUp = isUp;
+      await w.update();
+      expect([manual().draftProblem, manual().draft, manual().text.brief === brief]).toEqual([problem, null, true]);
+    }
+  });
+});
+
+describe("名字", () => {
+  const typeName = (name: string) => w.type({ name });
+
+  it("停下來一會兒才問，只認最後一次；檢查的不是現在這幾個字就不能用", async () => {
+    typeName("地");
+    await wait(NAME_CHECK_DELAY_MS - 1);
+    typeName("地端AI");
+    await wait(NAME_CHECK_DELAY_MS - 1);
+    expect([vi.mocked(checkName).mock.calls.length, isNameReady()]).toEqual([0, false]);
+    await wait(1);
+    expect([vi.mocked(checkName).mock.calls.map((c) => c[1]), isNameReady(), effectiveName()]).toEqual([["地端AI"], true, "地端AI"]);
+    typeName("地端AIx");
+    expect(isNameReady()).toBe(false);                // 還是上一個名字的結果
+  });
+
+  it("先問的晚回來：不蓋掉後問的", async () => {
+    const releases: (() => void)[] = [];
+    const real = vi.mocked(checkName).getMockImplementation()!;
+    vi.mocked(checkName).mockImplementation(async (port, name) => { await new Promise<void>((r) => { releases.push(r); }); return real(port, name); });
+    typeName("一");
+    await wait(300);
+    typeName("二");
+    await wait(300);
+    await act(async () => { releases[1](); });
+    expect(effectiveName()).toBe("二");
+    await act(async () => { releases[0](); });
+    expect([manual().nameCheck?.raw, isNameReady()]).toEqual(["二", true]);
+  });
+
+  it("清空就是沒填：不用問，也不沿用上一次的結果；只有空白的有效名字是空的", async () => {
+    typeName("地端AI");
+    await wait(300);
+    typeName("");
+    expect([isNameReady(), effectiveName()]).toEqual([true, ""]);
+    await wait(300);
+    expect(checkName).toHaveBeenCalledTimes(1);
+    typeName("  ");
+    expect(isNameReady()).toBe(false);
+    await wait(300);
+    expect([isNameReady(), effectiveName()]).toEqual([true, ""]);
+  });
+
+  it("不合格不能用；問不到也不能用，讀到新的狀態就自動再問一次", async () => {
+    typeName("這個名字超過十二個字一定不能用");
+    await wait(300);
+    expect([isNameReady(), manual().nameCheck]).toEqual([false, { raw: "這個名字超過十二個字一定不能用", name: "", problem: "too_long", max: 12 }]);
+    await wait(2000);
+    expect(checkName).toHaveBeenCalledTimes(1);        // 不合格的不再問
+    w.sidecar.isUp = false;
+    typeName("地端AI");
+    await wait(300);
+    expect([isNameReady(), manual().nameCheck?.problem]).toEqual([false, "unknown"]);
+    await wait(6000);
+    expect(checkName).toHaveBeenCalledTimes(2);        // 還沒讀到新的狀態
+    w.sidecar.isUp = true;
+    await wait(2100);
+    expect([isNameReady(), effectiveName()]).toEqual([true, "地端AI"]);
+  });
+
+  it("長到背景服務不收：算不合格，不一直重問", async () => {
+    const { DispatchError } = await import("./dispatchApi");
+    vi.mocked(checkName).mockRejectedValue(new DispatchError("invalid_request", 422));
+    typeName("x".repeat(131_073));
+    await wait(300);
+    expect([isNameReady(), manual().nameCheck?.problem]).toEqual([false, "too_big"]);
+    await wait(6000);
+    expect(checkName).toHaveBeenCalledTimes(1);
+  });
+
+  it("檢查中按不了開始；框開著時改名字，框不作廢，送出的是框上那個", async () => {
+    await w.openDraft();
+    await wait(1100);
+    act(() => { useDispatchStore.getState().editManual({ name: "地端AI" }); scheduleNameCheck(); });
+    w.book.text.name = "地端AI";
+    const start = () => document.querySelector<HTMLButtonElement>(".dispatch-draft .dispatch-btn-primary")!;
+    expect(start().disabled).toBe(true);
+    await wait(300);
+    expect(start().disabled).toBe(false);
+    await w.start();
+    const { asking } = useDispatchStore.getState();
+    expect(asking!.name).toBe("地端AI");
+    act(() => { useDispatchStore.getState().editManual({ name: "後來的" }); });
+    await w.go();                                     // 送出的內容由 book 比：帳上仍是開框時的名字
+    expect([w.book.sent, w.book.wrong]).toEqual([1, []]);
+    expect(manual().text.name).toBe("後來的");
+    w.book.text.name = "後來的";
+  });
+});

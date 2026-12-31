@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { AlertTriangle } from "lucide-react";
 import { DndContext, DragOverlay, PointerSensor, pointerWithin, useSensor, useSensors, type DragEndEvent, type DragStartEvent } from "@dnd-kit/core";
@@ -10,6 +10,7 @@ import { useAppStore } from "./store/useAppStore";
 import { useDispatchStore } from "./store/useDispatchStore";
 import { useDispatchLaunches } from "./lib/dispatchLaunch";
 import { useDispatchPoller } from "./lib/dispatchPoll";
+import { useCoverFlags } from "./lib/useCoverFlags";
 import { dispatcherRunId, isDispatcherGone, needsCloseConfirm } from "./lib/liveTab";
 import { displayTabTitle } from "./lib/tabTitle";
 import { Sidebar } from "./components/Sidebar";
@@ -149,7 +150,6 @@ function App() {
   const requestCloseTab = useAppStore((s) => s.requestCloseTab);
   const pendingCloseTabId = useAppStore((s) => s.pendingCloseTabId);
   const setPendingCloseTab = useAppStore((s) => s.setPendingCloseTab);
-  const setModalOpen = useAppStore((s) => s.setModalOpen);
   // 只取 pending tab 的標題（primitive string|null，避免訂閱整個 tabs 陣列、在 activity churn 時狂 re-render）。
   // 回 null＝框該收掉：驅動「框是否顯示」與下方懸空清理。判斷式與 store requestCloseTab 一致：
   // status==="ready" && sessionId（working/idle 等 ready 子狀態都續顯示）；tab 變 offline/ended/消失 → null
@@ -168,7 +168,11 @@ function App() {
   // string | boolean | null。不要加型別註記：畫確認框時 TypeScript 靠這個常數的推導把 pendingCloseTabId、
   // pendingTitle 收窄成 string，寫成 `: boolean` 就失去收窄、編譯失敗
   const closeConfirmOpen = pendingCloseTabId !== null && pendingTitle !== null;
-  const isAskingLaunch = useDispatchStore((s) => s.asking !== null);
+  // 任一 modal 開啟 → 寫進 store 的旗標，供 Terminal 的拖檔 drop gate 判定（modal 期間 drop no-op，
+  // design §5；drop 穿透背景 terminal 會破壞 modal 語義）。App 是所有 modal 的開關來源 → 唯一寫入者。
+  // 關閉確認框的「開啟」＝ closeConfirmOpen（與 render 顯示條件一致）。
+  const isAskingLaunch = useCoverFlags(
+    !splashDone || showSettings || showPicker || vaultWorkspaceTarget !== null || showOnboarding || closeConfirmOpen);
   const claudeFound = useAppStore((s) => s.claudeFound);
   const permissionError = useAppStore((s) => s.permissionError);
 
@@ -289,16 +293,6 @@ function App() {
   useEffect(() => {
     if (pendingCloseTabId && pendingTitle === null) setPendingCloseTab(null);
   }, [pendingCloseTabId, pendingTitle, setPendingCloseTab]);
-
-  // 任一 modal 開啟 → 寫進 store 單一旗標，供 Terminal 的拖檔 drop gate 判定（modal 期間 drop no-op，
-  // design §5；drop 穿透背景 terminal 會破壞 modal 語義）。App 是所有 modal 的開關來源 → 唯一寫入者。
-  // 關閉確認框的「開啟」＝ closeConfirmOpen（與 render 顯示條件一致）。
-  // 用 useLayoutEffect：paint 前同步更新旗標，避免「modal 開啟到旗標寫入」之間的 drop 漏判（Codex 階段3）。
-  useLayoutEffect(() => {
-    const isCovered = !splashDone || showSettings || showPicker || vaultWorkspaceTarget !== null || showOnboarding || closeConfirmOpen;
-    useAppStore.setState({ isCovered });
-    setModalOpen(isCovered || isAskingLaunch);
-  }, [splashDone, showSettings, showPicker, vaultWorkspaceTarget, showOnboarding, closeConfirmOpen, isAskingLaunch, setModalOpen]);
 
   // 調度面板的輪詢掛在這裡：面板開不開都要讀得到
   useDispatchPoller();

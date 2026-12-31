@@ -71,6 +71,8 @@ export interface Attempt extends Moment {
   link: number;
   /** sending＝還在等回應；unknown＝沒收到回應，要去問結果。 */
   phase: "sending" | "unknown";
+  /** 只有手動的有：確認的那份裡有沒有第一句話。空白由 sidecar 判斷，這裡不自己看。 */
+  hasBrief?: boolean;
 }
 
 /** 這個畫面得到的結果、它是哪一版內容的、比哪一次讀取晚。 */
@@ -151,6 +153,8 @@ export interface Asking {
   wasUnseen: boolean;        // 較早的請求換過版：框一成立就算看過新的內容
   onSent: () => void;
   onRefused: (reason: AskRefusal) => void;
+  name: string;              // 使用者取的名字，開框那一刻就固定。手動以外是空字串
+  isReused: boolean;         // 第一句話和上次開成的那段相同，要提醒。同樣在開框時固定
   hasSettled: boolean;       // 畫出來、量過、正式成立了；清掉之後仍是真
   isSpoiled: boolean;        // 中間失效過，變回來也不算
   stop: () => void;          // 停掉這一次自己的監看
@@ -160,8 +164,38 @@ export interface Asking {
  *  記發生的時刻：面板關掉再開，只說剩下的時間。opened 記是哪一個程序：它的分頁收掉了就不能再叫人去找。 */
 export type HeadNote = { at: Moment } & ({ text: "changed" } | { text: "opened"; sessionId: string });
 
+/** 使用者寫的兩格，原文。 */
+export interface ManualText { name: string; brief: string }
+/** 名字檢查的結果。`raw`＝問的是哪一份原文；`problem` 除了 sidecar 的代碼，還有 unknown（問不到）與 too_big（長到不收）。 */
+export interface NameCheck { raw: string; name: string; problem: string | null; max: number }
+/** 新的總調度的預覽。`sentBrief`＝要這一份時送出的原文，和現在那一格相同才算是眼前的內容。 */
+export interface ManualDraft { item: LaunchItem; lang: DispatchLang; bootId: string; sentBrief: string }
+export type DraftProblem = "busy" | "too_big" | "failed";
+
+/** 新的總調度。只在記憶體：背景服務重啟、換語言、關面板都不動使用者寫的字。 */
+export interface Manual {
+  text: ManualText;                 // 只有 `editManual` 可以寫
+  launchedBrief: string | null;     // 最近一次開成的第一句話，只用來提醒「用過了」；那次沒寫就是 null
+  nameCheck: NameCheck | null;
+  draft: ManualDraft | null;
+  isUpdating: boolean;              // 正在等預覽回來
+  draftProblem: DraftProblem | null;      // 為什麼拿不到預覽
+}
+
+/** 有一個新的總調度還不知道開成了沒。這時再拿一份新的去開，可能開出兩個；兩格原文也鎖住，直到有結果。 */
+export const isManualPending = (attempts: Record<string, Attempt>) => Object.values(attempts).some((a) => a.item.kind === "manual");
+
+/** 正在確認的是手動的那一次就作廢，之後改回來也不算。直接記在那一次上面：監看可能漏看中間變過的那一下。 */
+function spoilManual(confirming: Asking | null): void {
+  if (confirming?.items[0].kind === "manual") confirming.isSpoiled = true;
+}
+
 interface DispatchStore {
   asking: Asking | null;            // 只有 dispatchLaunch.ts 可以寫
+  /** 正在確認的這一次，和 `asking` 一起開始，但留到真的送出或作廢為止：`asking` 收框時就清掉了，
+   *  到送出之前還有一段會通知別人。只有 dispatchLaunch.ts 可以寫。 */
+  confirming: Asking | null;
+  manual: Manual;
   isAskReady: boolean;              // 正在確認的這一次已經成立：框看得見、可以按
   headNote: HeadNote | null;        // 標題列上的一句話
   data: DispatchState | null;       // null＝這次連上的 sidecar 還沒成功回過
@@ -183,6 +217,12 @@ interface DispatchStore {
   /** 使用者看過每張卡片的哪一版（指紋），鍵帶著啟動編號。放在這裡而不是卡片裡：卡片從清單消失一輪再回來也要記得。 */
   seen: Record<string, string>;
   isMoving: boolean;                      // 按鈕的位置剛變過：這時按下的不算
+  /** 改使用者寫的字，只有這一條路。正在送出、還不知道結果時不能改，回 false。 */
+  editManual: (change: Partial<ManualText>) => boolean;
+  /** 清空用過的第一句話，不動名字。那一格已經不是用過的那段就不做。 */
+  clearUsedBrief: () => boolean;
+  /** 換掉預覽、或開始要新的。只有 manualDraft.ts 呼叫。 */
+  setManualDraft: (draft: ManualDraft | null, isUpdating: boolean, problem?: DraftProblem | null) => void;
   resetForSidecar: () => void;
   /** `asked`＝送出這次讀取的當下的 `pendingEnds`（同一個陣列）：回來的內容可能比之後發生的事還舊。
    *  回傳有沒有採用。 */
@@ -217,8 +257,30 @@ export const useDispatchStore = create<DispatchStore>((set, get) => ({
   seen: {},
   isMoving: false,
   asking: null,
+  confirming: null,
   isAskReady: false,
   headNote: null,
+  manual: { text: { name: "", brief: "" }, launchedBrief: null, nameCheck: null, draft: null, isUpdating: false, draftProblem: null },
+
+  editManual: (change) => {
+    const { attempts, confirming, manual: { text } } = get();
+    if (isManualPending(attempts)) return false;
+    const next = { ...text, ...change };
+    // 作廢與寫入緊接著，中間不通知任何人。名字在開框時就固定了，改它不影響這一次
+    if (next.brief !== text.brief) spoilManual(confirming);
+    set((s) => ({ manual: { ...s.manual, text: next } }));
+    return true;
+  },
+
+  clearUsedBrief: () => {
+    const { text, launchedBrief } = get().manual;
+    return text.brief === launchedBrief && get().editManual({ brief: "" });
+  },
+
+  setManualDraft: (draft, isUpdating, draftProblem = null) => {
+    spoilManual(get().confirming);
+    set((s) => ({ manual: { ...s.manual, draft, isUpdating, draftProblem } }));
+  },
 
   bootIsGone: (port, bootId) => {
     goneBoots.add(bootKey(port, bootId));

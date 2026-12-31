@@ -6,11 +6,12 @@ import { useTranslation } from "react-i18next";
 import i18n from "../i18n";
 import { useAppStore } from "../store/useAppStore";
 import {
-  elapsed, isBootGone, MAX_OPERABLE_AGE_MS, now, useDispatchStore, type Arrival, type Asking, type AskRefusal, type Attempt, type HeadNote, type Place,
+  elapsed, isBootGone, isManualPending, MAX_OPERABLE_AGE_MS, now, useDispatchStore, type Arrival, type Asking, type AskRefusal, type Attempt, type HeadNote, type Place,
 } from "../store/useDispatchStore";
-import { DispatchError, postLaunch, settleAttempt, type DispatchLang, type DispatchState, type LaunchItem, type LaunchResult } from "./dispatchApi";
+import { DispatchError, postLaunch, settleAttempt, type DispatchLang, type DispatchState, type LaunchItem, type LaunchRequestItem, type LaunchResult } from "./dispatchApi";
 import { countReads, currentLang, onPoll, readAgain } from "./dispatchPoll";
 import { settleClosings } from "./dispatchWork";
+import { forgetDraftRequests, retryNameCheck } from "./manualDraft";
 
 /** 一次最多同意幾筆，和 sidecar 相同。 */
 export const LAUNCH_BATCH_MAX = 6;
@@ -21,7 +22,7 @@ type CardRef = Pick<LaunchItem, "kind" | "run_id" | "id">;
 export const cardKey = (item: CardRef) => `${item.kind}:${item.kind === "proposal" ? item.run_id : ""}:${item.id}`;
 
 /** 開好了或可能開過：這一張永遠不能再按。 */
-const isFinal = (result: LaunchResult | null | undefined) =>
+export const isFinal = (result: LaunchResult | null | undefined) =>
   result?.outcome === "created" || result?.code === "start_lost";
 
 export type AttemptStatus = "none" | "sending" | "unknown" | LaunchResult;
@@ -70,8 +71,24 @@ export function isOffered(item: LaunchItem): boolean {
     && status !== "sending" && status !== "unknown" && !(typeof status === "object" && isFinal(status));
 }
 
-/** 有一個新的總調度還不知道開成了沒。這時再拿一份新的去開，可能開出兩個。 */
-export const isManualPending = (attempts: Record<string, Attempt>) => Object.values(attempts).some((a) => a.item.kind === "manual");
+/** 這張預覽是不是用眼前那一格的字要來的。比的是兩份原文，不拿 sidecar 整理過的字來比：
+ *  改了又改回來就還是同一份，不用再要一次。 */
+export function isManualCurrent(item: LaunchItem): boolean {
+  const { draft, text, isUpdating } = useDispatchStore.getState().manual;
+  return draft?.item === item && draft.sentBrief === text.brief && !isUpdating;
+}
+
+/** 名字可以用：沒填，或檢查過的就是現在這幾個字而且沒有問題。 */
+export function isNameReady(): boolean {
+  const { text: { name }, nameCheck } = useDispatchStore.getState().manual;
+  return name === "" || (nameCheck?.raw === name && nameCheck.problem === null);
+}
+
+/** 會用的名字。沒填就是空字串，不沿用上一次檢查的結果。 */
+export function effectiveName(): string {
+  const { text, nameCheck } = useDispatchStore.getState().manual;
+  return text.name === "" ? "" : nameCheck?.name ?? "";
+}
 
 /** 開好了，卡片只剩一條。 */
 export const isDone = (item: LaunchItem) => {
@@ -82,7 +99,7 @@ export const isDone = (item: LaunchItem) => {
 /** 現在按「同意」有沒有用。給畫面決定按鈕要不要停用。
  *  不看 `isMoving`：按到別張最多打開確認框，框上認得出是哪一張。會改寫紀錄的（看過了、勾選）由它們自己看。 */
 export function canLaunch(item: LaunchItem, lang = useDispatchStore.getState().sent?.lang): boolean {
-  return !useAppStore.getState().isCovered && isLaunchable(item, lang);
+  return !useAppStore.getState().isCovered && isLaunchable(item, lang) && (item.kind !== "manual" || isNameReady());
 }
 
 /** 這一張現在能不能開。`lang` 是這張卡片用哪個語言組的：換了語言，前言就和使用者看到的不同。
@@ -90,20 +107,29 @@ export function canLaunch(item: LaunchItem, lang = useDispatchStore.getState().s
  *  不看 `isMoving`：確認框開著時它一直是真，看了的話確認會被自己的框擋掉。 */
 function isLaunchable(item: LaunchItem, lang: DispatchLang | undefined): boolean {
   const store = useDispatchStore.getState();
-  return isOffered(item) && lang === currentLang() && !(item.kind === "manual" && isManualPending(store.attempts))
+  return isOffered(item) && lang === currentLang()
+    && (item.kind !== "manual" || (isManualCurrent(item) && !isManualPending(store.attempts)))
     && (item.kind === "proposal" ? store.isRunOperable(item.run_id) : store.canAct());
 }
 
 /** 送出確認過的卡片，順序就是開的順序。回傳送出幾筆：有一筆不能送就整批不送，不然少了哪幾張沒有人會說。
- *  不匯出：只有 `confirmAsk` 可以呼叫。 */
-function launchItems(items: LaunchItem[], lang: DispatchLang): number {
+ *  不匯出：只有 `confirmAsk` 可以呼叫。
+ *
+ *  寫入 `attempts` 那一刻，這次開工就成立了：手動的兩格原文從那時起鎖住。寫入會同步通知別人，
+ *  所以請求要先組好，之後不再讀 store，也不再問能不能開（會看到自己剛寫的那一筆）。 */
+function launchItems(ask: Asking): number {
   const { port } = useAppStore.getState();
   const { data, link } = useDispatchStore.getState();
-  const ready = items.slice(0, LAUNCH_BATCH_MAX);
-  if (port === null || data === null || ready.length === 0 || !ready.every((item) => isLaunchable(item, lang))) return 0;
+  const { items, lang } = ask;
+  if (port === null || data === null || items.length === 0 || ask.isSpoiled || !items.every((item) => isLaunchable(item, lang))) return 0;
 
-  const attempts = ready.map(({ kind, run_id, id, title, fingerprint }): Attempt => ({
+  const attempts = items.map(({ kind, run_id, id, title, fingerprint, snapshot }): Attempt => ({
     attemptId: crypto.randomUUID(), item: { kind, run_id, id }, title, fingerprint, port, bootId: data.boot_id, link, phase: "sending", ...now(),
+    ...(kind === "manual" ? { hasBrief: snapshot!.brief !== "" } : {}),
+  }));
+  // 名字與第一句話用確認框綁定的那一份。其他種類不能帶這兩欄，帶了會被拒絕
+  const requests = items.map(({ kind, run_id, id, fingerprint, snapshot }, i): LaunchRequestItem => ({
+    kind, run_id, id, fingerprint, attempt_id: attempts[i].attemptId, ...(kind === "manual" ? { name: ask.name, brief: snapshot!.brief } : {}),
   }));
   // 同一刻就記下：連按兩下時，第二下看得到第一下
   const manual = attempts.find((a) => a.item.kind === "manual");
@@ -113,13 +139,10 @@ function launchItems(items: LaunchItem[], lang: DispatchLang): number {
     // 手動的每次都是新編號：又試一次，前一次「可以再試」的說明就過時了。可能開過的那種留著
     const isRetried = (key: string) => key.startsWith("manual:") && !isFinal(results[key].result);
     if (manual) Object.keys(results).filter(isRetried).forEach((key) => delete results[key]);
-    return { results, lastManualKey: manual ? cardKey(manual.item) : s.lastManualKey, attempts: { ...s.attempts, ...Object.fromEntries(attempts.map((a) => [cardKey(a.item), a])) } };
+    return { confirming: null, results, lastManualKey: manual ? cardKey(manual.item) : s.lastManualKey, attempts: { ...s.attempts, ...Object.fromEntries(attempts.map((a) => [cardKey(a.item), a])) } };
   });
 
-  void postLaunch(port, data.boot_id, lang, ready.map(({ kind, run_id, id, fingerprint, snapshot }, i) => ({
-    kind, run_id, id, fingerprint, attempt_id: attempts[i].attemptId,
-    ...(kind === "manual" ? { name: "", brief: snapshot!.brief } : {}),      // 送回的是確認過的那一份；其他種類帶了會被拒絕
-  })))
+  void postLaunch(port, data.boot_id, lang, requests)
     .then(({ results }) => {
       attempts.forEach((a) => conclude(a, results.find((r) => r.attempt_id === a.attemptId)));
     })
@@ -127,7 +150,7 @@ function launchItems(items: LaunchItem[], lang: DispatchLang): number {
       if (isBootChanged(e)) forget(attempts);
       else attempts.forEach(markUnknown);      // 逾時、忙、連不上：可能開了也可能沒開，只有 sidecar 知道
     });
-  return ready.length;
+  return items.length;
 }
 
 // ---- 看過哪一版 ----
@@ -208,7 +231,8 @@ const hasWindowChanged = ({ windowWidth, windowHeight, screenX, screenY }: Place
 const listedItems = (data: DispatchState) => [...data.inbox.items, ...data.runs.flatMap((r) => r.proposals.items)];
 
 /** 這一次現在還算不算數；不算的話回原因。 */
-function whyInvalid({ items, lang, bootId, place, wasUnseen, hasSettled }: Asking): AskRefusal | null {
+function whyInvalid({ items, lang, bootId, place, wasUnseen, hasSettled, isSpoiled }: Asking): AskRefusal | null {
+  if (isSpoiled) return "outdated";      // 可能已經改回原樣，只看現在的內容看不出來
   const { data } = useDispatchStore.getState();
   const { tabs, activeTabId, isCovered } = useAppStore.getState();
   if (hasWindowChanged(place)) return "moved";
@@ -230,24 +254,31 @@ export function askLaunch(
   items: LaunchItem[], from: { opener: HTMLElement; press: Press | null }, on: Pick<Asking, "onSent" | "onRefused">,
   lang = useDispatchStore.getState().sent?.lang,
 ): void {
-  const { data, asking, isMoving, headNote } = useDispatchStore.getState();
-  if (headNote !== null) forgetHeadNote();
+  const { data, confirming, isMoving, headNote, manual } = useDispatchStore.getState();
+  // 標題列的提示過時了。清掉會通知別人，所以沒開成時才單獨清，清完就結束；開成的和開框同一次寫入
+  const refuse = (reason: AskRefusal) => {
+    if (headNote !== null) forgetHeadNote();
+    on.onRefused(reason);
+  };
   const ready = items.slice(0, LAUNCH_BATCH_MAX);
-  if (data === null || lang === undefined || asking !== null || useAppStore.getState().isCovered
-    || ready.length === 0 || !ready.every((item) => isLaunchable(item, lang))) return on.onRefused("outdated");
+  const isManual = ready[0]?.kind === "manual";
+  // `confirming` 比 `asking` 晚清：上一次按了確認、還沒送出去的時候，不能插進另一次
+  if (data === null || lang === undefined || confirming !== null || useAppStore.getState().isCovered
+    || ready.length === 0 || !ready.every((item) => isLaunchable(item, lang)) || (isManual && !isNameReady())) return refuse("outdated");
   // 較早的請求：這一下同時算看過新的內容，會改寫紀錄，所以位置剛變過時不算。其他的沒看過就不能問
   const wasUnseen = !ready.every(isSeenVersion);
-  if (wasUnseen && (ready.length !== 1 || !ready[0].maybe_processed)) return on.onRefused("outdated");
-  if (wasUnseen && isMoving) return on.onRefused("moved");
+  if (wasUnseen && (ready.length !== 1 || !ready[0].maybe_processed)) return refuse("outdated");
+  if (wasUnseen && isMoving) return refuse("moved");
   const place = readPlace();
-  if (place === null || !isRoomy(place)) return on.onRefused("narrow");
-  if (!isAllBelow(GO_BOTTOM) || (from.press !== null && from.press.clientY < GO_BOTTOM + CLEAR_PX)) return on.onRefused("moved");
+  if (place === null || !isRoomy(place)) return refuse("narrow");
+  if (!isAllBelow(GO_BOTTOM) || (from.press !== null && from.press.clientY < GO_BOTTOM + CLEAR_PX)) return refuse("moved");
 
-  const ask: Asking = { ...on, items: ready, lang, bootId: data.boot_id, place, opener: from.opener, wasUnseen, hasSettled: false, isSpoiled: false, stop: () => {} };
+  const ask: Asking = { ...on, items: ready, lang, bootId: data.boot_id, place, opener: from.opener, wasUnseen,
+    name: isManual ? effectiveName() : "", isReused: isManual && manual.text.brief === manual.launchedBrief, hasSettled: false, isSpoiled: false, stop: () => {} };
   const why = whyInvalid(ask);
-  if (why !== null) return on.onRefused(why);
+  if (why !== null) return refuse(why);
   ask.stop = watch(ask);      // 先看著再寫入：寫入時會同步通知別的訂閱者，內容可能就在那時變掉
-  useDispatchStore.setState({ asking: ask, isAskReady: false });
+  useDispatchStore.setState({ asking: ask, confirming: ask, isAskReady: false, headNote: null });
 }
 
 /** 框畫好了、還沒看得見。`isFit`＝件數沒有被切掉、清單看得到。位置都對、條件都還在，才一次寫入「成立」與「看過」。 */
@@ -329,7 +360,7 @@ export const forgetHeadNote = () => useDispatchStore.setState({ headNote: null }
 export function endAsk(ask: Asking): boolean {
   if (useDispatchStore.getState().asking !== ask) return false;
   ask.stop();
-  useDispatchStore.setState({ asking: null, isAskReady: false });
+  useDispatchStore.setState({ asking: null, confirming: null, isAskReady: false });
   return true;
 }
 
@@ -346,12 +377,25 @@ export function confirmAsk(ask: Asking, press: Press | null): void {
   if (goBox(ask.place) === null || (press !== null && (press.clientY < GO_TOP || press.clientY > GO_BOTTOM))) return spoil(ask, "moved");
   const why = whyInvalid(ask);
   if (why !== null) return spoil(ask, why);
-  // 清掉的時候會同步通知訂閱者，內容可能就在那時變掉：繼續看到最後一次判斷完才停
-  useDispatchStore.setState({ asking: null, isAskReady: false });
-  const isGood = !ask.isSpoiled && whyInvalid(ask) === null;
-  ask.stop();
-  if (isGood && launchItems(ask.items, ask.lang) > 0) ask.onSent();
+  let count = 0;
+  try {
+    // 清掉的時候會同步通知訂閱者，內容可能就在那時變掉：繼續看到最後一次判斷完才停
+    useDispatchStore.setState({ asking: null, isAskReady: false });
+    const isGood = whyInvalid(ask) === null;
+    ask.stop();
+    if (isGood) count = launchItems(ask);
+  } finally {
+    release(ask);
+  }
+  if (count > 0) ask.onSent();
   else tellRefused(ask, "outdated");
+}
+
+/** 沒有送出去的這一次也要結束，途中出錯也一樣：留著的話之後都打不開確認框。只清自己的。 */
+function release(ask: Asking): void {
+  if (useDispatchStore.getState().confirming !== ask) return;
+  ask.stop();
+  useDispatchStore.setState({ confirming: null });
 }
 
 const isBootChanged = (e: unknown) => e instanceof DispatchError && e.code === "boot_changed";
@@ -388,6 +432,8 @@ function conclude(attempt: Attempt, result: LaunchResult | undefined): void {
     return;
   }
   const key = cardKey(attempt.item);
+  const isManual = attempt.item.kind === "manual";
+  if (isManual) forgetDraftRequests();
   const arrival: Arrival[] = result.outcome !== "created" ? [] : [{
     bootId: attempt.bootId, runId: result.run_id!, sessionId: result.session_id!, ws: result.ws,
     role: attempt.item.kind === "proposal" ? "worker" : "dispatcher",
@@ -395,7 +441,10 @@ function conclude(attempt: Attempt, result: LaunchResult | undefined): void {
   }];
   useDispatchStore.setState((s) => {
     const { [key]: _done, ...attempts } = s.attempts;
-    return { attempts, results: { ...s.results, [key]: { result, title: attempt.title, fingerprint: attempt.fingerprint, afterSeq: countReads() } }, arrivals: [...s.arrivals, ...arrival] };
+    // 同一次寫入：移除 `attempts` 就解除鎖定，在那之前那一格還是送出的那份。舊編號的預覽不能再用，面板關著也要拿掉
+    const launchedBrief = result.outcome !== "created" ? s.manual.launchedBrief : attempt.hasBrief ? s.manual.text.brief : null;
+    const manual = isManual ? { ...s.manual, launchedBrief, draft: null, isUpdating: false, draftProblem: null } : s.manual;
+    return { attempts, manual, results: { ...s.results, [key]: { result, title: attempt.title, fingerprint: attempt.fingerprint, afterSeq: countReads() } }, arrivals: [...s.arrivals, ...arrival] };
   });
   readAgain();          // 不論開成沒有，卡片與名額都變了
 }
@@ -485,7 +534,11 @@ export function useDispatchLaunches(): void {
     };
     const offs = [
       onPoll(settleUnknown),
-      useDispatchStore.subscribe((s, before) => { if (s.sent !== before.sent) read(before.headNote); }),
+      useDispatchStore.subscribe((s, before) => {
+        if (s.sent === before.sent) return;
+        read(before.headNote);
+        if (s.sent !== null) retryNameCheck();
+      }),
     ];
     return () => offs.forEach((off) => off());
   }, [t]);

@@ -18,6 +18,8 @@ import { now, useDispatchStore, type Asking, type Attempt } from "../store/useDi
 import { AGREE_Y, fakeLaunchLayout, fakeLayout, GO_Y, type LaunchLayout } from "../testing/fakeLayout";
 import { fetchManualDraft, postLaunch, type DispatchState, type LaunchItem } from "./dispatchApi";
 import { askLaunch, confirmAsk, endAsk, endAskAbout, useDispatchLaunches } from "./dispatchLaunch";
+import { requestManualDraft } from "./manualDraft";
+import { manualItem } from "../testing/dispatchFixtures";
 
 const item = (id: string, over: Partial<LaunchItem> = {}): LaunchItem => ({
   kind: "proposal", run_id: "r1", id, title: `標題 ${id}`, mtime: null, state: "pending", blocked: null, maybe_processed: false, fingerprint: `f-${id}`, result: null,
@@ -500,20 +502,24 @@ describe("只認這一次", () => {
     expect(sent()).toEqual([["b"]]);
   });
 
-  it("清掉甲的那一刻同步開出乙：乙自己的監看還在", () => {
+  it("清掉甲的那一刻同步要開乙：甲還沒送出去，當下拒絕；之後再按才開得起來，乙有自己的監看", () => {
     start([item("a"), item("b")]);
     ask("a");
     const onRefused = vi.fn();
+    const askB = () => askLaunch([item("b")], { opener: agree("b"), press: null }, { onSent: () => {}, onRefused });
     let hasAsked = false;
     const off = useDispatchStore.subscribe((s, before) => {
       if (s.asking || !before.asking || hasAsked) return;
       hasAsked = true;
       useDispatchStore.setState({ isMoving: false });
-      askLaunch([item("b")], { opener: agree("b"), press: null }, { onSent: () => {}, onRefused });
+      askB();
     });
     confirm();
     off();
-    expect(sent()).toEqual([["a"]]);
+    expect(hasAsked).toBe(true);
+    expect([sent(), onRefused.mock.calls, store().asking]).toEqual([[["a"]], [["outdated"]], null]);
+    onRefused.mockClear();
+    act(askB);
     expect(store().asking?.items[0].id).toBe("b");
     act(() => { useAppStore.setState({ isCovered: true }); useAppStore.setState({ isCovered: false }); });
     expect(store().asking).toBeNull();
@@ -565,6 +571,336 @@ describe("手動草稿", () => {
       expect(isOpen()).toBe(true);
       act(() => { endAsk(store().asking!); useDispatchStore.setState({ attempts: {} }); });
     }
+  });
+});
+
+describe("手動：確認的那一份與兩格原文", () => {
+  const edit = (brief: string) => store().editManual({ brief });
+  const text = () => store().manual.text.brief;
+  const startButton = () => $(".dispatch-draft .dispatch-btn-primary");
+  const manualSent = () => vi.mocked(postLaunch).mock.calls.flatMap((c) => c[3]).filter((i) => i.kind === "manual");
+  const askB = () => {
+    const on = { onSent: vi.fn(), onRefused: vi.fn() };
+    askLaunch([item("b")], { opener: document.body, press: null }, on);
+    return on;
+  };
+  /** 開工區打開、第一句話是 A、預覽已經回來。 */
+  const ready = async (brief = "A") => {
+    let count = 0;
+    vi.mocked(fetchManualDraft).mockClear().mockImplementation(async (_port, _lang, raw, id) => (
+      { boot_id: "b1", item: manualItem(id ?? `m${(count += 1) === 1 ? "" : count}`, raw) }));
+    start([item("a"), item("b")]);
+    edit(brief);
+    await act(async () => { $(".dispatch-new")!.click(); });
+    pass(1100);
+    expect(startButton()!.disabled).toBe(false);
+  };
+  const pressStart = () => press(startButton(), at(AGREE_Y));
+  /** 現在能再開一次確認，而且那一次有人看著。 */
+  const expectAskable = () => {
+    let on!: ReturnType<typeof askB>;
+    act(() => { on = askB(); });
+    expect(store().asking?.items[0].id).toBe("b");
+    act(() => { useAppStore.setState({ isCovered: true }); useAppStore.setState({ isCovered: false }); });
+    expect([store().asking, store().confirming, on.onRefused.mock.calls]).toEqual([null, null, [["outdated"]]]);
+  };
+  const once = (isNow: (s: ReturnType<typeof store>, before: ReturnType<typeof store>) => boolean, act: () => void) => {
+    const seen = { count: 0, off: () => {} };
+    seen.off = useDispatchStore.subscribe((s, before) => { if (seen.count === 0 && isNow(s, before)) { seen.count += 1; act(); } });
+    return seen;
+  };
+
+  describe("開框之前", () => {
+    it("開得成時，標題列的提示和開框同一次寫入：中間沒有別人插得進來的空檔", async () => {
+      await ready();
+      act(() => { useDispatchStore.setState({ headNote: { text: "changed", at: now() } }); });
+      const seen: boolean[] = [];
+      const off = useDispatchStore.subscribe((s, before) => { if (!s.headNote && before.headNote) seen.push(s.asking !== null && s.confirming === s.asking); });
+      pressStart();
+      off();
+      expect(seen).toEqual([true]);
+    });
+
+    it.each(["清掉提示時", "說沒開成時"])("開不成，%s有人開了乙：甲到此為止，只有乙一個", async (when) => {
+      await ready();
+      act(() => { useDispatchStore.setState({ headNote: { text: "changed", at: now() } }); });
+      act(() => { useDispatchStore.setState({ isMoving: false }); });
+      const watcher = once((s, before) => when === "清掉提示時" && !s.headNote && before.headNote !== null, askB);
+      const onRefused = vi.fn(() => { if (when === "說沒開成時") askB(); });
+      act(() => askLaunch([manualItem("m", "A")], { opener: document.body, press: null }, { onSent: () => {}, onRefused }));      // 不是眼前那一份
+      watcher.off();
+      expect(onRefused.mock.calls).toEqual([["outdated"]]);
+      expect([store().asking?.items[0].id, store().confirming === store().asking]).toEqual(["b", true]);
+      confirm();
+      expect(sent()).toEqual([["b"]]);
+    });
+
+    it("改了又改回來：直接可以開始，不必再要一份", async () => {
+      await ready();
+      act(() => { edit("B"); });
+      expect(startButton()!.disabled).toBe(true);
+      pressStart();
+      act(() => { edit("A"); });
+      expect(startButton()!.disabled).toBe(false);
+      pressStart();
+      confirm();
+      expect(manualSent().map((i) => i.brief)).toEqual(["A"]);
+      expect(fetchManualDraft).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe("從開框到送出之間", () => {
+    type Moment = "開框寫入" | "準備完成" | "確認時收框";
+    const isAt: Record<Moment, Parameters<typeof once>[0]> = {
+      開框寫入: (s, before) => s.asking !== null && before.asking === null,
+      準備完成: (s, before) => s.isAskReady && !before.isAskReady,
+      確認時收框: (s, before) => s.asking === null && before.asking !== null,
+    };
+    const changes: Record<string, () => void> = {
+      改字: () => { edit("B"); },
+      改了又改回: () => { edit("B"); edit("A"); },
+      清空: () => { edit(""); },
+      換成內容相同的另一份: () => { const { draft: d } = store().manual; store().setManualDraft({ ...d!, item: { ...d!.item } }, false); },
+      預覽收掉又放回來: () => { const { draft: d } = store().manual; store().setManualDraft(null, false); store().setManualDraft(d, false); },
+      開始更新又停: () => { const { draft: d } = store().manual; store().setManualDraft(d, true); store().setManualDraft(d, false); },
+    };
+    const cases = (Object.keys(isAt) as Moment[]).flatMap((when) => Object.keys(changes).map((what) => [when, what] as const));
+
+    it.each(cases)("%s的那一刻%s：這一次送不出去，之後還能再開", async (when, what) => {
+      await ready();
+      const watcher = once(isAt[when], changes[what]);
+      pressStart();
+      const old = store().asking;
+      if (old) confirm();
+      watcher.off();
+      expect(watcher.count).toBe(1);
+      if (old) act(() => confirmAsk(old, null));
+      expect([sent(), store().asking, store().confirming, store().attempts]).toEqual([[], null, null, {}]);
+      expectAskable();
+    });
+
+    it.each(Object.keys(changes))("框開著時%s：框收掉，舊的確認按了也沒用", async (what) => {
+      await ready();
+      pressStart();
+      const old = store().asking!;
+      act(changes[what]);
+      expect([store().asking, store().confirming]).toEqual([null, null]);
+      act(() => confirmAsk(old, null));
+      expect(sent()).toEqual([]);
+      expectAskable();
+    });
+
+    it.each(Object.keys(isAt) as Moment[])("%s的那一刻要開乙：乙被拒絕，甲照常送出自己那一份", async (when) => {
+      await ready();
+      let on: ReturnType<typeof askB> | null = null;
+      const watcher = once(isAt[when], () => { on = askB(); });
+      pressStart();
+      confirm();
+      watcher.off();
+      expect(on!.onRefused.mock.calls).toEqual([["outdated"]]);
+      expect(on!.onSent).not.toHaveBeenCalled();
+      expect(manualSent().map((i) => [i.id, i.brief])).toEqual([["m", "A"]]);
+    });
+
+    it("監看漏看 B：更早的訂閱者收到 B 就改回 A，舊確認仍然作廢", async () => {
+      let isArmed = false;
+      const offEarly = useDispatchStore.subscribe((s) => { if (isArmed && s.manual.text.brief === "B") { isArmed = false; edit("A"); } });      // 比監看早登記
+      await ready();
+      pressStart();
+      const old = store().asking!;
+      expect(old).not.toBeNull();
+      const seenByLater: string[] = [];
+      const offLate = useDispatchStore.subscribe((s) => { seenByLater.push(s.manual.text.brief); });      // 比監看晚登記，看到的和它一樣
+      isArmed = true;
+      act(() => { edit("B"); });
+      offEarly();
+      offLate();
+      expect(seenByLater.length).toBeGreaterThan(0);
+      expect(seenByLater).not.toContain("B");                    // 前提：監看真的漏看了
+      expect(text()).toBe("A");
+      expect([store().asking, store().confirming]).toEqual([null, null]);
+      act(() => confirmAsk(old, null));
+      expect(sent()).toEqual([]);
+    });
+
+    it.each([["換掉", false], ["開始更新", true]])("監看漏看預覽%s過：更早的訂閱者馬上放回原本那一份，舊確認仍然作廢", async (_name, isUpdating) => {
+      let original: ReturnType<typeof store>["manual"]["draft"] = null;
+      const offEarly = useDispatchStore.subscribe((s) => {
+        if (original === null || (s.manual.draft === original && !s.manual.isUpdating)) return;
+        const back = original;
+        original = null;
+        store().setManualDraft(back, false);
+      });
+      await ready();
+      pressStart();
+      const old = store().asking!;
+      const { draft: shown } = store().manual;
+      original = shown;
+      const seenByLater: boolean[] = [];
+      const offLate = useDispatchStore.subscribe((s) => { seenByLater.push(s.manual.draft === shown && !s.manual.isUpdating); });
+      act(() => { store().setManualDraft(isUpdating ? shown : null, isUpdating); });
+      offEarly();
+      offLate();
+      expect([seenByLater.length > 0, seenByLater.every(Boolean)]).toEqual([true, true]);      // 前提：監看真的漏看了
+      expect([store().asking, store().confirming]).toEqual([null, null]);
+      act(() => confirmAsk(old, null));
+      expect(sent()).toEqual([]);
+    });
+
+    it("收框的那一刻，監看漏看 B：最後一次判斷也擋得下來", async () => {
+      let isArmed = false;
+      const offEarly = useDispatchStore.subscribe((s, before) => {
+        if (s.manual.text.brief === "B") edit("A");
+        else if (isArmed && s.asking === null && before.asking !== null) { isArmed = false; edit("B"); }
+      });
+      await ready();
+      pressStart();
+      isArmed = true;
+      confirm();
+      offEarly();
+      expect([isArmed, text(), sent(), store().confirming]).toEqual([false, "A", [], null]);
+    });
+
+    it("提案與收件匣的確認：改第一句話、換預覽都不影響", async () => {
+      for (const id of ["a", "i"]) {
+        cleanup();
+        useDispatchStore.setState(useDispatchStore.getInitialState(), true);
+        vi.mocked(postLaunch).mockClear();
+        render(<><Dispatch isActive /><LaunchConfirm /></>);
+        start([item("a")], [letter("i")]);
+        ask(id);
+        act(() => { for (const change of Object.values({ ...changes, 換成內容相同的另一份: () => store().setManualDraft(null, true) })) change(); });
+        expect(isOpen()).toBe(true);
+        confirm();
+        expect(sent()).toEqual([[id]]);
+      }
+    });
+  });
+
+  describe("成立的那一刻", () => {
+    const isCommitted: Parameters<typeof once>[0] = (s, before) => Object.keys(s.attempts).length > 0 && Object.keys(before.attempts).length === 0;
+
+    it("寫入時已經鎖住：原文改不動，預覽與連線怎麼換都改不了送出的那一份；收框與成立同一次寫入", async () => {
+      await ready("看 @x");
+      pressStart();
+      const { items: [asked] } = store().asking!;
+      const answers: unknown[] = [];
+      const watcher = once(isCommitted, () => {
+        answers.push(store().confirming, edit("B"), store().editManual({ name: "新名字" }), store().clearUsedBrief());
+        store().setManualDraft({ item: manualItem("other", "C"), lang: "zh-TW", bootId: "b1", sentBrief: "C" }, false);
+        useAppStore.setState({ port: 2 });
+        store().resetForSidecar();
+      });
+      confirm();
+      watcher.off();
+      expect(answers).toEqual([null, false, false, false]);
+      expect(store().manual.text).toEqual({ name: "", brief: "看 @x" });
+      expect(vi.mocked(postLaunch).mock.calls).toEqual([[1, "b1", "zh-TW", [{
+        kind: "manual", run_id: asked.run_id, id: asked.id, fingerprint: asked.fingerprint, attempt_id: expect.any(String), name: "", brief: "看 ＠x" }]]]);
+      useAppStore.setState({ port: 1 });
+    });
+
+    it("鎖住期間：不去要新的預覽，也開不了另一個手動的", async () => {
+      await ready();
+      pressStart();
+      confirm();
+      vi.mocked(fetchManualDraft).mockClear();
+      await act(async () => { await requestManualDraft(); });
+      expect(fetchManualDraft).not.toHaveBeenCalled();
+      const onRefused = vi.fn();
+      act(() => askLaunch([store().manual.draft!.item], { opener: document.body, press: null }, { onSent: () => {}, onRefused }));
+      expect(onRefused.mock.calls).toEqual([["outdated"]]);
+      expect(manualSent()).toHaveLength(1);
+      expectAskable();
+    });
+  });
+
+  describe("沒有送出去的那一次要收乾淨", () => {
+    const ends: Record<string, () => void> = {
+      取消: () => press($(".launch-cancel"), at(GO_Y)),
+      作廢: () => act(() => { edit("B"); }),
+      最後一次判斷不通過: () => {
+        const watcher = once((s, before) => !s.asking && before.asking !== null, () => { window.screenX = 50; });
+        confirm();
+        watcher.off();
+        window.screenX = 0;
+      },
+      組請求時出錯: () => {
+        const spy = vi.spyOn(crypto, "randomUUID").mockImplementation(() => { throw new Error("壞了"); });
+        expect(() => act(() => confirmAsk(store().asking!, null))).toThrow("壞了");
+        spy.mockRestore();
+      },
+      收框時有訂閱者出錯: () => {
+        const watcher = once((s, before) => !s.asking && before.asking !== null, () => { throw new Error("壞了"); });
+        expect(() => act(() => confirmAsk(store().asking!, null))).toThrow("壞了");
+        watcher.off();
+      },
+    };
+    it.each(Object.keys(ends).flatMap((how) => ["手動", "提案"].map((kind) => [kind, how])))("%s，%s：監看停掉，之後的確認照常", async (kind, how) => {
+      if (kind === "提案" && how === "作廢") return;      // 改第一句話不影響提案，上面有自己的一條
+      await ready();
+      pass(3000);
+      const before = vi.getTimerCount();
+      if (kind === "手動") pressStart();
+      else ask("a");
+      const old = store().asking!;
+      expect(vi.getTimerCount()).toBeGreaterThan(before);
+      ends[how]();
+      pass(1100);
+      expect([store().asking, store().confirming, sent(), vi.getTimerCount()]).toEqual([null, null, [], before]);
+      act(() => confirmAsk(old, null));
+      expect(sent()).toEqual([]);
+      arrive(state([item("a"), item("b")]));      // 上面等太久，內容太舊了
+      expectAskable();
+    });
+
+    it("舊的那一次晚到的動作，收不掉新的", async () => {
+      await ready();
+      pressStart();
+      const old = store().asking!;
+      press($(".launch-cancel"), at(GO_Y));
+      act(() => { askB(); });
+      act(() => { confirmAsk(old, null); expect(endAsk(old)).toBe(false); endAskAbout(old.items[0]); });
+      expect([store().asking?.items[0].id, store().confirming === store().asking]).toEqual(["b", true]);
+    });
+  });
+
+  describe("有結果的那一刻", () => {
+    const answer = (over: object) => vi.mocked(postLaunch).mockImplementation(async (_p, _b, _l, items) => ({ boot_id: "b1", results: items.map((i) => (
+      { attempt_id: i.attempt_id, outcome: "created", code: null, role: "dispatcher", run_id: "r9", ws: null, session_id: "s9", title: "", project_path: "", account: "", ...over })) }) as never);
+    const isDone: Parameters<typeof once>[0] = (s, before) => Object.keys(s.attempts).length === 0 && Object.keys(before.attempts).length > 0;
+    const launch = async () => { pressStart(); await act(async () => { fireEvent.click($(".launch-go")!, at(GO_Y)); }); };
+
+    it("開成：解鎖、記下用過的、拿掉預覽是同一次寫入；通知途中改的新字不受影響", async () => {
+      await ready();
+      answer({});
+      const seen: unknown[] = [];
+      const watcher = once(isDone, () => { seen.push(store().manual.launchedBrief, store().manual.draft, edit("新的")); });
+      await launch();
+      watcher.off();
+      expect(seen).toEqual(["A", null, true]);
+      expect([text(), store().manual.launchedBrief]).toEqual(["新的", "A"]);
+    });
+
+    it("沒開成：用過的那一段不變，原文還在", async () => {
+      await ready();
+      answer({ outcome: "failed", code: "start_lost", session_id: null });
+      await launch();
+      expect([text(), store().manual.launchedBrief, store().manual.draft]).toEqual(["A", null, null]);
+    });
+
+    it("只有空白的第一句話不算用過：整理過是空的，就不記", async () => {
+      await ready("用過的");
+      answer({});
+      await launch();
+      expect(store().manual.launchedBrief).toBe("用過的");
+      act(() => { edit(" \n "); });
+      await act(async () => { $(".dispatch-new")!.click(); });
+      pass(1100);
+      await launch();
+      expect(manualSent().map((i) => i.brief)).toEqual(["用過的", ""]);
+      expect([text(), store().manual.launchedBrief]).toEqual([" \n ", null]);
+    });
   });
 });
 

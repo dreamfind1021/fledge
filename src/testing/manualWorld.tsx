@@ -1,0 +1,214 @@
+// 新的總調度的兩格原文：把使用者、背景服務與畫面能做的事都做成一個一個動作，隨便怎麼排都行。
+// 該看到什麼由 `book` 自己記，不問正式程式；測試檔要換掉 `dispatchApi` 的那幾個函式（見 lib/manualText.*.test.tsx）。
+import { act, cleanup, fireEvent, render } from "@testing-library/react";
+import { vi } from "vitest";
+import i18n from "../i18n";
+import { Dispatch } from "../components/Dispatch";
+import { LaunchConfirm } from "../components/LaunchConfirm";
+import { checkName, DispatchError, fetchDispatchState, fetchManualDraft, postLaunch, settleAttempt, type LaunchResult } from "../lib/dispatchApi";
+import { useDispatchLaunches } from "../lib/dispatchLaunch";
+import { useDispatchPoller } from "../lib/dispatchPoll";
+import { requestManualDraft, scheduleNameCheck } from "../lib/manualDraft";
+import { useCoverFlags } from "../lib/useCoverFlags";
+import { useAppStore } from "../store/useAppStore";
+import { useDispatchStore, type ManualText } from "../store/useDispatchStore";
+import { dispatchState, inboxItem, manualItem, proposalItem } from "./dispatchFixtures";
+import { AGREE_Y, fakeLaunchLayout, GO_Y } from "./fakeLayout";
+
+const store = () => useDispatchStore.getState();
+const at = (clientY: number) => ({ detail: 1, clientX: 700, clientY });
+const $ = (selector: string) => document.querySelector<HTMLButtonElement>(selector);
+export const wait = (ms = 0) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+const press = (el: Element | null, y: number) => act(async () => { if (el) fireEvent.click(el, at(y)); });
+
+/** 掛在 App 的那幾個，和面板開不開無關。 */
+function Hooks() { useCoverFlags(false); useDispatchPoller(); useDispatchLaunches(); return <LaunchConfirm />; }
+
+type Answer = "created" | "failed" | "start_lost" | "timeout";
+interface Pending { id: string; attemptId: string; boot: string; hasBrief: boolean; reply: ((r: LaunchResult | null) => void) | null }
+
+let worlds = 0;
+
+export async function openWorld() {
+  localStorage.clear();
+  fakeLaunchLayout();
+  await i18n.changeLanguage("zh-TW");
+  useDispatchStore.setState(useDispatchStore.getInitialState(), true);
+
+  /** 背景服務現在的樣子。 */
+  const sidecar = { boot: 1, isUp: true, hasProject: true, isEnabled: true, cards: 1, drafts: 0, answer: "created" as Answer, late: null as LaunchResult | null };
+  // 正式程式會一直記得哪一次啟動已經不在，所以每個世界的編號都要不同
+  const mine = (worlds += 1);
+  const bootId = () => `w${mine}-b${sidecar.boot}`;
+  /** 自己記的帳：兩格現在應該是什麼、上次開成的是什麼、有沒有正在等結果的。 */
+  const book = { text: { name: "", brief: "" } as ManualText, launched: null as string | null, pending: null as Pending | null, sent: 0, created: 0, wrong: [] as string[] };
+  let panel: ReturnType<typeof render> | null = null;
+
+  const resultOf = (attemptId: string, over: Partial<LaunchResult>): LaunchResult => ({
+    attempt_id: attemptId, outcome: "created", code: null, role: "dispatcher", run_id: `r-${attemptId}`, ws: null, session_id: `s-${attemptId}`, title: "", project_path: "", account: "", ...over });
+  const FAILED: Partial<LaunchResult> = { outcome: "failed", code: "spawn_failed", session_id: null };
+  const LOST: Partial<LaunchResult> = { outcome: "failed", code: "start_lost", session_id: null };
+  /** 有確定結果了：帳上解除鎖定。 */
+  const close = (result: LaunchResult) => {
+    const { pending } = book;
+    if (pending?.attemptId !== result.attempt_id) return;
+    if (result.outcome === "created") {
+      book.created += 1;
+      book.launched = pending.hasBrief ? book.text.brief : null;
+    }
+    book.pending = null;
+  };
+
+  vi.mocked(fetchDispatchState).mockReset().mockImplementation(async () => {
+    if (!sidecar.isUp) throw new DispatchError(null, 0);
+    // 沒有設定專案、也沒有活著的工作，就是沒啟用
+    const isOn = sidecar.hasProject && sidecar.isEnabled;
+    return dispatchState([proposalItem(`p${sidecar.cards}`)], isOn ? [inboxItem(`i${sidecar.cards}`)] : [], { boot_id: bootId(), enabled: sidecar.isEnabled });
+  });
+  vi.mocked(fetchManualDraft).mockReset().mockImplementation(async (_port, _lang, raw, id) => {
+    if (!sidecar.isUp) throw new DispatchError(null, 0);
+    if (!sidecar.isEnabled) throw new DispatchError("disabled", 400);
+    if (raw.length > 131_072) throw new DispatchError("invalid_request", 422);
+    const item = manualItem(id ?? `m${(sidecar.drafts += 1)}`, raw);
+    return { boot_id: bootId(), item: raw.length > 8000 ? { ...item, blocked: "brief_too_long", snapshot: null } : item };
+  });
+  vi.mocked(checkName).mockReset().mockImplementation(async (_port, name) => {
+    if (!sidecar.isUp) throw new DispatchError(null, 0);
+    return name.trim() === "" ? { name: "", problem: null, max: 12 } : name.length > 12 ? { name: "", problem: "too_long", max: 12 } : { name, problem: null, max: 12 };
+  });
+  vi.mocked(postLaunch).mockReset().mockImplementation(async (_port, boot, _lang, items) => {
+    const [{ kind, id, attempt_id, brief, name }] = items;
+    if (kind !== "manual") return { boot_id: boot, results: items.map((i) => resultOf(i.attempt_id, {})) };
+    book.sent += 1;
+    if (book.pending !== null) book.wrong.push("還在等結果就又開了一個");
+    const want = { brief: manualItem("x", book.text.brief).snapshot!.brief, name: book.text.name.trim() === "" ? "" : book.text.name };
+    if (brief !== want.brief || name !== want.name) book.wrong.push(`送出 ${JSON.stringify({ name, brief })}，那兩格是 ${JSON.stringify(book.text)}`);
+    book.pending = { id, attemptId: attempt_id, boot, hasBrief: want.brief !== "", reply: null };
+    if (sidecar.answer === "timeout") throw new DispatchError(null, 0);
+    const result = resultOf(attempt_id, sidecar.answer === "failed" ? FAILED : sidecar.answer === "start_lost" ? LOST : {});
+    close(result);
+    return { boot_id: boot, results: [result] };
+  });
+  vi.mocked(settleAttempt).mockReset().mockImplementation(async (_port, boot, { attempt_id }) => {
+    if (!sidecar.isUp) throw new DispatchError(null, 0);
+    if (boot !== bootId()) throw new DispatchError("boot_changed", 409);
+    if (sidecar.late === null || sidecar.late.attempt_id !== attempt_id) throw new DispatchError("busy", 503);
+    close(sidecar.late);
+    return { boot_id: boot, result: sidecar.late };
+  });
+
+  const setProject = (path: string) => useAppStore.setState({
+    config: { version: 1, roots: [], accounts: {}, manual_projects: [], project_overrides: {}, ui: { theme: "nightfall" }, dispatcher_project: path } });
+  useAppStore.setState({ ...useAppStore.getInitialState(), startup: "ready", port: 1, backendStatus: "up", tabs: [{ id: "t", kind: "dispatch" }] as never, activeTabId: "t" });
+  setProject("/p/hub");
+  const app = render(<Hooks />);
+
+  /** 改字：鎖住時要改不動。 */
+  const type = (change: Partial<ManualText>) => {
+    const isLocked = book.pending !== null;
+    act(() => {
+      const isTaken = store().editManual(change);
+      if ("name" in change && isTaken) scheduleNameCheck();
+      if (isTaken === isLocked) book.wrong.push(isLocked ? "等結果時改得動" : "沒有在等結果卻改不動");
+    });
+    if (!isLocked) book.text = { ...book.text, ...change };
+  };
+  const go = () => press($(".launch-go"), GO_Y);
+
+  const world = {
+    book, sidecar, type,
+    async openPanel() {
+      if (panel !== null) return;
+      panel = render(<Dispatch isActive />);
+      await wait(1100);
+    },
+    closePanel() { panel?.unmount(); panel = null; },
+    isPanelOpen: () => panel !== null,
+    /** 開工區打開、而且有預覽可以看。 */
+    async openDraft() {
+      await world.openPanel();
+      if ($(".dispatch-new")?.getAttribute("aria-expanded") === "false") await press($(".dispatch-new"), AGREE_Y);
+      await wait();
+    },
+    async toggleDraft() { await press($(".dispatch-new"), AGREE_Y); await wait(); },
+    async update() { await act(async () => { await requestManualDraft(store().manual.draft?.item.id); }); },
+    async start() { await press($(".dispatch-draft .dispatch-btn-primary"), AGREE_Y); },
+    async cancel() { await press($(".launch-cancel"), GO_Y); },
+    async go() { await go(); await wait(); },
+    /** 收件匣或提案的第一張。開過的換一張新的。 */
+    async launchCard(kind: "inbox" | "proposal") {
+      const id = `${kind === "inbox" ? "i" : "p"}${sidecar.cards}`;
+      const button = document.querySelector(`article[aria-label="標題 ${id}"] .dispatch-actions .dispatch-btn-primary`);
+      if (button === null || $(".launch-overlay")) return;
+      await press(button, AGREE_Y);
+      if (!$(".launch-overlay")) return;
+      await go();
+      sidecar.cards += 1;
+      await wait(2000);
+    },
+    clear() {
+      const isAllowed = book.pending === null && book.launched !== null && book.text.brief === book.launched;
+      act(() => { if (store().clearUsedBrief() !== isAllowed) book.wrong.push(`清空應該${isAllowed ? "" : "不"}能做`); });
+      if (isAllowed) book.text = { ...book.text, brief: "" };
+    },
+    async late(over: "created" | "failed") {
+      if (book.pending === null) return;
+      sidecar.late = resultOf(book.pending.attemptId, over === "failed" ? FAILED : {});
+      await wait(4100);
+    },
+    async disconnect() { sidecar.isUp = false; act(() => { useAppStore.setState({ backendStatus: "down" }); }); await wait(2100); },
+    async reconnect() { sidecar.isUp = true; act(() => { useAppStore.setState({ backendStatus: "up" }); }); await wait(4100); },
+    /** 背景服務換了一個：舊的那次不會有答案了。 */
+    async restart() {
+      sidecar.boot += 1;
+      act(() => { store().resetForSidecar(); });
+      await world.reconnect();
+      book.pending = null;
+    },
+    async switchLanguage() { await act(async () => { await i18n.changeLanguage(i18n.language === "en" ? "zh-TW" : "en"); }); await wait(2100); },
+    async setProject(has: boolean) { sidecar.hasProject = has; act(() => setProject(has ? "/p/hub" : "")); await wait(2100); },
+    async setEnabled(isOn: boolean) { sidecar.isEnabled = isOn; await wait(2100); },
+    /** 從頭走到按下「確認開工」。中間缺什麼就補什麼，補不了就算了。 */
+    async launch(answer: Answer) {
+      sidecar.answer = answer;
+      if (answer === "created" && book.pending === null) {      // 真的要開成的，先把擋路的都補好，不然整組可能一次都沒開成
+        if (!sidecar.isUp) await world.reconnect();
+        if (!sidecar.hasProject) await world.setProject(true);
+        if (!sidecar.isEnabled) await world.setEnabled(true);
+        if (book.text.name.length > 12) type({ name: "地端AI" });
+        if (book.text.brief.length > 8000) type({ brief: "短一點" });
+      }
+      await wait(300);                                   // 名字檢查
+      await world.openDraft();
+      if (store().manual.draft?.sentBrief !== book.text.brief) await world.update();
+      await wait(1100);
+      await world.start();
+      await world.go();
+    },
+    /** 帳和 store 對不對得上。 */
+    check(): string[] {
+      const { text, launchedBrief } = store().manual;
+      const wrong = book.wrong.splice(0);
+      if (JSON.stringify(text) !== JSON.stringify(book.text)) wrong.push(`原文是 ${JSON.stringify(text)}，應該是 ${JSON.stringify(book.text)}`);
+      if (launchedBrief !== book.launched) wrong.push(`用過的是 ${JSON.stringify(launchedBrief)}，應該是 ${JSON.stringify(book.launched)}`);
+      return wrong.map((w) => w.slice(0, 300));
+    },
+    close() { panel?.unmount(); app.unmount(); cleanup(); },
+  };
+  await wait(100);
+  await world.openPanel();
+  return world;
+}
+export type World = Awaited<ReturnType<typeof openWorld>>;
+
+/** 固定種子的亂數，失敗時才能照樣重來。 */
+export function seeded(seed: number) {
+  let a = seed;
+  const next = () => {
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  return { pick: <T,>(from: readonly T[]): T => from[Math.floor(next() * from.length)] };
+}

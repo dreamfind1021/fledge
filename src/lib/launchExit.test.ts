@@ -13,6 +13,7 @@ const found = (pattern: RegExp) => Object.fromEntries(
   SOURCES.map(([path, text]) => [path, [...text.matchAll(pattern)].length] as const).filter(([, n]) => n > 0));
 
 const API = "/src/lib/dispatchApi.ts";
+const STORE = "/src/store/useDispatchStore.ts";
 const LAUNCH = "/src/lib/dispatchLaunch.ts";
 const CARDS = "/src/components/DispatchLaunch.tsx";
 const BOX = "/src/components/LaunchConfirm.tsx";
@@ -54,8 +55,23 @@ describe("開工只有一條路", () => {
   });
 
   it("只有 dispatchLaunch 寫得了確認中的那一次", () => {
-    expect(found(/\basking: (ask|null)\b/g)).toEqual({ [LAUNCH]: 3, "/src/store/useDispatchStore.ts": 1 });      // 後者是初始值
+    expect(found(/\basking: (ask|null)\b/g)).toEqual({ [LAUNCH]: 3, [STORE]: 1 });      // 後者是初始值
     expect(found(/\bisAskReady: true\b/g)).toEqual({ [LAUNCH]: 1 });
+  });
+
+  it("正在確認的那一次：開框時寫入，成立、收框、沒送出去時清掉，都在 dispatchLaunch", () => {
+    // 成立（launchItems）、收框（endAsk）、沒送出去（release）各清一次
+    expect(found(/\bconfirming: (ask|null)\b/g)).toEqual({ [LAUNCH]: 4, [STORE]: 1 });      // 後者是初始值
+    expect(bodyOf("launchItems")).toContain("confirming: null");
+  });
+
+  it("使用者寫的兩格只有 editManual 寫得了，預覽只有 manualDraft 換得了", () => {
+    const store = code(RAW[STORE]);
+    // 每一個從舊的 `manual` 組出新的一份的地方：editManual、setManualDraft；名字檢查的結果；開工有結果時
+    expect(found(/\{ \.\.\.(?:s|get\(\))\.manual\b/g)).toEqual({ [STORE]: 2, "/src/lib/manualDraft.ts": 1, [LAUNCH]: 1 });
+    expect(found(/\{ \.\.\.s\.manual,[^}]*\btext\b/g)).toEqual({ [STORE]: 1 });
+    expect(store.slice(store.indexOf("editManual: (change) =>"), store.lastIndexOf("clearUsedBrief: () =>"))).toContain("text: next");
+    expect(Object.keys(found(/\bsetManualDraft\b/g)).sort()).toEqual(["/src/lib/manualDraft.ts", STORE]);
   });
 
   it("正式程式不引用測試用的工具：launchDirectly 會自己把兩步走完", () => {

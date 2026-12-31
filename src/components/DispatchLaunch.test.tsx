@@ -1181,14 +1181,17 @@ describe("新的總調度", () => {
     expect(drafts).toHaveLength(1);
   });
 
-  it("還不知道開成了沒：不能再開一個；換語言、離開面板再回來，提醒都還在", async () => {
+  it("還不知道開成了沒：可以打開來看，不能再開一個；換語言、離開面板再回來，提醒都還在", async () => {
     onLaunch = () => Promise.reject(new TypeError("Failed to fetch"));
     const ui = await open(state({ runs: [] }));
     await openDraft();
     await consent(start());
     expect(text()).toContain(en.status.unknown);
-    expect(button(en.new.button)!.disabled).toBe(true);
-    await openDraft();
+    expect(button(en.new.button)!.disabled).toBe(false);
+    expect(start()).toBeNull();
+    await openDraft();                                     // 收起來
+    await openDraft();                                     // 再打開
+    expect(start()).toBeNull();
     expect(drafts).toHaveLength(1);
     cannotAsk([draftItem({ id: "m2", run_id: "new9" })]);
     await act(async () => { await i18n.changeLanguage("zh-TW"); });
@@ -1201,7 +1204,10 @@ describe("新的總調度", () => {
     render(<Panel />);
     await wait(2000);
     expect(text()).toContain(en.status.unknown);
-    expect(button(en.new.button)!.disabled).toBe(true);
+    await openDraft();
+    expect(start()).toBeNull();
+    expect(drafts).toHaveLength(1);
+    expect(ids()).toEqual([["m1"]]);
   });
 
   it("畫面收掉之後才知道失聯：說明留著，按了知道了才收掉", async () => {
