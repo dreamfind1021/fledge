@@ -11,6 +11,9 @@
 資料夾，那裡的清單說的不是這個分頁；所以查詢前與寫回前各比一次，對不上就不採用。建立時沒取到的一直是
 `unknown`，不拿後來看到的補上。
 
+**設定目錄裡還沒有 `.claude.json` 就不查**：查詢自己會建一份，而剛開的 claude 可能正在建同一個檔。看過之後到查詢
+真的執行之間仍有空檔，檔案剛好在那時被刪掉的話，擋不住。
+
 `_lock` 只在讀寫記憶體的那一下握著，查身分、執行指令時都不握，讀狀態的人不會等查詢。
 """
 from __future__ import annotations
@@ -172,7 +175,7 @@ class _Watcher:
         values: dict[str, tuple[Value, bool]] = {}
         try:
             current = [t for t in members if identity_of(t.config_dir) == identity]
-            if current:
+            if current and os.path.isfile(os.path.join(current[0].config_dir, ".claude.json")):
                 listed = self._ask(current[0].config_dir)
                 # 問的那個目錄中途換掉的話，整份清單都不算
                 if identity_of(current[0].config_dir) == identity:

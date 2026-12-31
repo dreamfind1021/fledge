@@ -53,9 +53,14 @@ class Lab:
     def folder(self, name: str) -> Path:
         path = self.tmp / name
         path.mkdir(parents=True)
-        (path / "code").write_text("0")
-        self.reply([], path)
+        self.fill(path)
         return path
+
+    def fill(self, path: Path) -> None:
+        """已經用過的設定目錄，加上假程式要看的檔。"""
+        (path / "code").write_text("0")
+        (path / ".claude.json").write_text("{}")
+        self.reply([], path)
 
     def reply(self, rows, folder: Path | None = None) -> None:
         """`rows` 是 [(pid, status)]，或原封不動的文字。"""
@@ -167,6 +172,36 @@ def test_a_failed_query_replaces_the_old_answer(lab, break_it):
     break_it(lab)
     assert lab.ask(listed, unlisted) == ["unknown", "unknown"]
     assert attention.read("s1")[1] == 0                      # 是新的一次觀測，不是舊的留著
+
+
+@pytest.mark.parametrize("what", ["missing", "folder", "broken-link"])
+def test_folder_never_used_by_claude_is_not_asked(lab, what):
+    """查詢自己會建 `.claude.json`，不能和剛開的 claude 搶著建。有了之後照常查。"""
+    lab.reply([(101, "waiting")])
+    target, settings = lab.target(), lab.config / ".claude.json"
+    assert lab.ask(target) == ["waiting"]
+    settings.unlink()
+    if what == "folder":
+        settings.mkdir()
+    elif what == "broken-link":
+        settings.symlink_to(lab.tmp / "nowhere")
+    assert lab.ask(target) == ["unknown"] and attention.read("s1")[1] == 0      # 蓋掉先前的答案
+    assert lab.ask(target) == ["unknown"]
+    assert len(lab.calls()) == 1
+
+    if what == "folder":
+        settings.rmdir()
+    elif what == "broken-link":
+        settings.unlink()
+    settings.write_text("{}")
+    assert lab.ask(target) == ["waiting"]
+
+
+def test_settings_kept_elsewhere_through_a_link_count(lab):
+    (lab.config / ".claude.json").rename(lab.tmp / "real.json")
+    (lab.config / ".claude.json").symlink_to(lab.tmp / "real.json")
+    lab.reply([(101, "waiting")])
+    assert lab.ask(lab.target()) == ["waiting"]
 
 
 def test_background_sessions_without_a_process_are_fine(lab):
@@ -468,8 +503,7 @@ def desk(rig, monkeypatch):  # noqa: F811
     lab = Lab(rig.tmp / "lab", monkeypatch)
     rig.lab, rig.home = lab, rig.tmp / "claude-work"
     rig.home.mkdir()
-    (rig.home / "code").write_text("0")
-    lab.reply([], rig.home)
+    lab.fill(rig.home)
     monkeypatch.setattr(dispatch_routes.launcher, "spawn", lambda _s, sid, gate: gate(lambda: rig.fake(sid)))
     monkeypatch.setattr("test_dispatch_registry.moment", lambda: lab.now)
 
