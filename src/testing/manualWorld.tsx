@@ -30,6 +30,7 @@ function Hooks() { useCoverFlags(false); useDispatchPoller(); useDispatchLaunche
 
 /** `held`＝背景服務收到了，回應卡在路上，等 `release` 才到。 */
 type Answer = "created" | "failed" | "start_lost" | "timeout" | "held";
+const keysOf = (items: { kind: string; id: string }[]) => items.map((i) => `${i.kind}:${i.id}`).join();
 interface Pending { id: string; attemptId: string; boot: string; hasBrief: boolean }
 
 let worlds = 0;
@@ -49,8 +50,8 @@ export async function openWorld({ isUp = true } = {}) {
   const bootId = () => `w${mine}-b${sidecar.boot}`;
   /** 自己記的帳：兩格現在應該是什麼、上次開成的是什麼、有沒有正在等結果的。 */
   const book = { text: { name: "", brief: "" } as ManualText, launched: null as string | null, pending: null as Pending | null, sent: 0, created: 0, wrong: [] as string[],
-    /** 按下「確認開工」幾次、背景服務收到幾次開工（每一種都算）：收到的不能比按的多。 */
-    confirms: 0, posts: 0,
+    /** 正在按「確認開工」：框上那幾張。只能抵一次送出，按完就作廢，不能留給之後沒按就送的。 */
+    allowed: null as string | null,
     /** 真的收到開工、也回了「開成」的收件匣與提案。 */
     cards: [] as string[] };
   /** 卡在路上的回應。 */
@@ -93,8 +94,8 @@ export async function openWorld({ isUp = true } = {}) {
   });
   vi.mocked(postLaunch).mockReset().mockImplementation(async (_port, boot, _lang, items) => {
     const [{ kind, id, attempt_id, brief, name }] = items;
-    book.posts += 1;
-    if (book.posts > book.confirms) book.wrong.push("沒有按「確認開工」就送出了");
+    if (book.allowed !== keysOf(items)) book.wrong.push("沒有按「確認開工」就送出了");
+    book.allowed = null;
     if (kind !== "manual") {
       book.cards.push(...items.map((i) => `${i.kind}:${i.id}`));
       return { boot_id: boot, results: items.map((i) => resultOf(i.attempt_id, {})) };
@@ -148,13 +149,16 @@ export async function openWorld({ isUp = true } = {}) {
     });
     if (!isLocked) book.text = { ...book.text, ...change };
   };
-  const go = () => {
-    if ($(".launch-go") !== null) book.confirms += 1;
-    return press($(".launch-go"), GO_Y);
+  /** 接下來這一下是使用者按「確認開工」。 */
+  const allow = () => { book.allowed = keysOf(store().asking!.items); };
+  const go = async () => {
+    if ($(".launch-go") !== null) allow();
+    await press($(".launch-go"), GO_Y);
+    book.allowed = null;
   };
 
   const world = {
-    book, sidecar, type,
+    book, sidecar, type, allow,
     async openPanel() {
       if (panel !== null) return;
       panel = render(<Dispatch isActive />);
@@ -196,18 +200,26 @@ export async function openWorld({ isUp = true } = {}) {
     /** 真的在格子裡打第一句話：看不到那一格、或它是唯讀，就打不了。 */
     typeInPlace(value: string) {
       const { first } = fields();
-      if (first === null || first.readOnly || $(".launch-overlay")) return;
+      const want = value.replace(/\r\n?/g, "\n");                // 多行輸入框一律用 \n
+      if (first === null || first.readOnly || $(".launch-overlay") || first.value === want) return;      // 和畫面上相同：瀏覽器不會說有改
       act(() => { fireEvent.change(first, { target: { value } }); });
-      book.text = { ...book.text, brief: first.value };
+      book.text = { ...book.text, brief: want };                 // 照打進去的記，不讀回畫面：被弄丟的字畫面上也沒有
     },
-    /** 真的按「清空第一句話」。按鈕只在用過的那段字旁邊；停用時按下去不能有事，等它能按再按一次。 */
+    /** 真的按「清空第一句話」。按鈕只在用過的那段字旁邊；停用時按下去不能有事，等一下一定要能按。 */
     async clearInPlace() {
       const find = () => $(".dispatch-write button");
-      if (find()?.disabled) { await press(find(), AGREE_Y); await wait(1100); }
+      if (fields().first === null || $(".launch-overlay")) return;
+      if (find()?.disabled) {
+        await press(find(), AGREE_Y);
+        if (store().manual.text.brief !== book.text.brief) book.wrong.push("停用時按了也清掉");
+        await wait(1100);
+      }
       const button = find();
-      if (button === null || $(".launch-overlay")) return;
-      if (book.pending !== null || book.text.brief !== book.launched) book.wrong.push("不該有「清空第一句話」");
-      if (!button.disabled) book.text = { ...book.text, brief: "" };
+      const isAllowed = book.pending === null && book.launched !== null && book.text.brief === book.launched;
+      if ((button !== null) !== isAllowed) book.wrong.push(`${isAllowed ? "應該" : "不該"}有「清空第一句話」`);
+      if (button === null) return;
+      if (button.disabled) book.wrong.push("等過一秒，「清空第一句話」還是按不了");
+      else book.text = { ...book.text, brief: "" };
       await press(button, AGREE_Y);
     },
     clear() {

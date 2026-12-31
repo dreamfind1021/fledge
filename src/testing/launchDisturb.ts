@@ -74,16 +74,23 @@ export function countListeners() {
     };
     undo.push(() => { api.subscribe = real; });
   }
+  // 視窗的監聽看函式加 capture：取消時 capture 不同，瀏覽器不會取消，那個人還在聽
+  const marks = new Map<unknown, [object, object]>();
+  const markOf = (fn: unknown, options?: unknown): object => {
+    if (!marks.has(fn)) marks.set(fn, [{}, {}]);
+    const isCapture = typeof options === "object" && options !== null ? !!(options as { capture?: boolean }).capture : !!options;
+    return marks.get(fn)![isCapture ? 1 : 0];
+  };
   /** 換掉一對登記／取消的函式，只數 `event` 這一種。 */
-  const count = (target: object, [on, off]: [string, string], event: string, seen: Set<unknown>) => {
+  const count = (target: object, [on, off]: [string, string], event: string, seen: Set<unknown>, keyOf: (fn: unknown, options?: unknown) => unknown) => {
     const own = target as Record<string, (name: string, fn: unknown, ...rest: unknown[]) => unknown>;
     const [realOn, realOff] = [own[on], own[off]];
-    own[on] = function (name, fn, ...rest) { if (name === event) seen.add(fn); return realOn.call(target, name, fn, ...rest); };
-    own[off] = function (name, fn, ...rest) { if (name === event) seen.delete(fn); return realOff.call(target, name, fn, ...rest); };
+    own[on] = function (name, fn, ...rest) { if (name === event) seen.add(keyOf(fn, rest[0])); return realOn.call(target, name, fn, ...rest); };
+    own[off] = function (name, fn, ...rest) { if (name === event) seen.delete(keyOf(fn, rest[0])); return realOff.call(target, name, fn, ...rest); };
     undo.push(() => { own[on] = realOn; own[off] = realOff; });
   };
-  count(i18n, ["on", "off"], "languageChanged", live.language);
-  count(window, ["addEventListener", "removeEventListener"], "resize", live.resize);
+  count(i18n, ["on", "off"], "languageChanged", live.language, (fn) => fn);
+  count(window, ["addEventListener", "removeEventListener"], "resize", live.resize, markOf);
   return {
     now: (): Listening => ({ dispatch: live.dispatch.size, app: live.app.size, language: live.language.size, resize: live.resize.size }),
     restore: () => undo.forEach((fn) => fn()),

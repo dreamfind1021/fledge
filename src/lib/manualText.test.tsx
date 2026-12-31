@@ -107,6 +107,22 @@ describe("固定要有的交錯", () => {
   });
 });
 
+it("記帳自己的檢查：按了確認卻沒送成的那一次，不能拿去抵之後沒按就送的", async () => {
+  w.type({ brief: "X" });
+  await wait(300);
+  await w.openDraft();
+  await wait(1100);
+  await w.start();
+  const off = useDispatchStore.subscribe((s, before) => { if (!s.asking && before.asking) window.screenX = 50; });
+  await w.go();                      // 最後一次判斷不通過
+  off();
+  window.screenX = 0;
+  expect([vi.mocked(postLaunch).mock.calls.length, w.check()]).toEqual([0, []]);
+  const { item } = manual().draft!;
+  void postLaunch(1, "b1", "zh-TW", [{ kind: "manual", run_id: item.run_id, id: item.id, fingerprint: item.fingerprint, attempt_id: "x", name: "", brief: "X" }]);
+  expect(w.check()).toContain("沒有按「確認開工」就送出了");
+});
+
 describe("成立的那一刻，別的程式自己出錯", () => {
   const launched = () => vi.mocked(postLaunch).mock.calls;
   const prepare = async () => {
@@ -115,7 +131,7 @@ describe("成立的那一刻，別的程式自己出錯", () => {
     await w.openDraft();
     await wait(1100);
     await w.start();
-    w.book.confirms += 1;            // 下面直接呼叫 confirmAsk，不經過框上的按鈕
+    w.allow();                       // 下面直接呼叫 confirmAsk，不經過框上的按鈕
     return useDispatchStore.getState().asking!;
   };
 
@@ -186,7 +202,6 @@ describe("成立的那一刻，別的程式自己出錯", () => {
     // 判斷有沒有寫進去，靠的是這個前提：動手寫的時候，正在確認的一定還是這一次
     expect(confirming).toEqual([true]);
     expect([launched().length, isLocked(), useDispatchStore.getState().confirming, useDispatchStore.getState().attempts]).toEqual([0, false, null, {}]);
-    w.book.confirms -= 1;            // 那一次沒有送出
     await w.launch("created");
     expect([launched().length, w.book.created, w.check()]).toEqual([1, 1, []]);
   });

@@ -33,6 +33,8 @@ function Stage() {
   return <><Dispatch isActive /><LaunchConfirm /></>;
 }
 
+const PORT = 1;
+const OTHER_PORT = 2;
 const BRIEF = "內容 @A";
 const NAME = "地端AI";
 let layout: LaunchLayout;
@@ -54,7 +56,7 @@ async function arrange(hasHeadNote: boolean) {
   await i18n.changeLanguage("zh-TW");
   layout = fakeLaunchLayout();
   useDispatchStore.setState(useDispatchStore.getInitialState(), true);
-  useAppStore.setState({ port: 1, backendStatus: "up", isCovered: false, modalOpen: false,
+  useAppStore.setState({ port: PORT, backendStatus: "up", isCovered: false, modalOpen: false,
     tabs: [{ id: "t", kind: "dispatch" }] as never, activeTabId: "t" });
   let count = 0;
   given = null;
@@ -148,6 +150,7 @@ const ACTIONS: Record<string, { act: (trace: Trace) => void; spoils: boolean }> 
   },
   開始更新: { act: () => { store().setManualDraft(store().manual.draft, true); }, spoils: true },
   重設連線: { act: () => { store().resetForSidecar(); }, spoils: true },
+  換連線埠: { act: () => { useAppStore.setState({ port: OTHER_PORT }); }, spoils: true },      // 手上的內容是舊連線的；成立之後才換的，照原本的埠送
   換語言: { act: () => { void i18n.changeLanguage(i18n.language === "en" ? "zh-TW" : "en"); }, spoils: true },
 };
 
@@ -205,10 +208,10 @@ async function check(branch: string, action: string, index: number, hasHeadNote:
   for (const { args, attempts } of requests) {
     const [attempt] = attempts as { attemptId: string }[];
     say(confirmed !== null && seenManual?.items.length === 1 && JSON.stringify(seenManual.items[0]) === JSON.stringify(confirmed), "確認的不是背景服務給的那一份");
-    say(confirmed !== null && JSON.stringify(args) === JSON.stringify([1, "b1", "zh-TW", [requestOf(confirmed, attempt?.attemptId)]]), `送出的不是確認的那一份：${JSON.stringify(args)}`);
+    say(confirmed !== null && JSON.stringify(args) === JSON.stringify([PORT, "b1", "zh-TW", [requestOf(confirmed, attempt?.attemptId)]]), `送出的不是確認的那一份：${JSON.stringify(args)}`);
     const { kind, run_id, id, title, fingerprint } = confirmed ?? manualItem("沒有");
     expect.soft(attempts, `${branch}｜第 ${index} 次通知｜${action}：登記的和送出的對不上`).toEqual([{ attemptId: expect.any(String), item: { kind, run_id, id }, title, fingerprint,
-      port: 1, bootId: "b1", link: expect.any(Number), phase: "sending", wall: expect.any(Number), mono: expect.any(Number), hasBrief: true }]);
+      port: PORT, bootId: "b1", link: expect.any(Number), phase: "sending", wall: expect.any(Number), mono: expect.any(Number), hasBrief: true }]);
   }
   if (trace.other !== null) {
     say(trace.other.onSent.mock.calls.length === 0, "乙被說成送出了");
@@ -230,6 +233,7 @@ async function check(branch: string, action: string, index: number, hasHeadNote:
   const { dispatch, app } = listeners.now();
   say(dispatch === mounted.dispatch && app === mounted.app, `還有人在聽 store：調度多 ${dispatch - mounted.dispatch}、全域多 ${app - mounted.app}`);
   await act(async () => { await i18n.changeLanguage("zh-TW"); });
+  act(() => { useAppStore.setState({ port: PORT }); });
   act(put);
   pass(1100);
   act(() => { useDispatchStore.setState({ headNote: null }); });
