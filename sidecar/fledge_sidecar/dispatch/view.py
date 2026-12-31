@@ -370,9 +370,11 @@ def build_state(lang: Lang) -> dict[str, Any]:
 
 
 def _manual_request(request_id: str, brief: str) -> Request:
-    """名字不放進來：它只給人看，不是同意的內容，也不能進到 claude 收得到的任何地方。"""
+    """名字不放進來：它只給人看，不是同意的內容，也不能進到 claude 收得到的任何地方。
+
+    `@` 在這裡就換掉：開工時送回來的是換過的字，要草稿時是原文，不先統一的話同一份會被當成編號重用。"""
     text, problem = check_brief(brief)
-    return Request(request_id, "", "", text, problem)
+    return Request(request_id, "", "", neutralize_at(text), problem)
 
 
 def manual_draft(lang: Lang, brief: str, request_id: str | None) -> dict[str, Any]:

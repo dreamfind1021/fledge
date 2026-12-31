@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import shutil
@@ -642,6 +643,19 @@ def test_empty_fields_change_nothing(rig):
     assert rig.draft(brief=" \r\n\u3000", request_id=card["id"]) == card          # 只有空白也算沒寫
 
 
+@pytest.mark.parametrize("lang, preamble, mark", [
+    (ZH, "7ef64fe741662df6aaf8620ec0adf15e0ed9dc38b7940fe931f8e456d3a86c81", "27873d84f6ae2e3e01750208092cbbd6f0fd52e68dbb0bb8f147d93156375997"),
+    ("en", "08a78b94fd713e563e1327bc86f3de50ce907e1d915a773364299ddf5986192c", "3600fa32cbd93c11467487eb9e1155683a7dbaf2170173c0a0b6a787f16d7945"),
+], ids=["zh", "en"])
+def test_blank_draft_is_what_it_was_before_the_two_fields(lang, preamble, mark):
+    """這幾個值是加上兩格之前的版本（82edcf8）算出來的，不是現在的程式：兩邊一起改掉也看得出來。
+    有意改前言時才更新。"""
+    text = dispatcher_preamble(lang, run_id="0" * 12, run_dir="/runs/x", has_brief=False)
+    snapshot = LaunchSnapshot("dispatcher", "0" * 12, None, "/p/hub", (1, 2), "work", "/c", "dispatcher-" + "0" * 12, text, "")
+    assert hashlib.sha256(text.encode()).hexdigest() == preamble
+    assert fingerprint("manual", "0" * 12, "m1", "", snapshot) == mark
+
+
 @pytest.mark.parametrize("brief, kept", [
     ("-x --help", "-x --help"), ("/help", "/help"), ("第一行\r\n第二行", "第一行\n第二行"),
     ("看 @README.md", "看 ＠README.md"), ("\U0001f468\u200d\U0001f469 好", "\U0001f468\u200d\U0001f469 好"), ("字" * 8000, "字" * 8000),
@@ -671,6 +685,24 @@ def test_changed_first_message_is_stale(rig):
     rig.assert_no_program()
 
 
+@pytest.mark.parametrize("raw", ["看 @README.md", "一\r\n二", " \n"], ids=["at", "crlf", "blank"])
+def test_opened_draft_asked_again_with_the_same_words_is_not_a_reused_number(rig, raw):
+    """開工時送回來的是整理過的字，再要草稿時是原文：有效的內容相同就是同一份。"""
+    card = rig.draft(brief=raw)
+    assert rig.launch(card)[0]["outcome"] == "created"
+    assert rig.draft(brief=raw, request_id=card["id"])["blocked"] is None
+    assert rig.draft(brief=card["snapshot"]["brief"], request_id=card["id"])["blocked"] is None
+    assert rig.draft(brief=raw + "別的", request_id=card["id"])["blocked"] == "id_reused"
+
+
+def test_proposal_digest_still_tells_at_signs_apart(rig):
+    """收件匣與提案有檔案在：內容換了一個字就是換過，不因為送出去會一樣就當成沒換。"""
+    rig.write("x1", brief="看 @x")
+    assert rig.launch(rig.card("inbox"))[0]["outcome"] == "created"
+    rig.write("x1", brief="看 ＠x")
+    assert {name: card["blocked"] for name, card in rig.inbox().items()} == {"x1": "id_reused"}
+
+
 def test_updating_keeps_the_numbers(rig):
     """按「更新內容」：同一張卡片換一版，舊的那一版不能再開。"""
     first = rig.draft(brief="內容A")
@@ -695,7 +727,7 @@ def test_name_check_and_launch_agree(rig, name):
 
 
 def test_name_never_reaches_the_program(rig, spawned):
-    calls = [spawned(name, "看 @README.md") for name in ("", "地端AI", "hoopoe")]
+    calls = [spawned(name, "看 @README.md") for name in ("", "地端AI", "weekly")]
     assert calls[0] == calls[1] == calls[2]
     command, _cwd, env = calls[0]
     assert command[-1].endswith("看 ＠README.md") and "CLAUDE_CONFIG_DIR" in env

@@ -68,14 +68,14 @@ function CloseConfirm({
         role="alertdialog"
         aria-modal="true"
         aria-labelledby="close-confirm-title"
-        aria-describedby="close-confirm-desc"
+        aria-describedby={runId === null ? "close-confirm-desc" : "close-confirm-name close-confirm-desc"}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="confirm-row">
           <span className="confirm-ico"><AlertTriangle size={18} /></span>
           <div className="confirm-content">
             <div className="confirm-title" id="close-confirm-title">{t("close_confirm.title")}</div>
-            {runId !== null && <div className="confirm-name"><DispatcherName runId={runId} name={title} layout="stack" /></div>}
+            {runId !== null && <div className="confirm-name" id="close-confirm-name"><DispatcherName runId={runId} name={title} layout="stack" /></div>}
             <p className="confirm-desc" id="close-confirm-desc">
               {/* title 是使用者可控的分頁名稱，不能走 {{title}} 插值：<Trans> 會把插值後的整句當標籤解析
                   （名稱裡的 <code> 被吃成格式），解析完還會對文字節點再插值一次（`{{title}}` 被展開、

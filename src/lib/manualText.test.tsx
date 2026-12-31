@@ -358,6 +358,44 @@ describe("名字", () => {
     expect([isNameReady(), effectiveName()]).toEqual([true, "地端AI"]);
   });
 
+  it("回得比讀狀態慢：同一份原文不重疊地問，恢復之後用得上成功的答案", async () => {
+    const real = vi.mocked(checkName).getMockImplementation()!;
+    let [open, most] = [0, 0];
+    vi.mocked(checkName).mockImplementation(async (port, name) => {
+      if (vi.mocked(checkName).mock.calls.length === 1) return Promise.reject(new Error("第一次問不到"));
+      most = Math.max(most, open += 1);
+      await new Promise((r) => { setTimeout(r, 2500); });
+      open -= 1;
+      return real(port, name);
+    });
+    typeName("地端AI");
+    await wait(300);
+    expect([isNameReady(), manual().nameCheck?.problem]).toEqual([false, "unknown"]);
+    await wait(6500);
+    expect([isNameReady(), effectiveName(), most]).toEqual([true, "地端AI", 1]);
+  });
+
+  it("還在問的時候改了字：舊答案立刻不算，新的照常問；改回來也不拿舊的那次充數", async () => {
+    const real = vi.mocked(checkName).getMockImplementation()!;
+    const releases: (() => void)[] = [];
+    vi.mocked(checkName).mockRejectedValueOnce(new Error("問不到"));
+    typeName("地端AI");
+    await wait(300);
+    vi.mocked(checkName).mockImplementation(async (port, name) => { await new Promise<void>((r) => { releases.push(r); }); return real(port, name); });
+    await wait(2100);                                  // 重試送出去了，還沒有回應
+    expect(releases).toHaveLength(1);
+    typeName("別的");
+    typeName("地端AI");
+    await wait(300);
+    expect(releases).toHaveLength(2);
+    await act(async () => { releases[0](); });
+    expect(isNameReady()).toBe(false);
+    await wait(4100);                                  // 舊的那次結束，不能讓人以為現在沒有在問
+    expect(releases).toHaveLength(2);
+    await act(async () => { releases[1](); });
+    expect([isNameReady(), effectiveName()]).toEqual([true, "地端AI"]);
+  });
+
   it("長到背景服務不收：算不合格，不一直重問", async () => {
     const { DispatchError } = await import("./dispatchApi");
     vi.mocked(checkName).mockRejectedValue(new DispatchError("invalid_request", 422));

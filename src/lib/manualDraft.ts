@@ -11,6 +11,8 @@ export const NAME_CHECK_DELAY_MS = 250;
 
 let draftsAsked = 0;
 let namesAsked = 0;
+/** 還沒回來的那一次名字檢查是第幾次；0＝沒有。和 `namesAsked` 不同的話，問的已經不是現在這幾個字。 */
+let nameInFlight = 0;
 let nameTimer: ReturnType<typeof setTimeout> | undefined;
 
 /** 還沒回來的預覽都不算數。 */
@@ -60,25 +62,31 @@ export function scheduleNameCheck(): void {
   nameTimer = setTimeout(() => void askNameCheck(), NAME_CHECK_DELAY_MS);
 }
 
-/** 上一次問不到的再問一次。讀到新的狀態時呼叫：那代表背景服務又連得上了。 */
+/** 上一次問不到的再問一次。讀到新的狀態時呼叫：那代表背景服務又連得上了。
+ *  同一份還在問就不再問：每問一次都讓前一次作廢，回得比讀狀態慢的話，永遠用不到答案。 */
 export function retryNameCheck(): void {
+  if (nameInFlight !== 0 && nameInFlight === namesAsked) return;
   const { nameCheck, text } = useDispatchStore.getState().manual;
   if (nameCheck?.problem === "unknown" && nameCheck.raw === text.name) void askNameCheck();
 }
 
 async function askNameCheck(): Promise<void> {
+  clearTimeout(nameTimer);
   const mine = (namesAsked += 1);
   const { port } = useAppStore.getState();
   const { manual: { text: { name: raw }, nameCheck } } = useDispatchStore.getState();
   if (raw === "") return;
   const failed = (problem: string): NameCheck => ({ raw, name: "", problem, max: nameCheck?.max ?? 0 });
   let answer: NameCheck;
+  nameInFlight = mine;
   try {
     if (port === null) throw new DispatchError(null, 0);
     answer = { raw, ...(await checkName(port, raw)) };
   } catch (e) {
     // 422＝長到背景服務不收，不是問不到
     answer = failed(e instanceof DispatchError && e.status === 422 ? "too_big" : "unknown");
+  } finally {
+    if (nameInFlight === mine) nameInFlight = 0;      // 晚到的舊的那次，不能清掉後來的
   }
   if (mine === namesAsked) setNameCheck(answer);
 }

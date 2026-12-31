@@ -93,6 +93,27 @@ it.each<[string, () => void, () => void]>([
   expect(screen.queryByRole("alertdialog")).toBeNull();
 });
 
+it("關閉總調度的確認框：報讀的說明裡有代號與名字，同名的也分得出來；一般分頁照舊", async () => {
+  render(<App />);
+  await wait(3000);
+  const open = (sessionId: string, runId: string) => useAppStore.getState().attachSession({ sessionId, projectPath: "/p/hub", account: "work", title: "地端AI", role: "dispatcher", runId, ws: null, reattach: false, activate: true });
+  await act(async () => { open("d1", "1234abcd"); open("d2", "5678abcd"); });
+  await act(async () => { useAppStore.setState((s) => ({ tabs: [...s.tabs, { id: "plain", projectPath: "/p/demo", account: "work", title: "demo", sessionId: "s1", status: "ready", kind: "claude" }] })); });
+  const describe = async (tabId: string) => {
+    await act(async () => { useAppStore.setState({ pendingCloseTabId: tabId }); });
+    const box = screen.getByRole("alertdialog");
+    const ids = box.getAttribute("aria-describedby")!.split(" ");
+    const texts = ids.map((id) => [...document.querySelectorAll(`#${id}`)].map((el) => el.textContent));      // 每個都要剛好指到一個
+    await act(async () => { fireEvent.keyDown(window, { key: "Escape" }); });
+    return texts;
+  };
+  const tabs = useAppStore.getState().tabs.filter((t) => t.kind !== "dispatch");
+  const [first, second, plain] = [await describe(tabs[0].id), await describe(tabs[1].id), await describe("plain")];
+  expect(first).toEqual([[expect.stringMatching(/1234.*地端AI/)], [en.close_confirm.desc]]);
+  expect(second).toEqual([[expect.stringMatching(/5678.*地端AI/)], [en.close_confirm.desc]]);
+  expect(plain).toEqual([[expect.stringContaining("demo")]]);
+});
+
 it.each([...NAMES, ["沒有名字", ""] as const])("拖著總調度的分頁：標籤和分頁列相同，不是空的（%s）", async (_what, name) => {
   render(<App />);
   await wait(3000);
