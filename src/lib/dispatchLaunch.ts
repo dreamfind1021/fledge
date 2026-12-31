@@ -140,7 +140,6 @@ function launchItems(ask: Asking): number {
       if (isBootChanged(e)) forget(attempts);
       else attempts.forEach(markUnknown);      // 逾時、忙、連不上：可能開了也可能沒開，只有 sidecar 知道
     });
-  let isCommitted = false;
   try {
     useDispatchStore.setState((s) => {
       const results = { ...s.results };
@@ -148,12 +147,12 @@ function launchItems(ask: Asking): number {
       // 手動的每次都是新編號：又試一次，前一次「可以再試」的說明就過時了。可能開過的那種留著
       const isRetried = (key: string) => key.startsWith("manual:") && !isFinal(results[key].result);
       if (manual) Object.keys(results).filter(isRetried).forEach((key) => delete results[key]);
-      isCommitted = true;
       return { confirming: null, results, lastManualKey: manual ? cardKey(manual.item) : s.lastManualKey, attempts: { ...s.attempts, ...Object.fromEntries(attempts.map((a) => [cardKey(a.item), a])) } };
     });
   } finally {
-    // 有訂閱者出錯也要送：已經鎖住了，不送就沒有人會去問結果，兩格會一直鎖到背景服務重啟。還沒寫進去的不送
-    if (isCommitted) send();
+    // 有訂閱者出錯也要送：已經鎖住了，不送就沒有人會去問結果，兩格會一直鎖到背景服務重啟。還沒寫進去的不送。
+    // 寫進去了沒有，看 `confirming`：動手寫的時候它一定是這一次，寫入的同時清掉。不能另外立旗標，立了之後、寫進去之前還可能出錯
+    if (useDispatchStore.getState().confirming !== ask) send();
   }
   return items.length;
 }

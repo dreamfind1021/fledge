@@ -14,7 +14,7 @@ import { useDispatchStore } from "../store/useDispatchStore";
 import { manualWorldHooks } from "../testing/manualTextSuite";
 import { openWorld, wait, type World } from "../testing/manualWorld";
 import { checkName, fetchManualDraft, postLaunch } from "./dispatchApi";
-import { confirmAsk, effectiveName, isManualCurrent, isNameReady } from "./dispatchLaunch";
+import { askLaunch, confirmAsk, effectiveName, isManualCurrent, isNameReady } from "./dispatchLaunch";
 import { NAME_CHECK_DELAY_MS, scheduleNameCheck } from "./manualDraft";
 
 manualWorldHooks();
@@ -152,6 +152,58 @@ describe("成立的那一刻，別的程式自己出錯", () => {
     expect([launched().length, isLocked(), useDispatchStore.getState().confirming]).toEqual([0, false, null]);
     await w.launch("created");
     expect([launched().length, w.book.created, w.check()]).toEqual([1, 1, []]);
+  });
+
+  /** 這次開工要寫進 store 的那一筆。 */
+  const isOurs = (value: unknown) => typeof value === "object" && value !== null && "attemptId" in value;
+  const breaks: Record<string, (seen: () => void) => { mockRestore: () => void }> = {
+    組新的清單: (seen) => {
+      const real = Object.fromEntries;
+      return vi.spyOn(Object, "fromEntries").mockImplementation((entries) => {
+        const made = real(entries as Iterable<[string, unknown]>);
+        if (!Object.values(made).some(isOurs)) return made;
+        seen();
+        throw new Error("壞了");
+      });
+    },
+    併進目前的狀態: (seen) => {
+      const real = Object.assign;
+      return vi.spyOn(Object, "assign").mockImplementation((target: object, ...sources: unknown[]) => {
+        const next = sources[1] as { attempts?: object } | undefined;
+        if (sources.length !== 2 || !Object.values(next?.attempts ?? {}).some(isOurs)) return real(target, ...sources);
+        seen();
+        throw new Error("壞了");
+      });
+    },
+  };
+  it.each(Object.keys(breaks))("寫入之前的最後一步出錯（%s）：不送，沒有鎖住，之後還開得成", async (what) => {
+    const ask = await prepare();
+    const confirming: boolean[] = [];
+    const spy = breaks[what](() => confirming.push(useDispatchStore.getState().confirming === ask));
+    try {
+      expect(() => act(() => confirmAsk(ask, null))).toThrow("壞了");
+    } finally { spy.mockRestore(); }
+    // 判斷有沒有寫進去，靠的是這個前提：動手寫的時候，正在確認的一定還是這一次
+    expect(confirming).toEqual([true]);
+    expect([launched().length, isLocked(), useDispatchStore.getState().confirming, useDispatchStore.getState().attempts]).toEqual([0, false, null, {}]);
+    w.book.confirms -= 1;            // 那一次沒有送出
+    await w.launch("created");
+    expect([launched().length, w.book.created, w.check()]).toEqual([1, 1, []]);
+  });
+
+  it("寫入時有訂閱者先開了別的確認、再出錯：這一次照樣送出剛好一次，別的那次不受影響", async () => {
+    const ask = await prepare();
+    const other = { onSent: vi.fn(), onRefused: vi.fn() };
+    const { data } = useDispatchStore.getState();
+    const off = useDispatchStore.subscribe((s, before) => {
+      if (Object.keys(s.attempts).length === 0 || Object.keys(before.attempts).length > 0) return;
+      off();
+      askLaunch([data!.runs[0].proposals.items[0]], { opener: document.body, press: null }, other);
+      throw new Error("訂閱者壞了");
+    });
+    expect(() => act(() => confirmAsk(ask, null))).toThrow("訂閱者壞了");
+    const { asking, confirming } = useDispatchStore.getState();
+    expect([launched().length, asking?.items[0].kind, confirming === asking, other.onRefused.mock.calls]).toEqual([1, "proposal", true, []]);
   });
 });
 
