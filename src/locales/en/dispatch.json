@@ -175,7 +175,10 @@
     "closing": "Closing…",
     "checking": "Not sure yet whether it closed. Checking…",
     "unsure": "Not sure whether it closed. You can try again.",
-    "failed": "It didn't close and is still running. You can try again."
+    "failed": "It didn't close and is still running. You can try again.",
+    "attn_waiting": "Waiting for your answer. Switch to this tab to check.",
+    "attn_not_listed": "This tab's status isn't available yet. It may be asking you to trust the folder. Switch to it to check.",
+    "attn_unknown": "Can't tell whether this tab is waiting for you. Switch to it to check."
   },
   "confirm": {
     "label": "Confirm start",

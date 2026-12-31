@@ -18,10 +18,11 @@ from fledge_sidecar.dispatch import limits
 from fledge_sidecar.dispatch import registry as registry_module
 from fledge_sidecar.dispatch.compose import LaunchSnapshot
 from fledge_sidecar.dispatch.registry import DispatchRegistry, Revoked
-from fledge_sidecar.pty_bridge import PtyBridge
+from fledge_sidecar.pty_bridge import PtyBridge, moment
 
 STILL_WAITING = 0.2     # 等這麼久還沒完成，就當它在等
 DEADLINE = 5.0
+_FAKE_PIDS = itertools.count(9_000_000)      # 比系統會用的都大
 
 
 def _nothing(*_args) -> None:
@@ -32,6 +33,8 @@ class FakeSession:
     def __init__(self, session_id: str) -> None:
         self.session_id = session_id
         self.is_running = True
+        self.pid = next(_FAKE_PIDS)
+        self.created_at = moment()
         self.on_alive = _nothing      # 查存活的途中讓別人插進來
 
     def alive(self) -> bool:

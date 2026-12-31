@@ -29,7 +29,7 @@ from fastapi.testclient import TestClient
 from fledge_sidecar import project_scanner, pty_bridge
 from fledge_sidecar.app import create_app
 from fledge_sidecar.app_config import AppConfig
-from fledge_sidecar.dispatch import files, limits, schema, view
+from fledge_sidecar.dispatch import attention, files, limits, schema, view
 from fledge_sidecar.dispatch.compose import content_digest, fingerprint
 from fledge_sidecar.dispatch.registry import Outcome, registry
 from fledge_sidecar.paths import dir_identity
@@ -296,6 +296,8 @@ def test_live_sessions_stay_visible_when_setting_vanishes(rig):
     assert state["enabled"] is True and view.is_enabled() is True
     assert state["total_active"] == 1
     [seen] = state["runs"]
+    for shown in (seen["dispatcher"], *seen["workers"]):      # 值看查詢做完了沒，在 test_dispatch_attention 測
+        assert set(shown.pop("attention")) == {"value", "age_ms"}
     assert seen["workers"] == [{
         "ws": worker.ws, "session_id": worker.session_id, "title": "標題 p1",
         "project_path": rig.path("app-a"), "account": "work"}]
@@ -2085,6 +2087,7 @@ def _stable(rig: Rig, state: dict) -> dict:
 def test_frontend_samples_are_what_the_sidecar_really_returns(rig, monkeypatch):
     """前端收到形狀不對的回應會當成讀取失敗。它檢查得太嚴時，沒啟用的人會一直重問，
     所以那邊的測試用這裡產生的樣本，不用手寫的。"""
+    monkeypatch.setattr(attention, "watch", lambda _targets: None)     # 有沒有剛好查完，樣本會不一樣
     states = {"empty": _stable(rig, rig.state())}
     rig.save_config(dispatcher_project="")
     states["disabled"] = _stable(rig, rig.state())

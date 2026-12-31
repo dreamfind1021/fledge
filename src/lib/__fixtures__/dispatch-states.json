@@ -75,7 +75,11 @@
      "alive": true,
      "title": "",
      "project_path": "/fledge-test/projects/hub",
-     "account": "work"
+     "account": "work",
+     "attention": {
+      "value": "unknown",
+      "age_ms": null
+     }
     },
     "proposals": {
      "status": "ok",
@@ -112,7 +116,11 @@
      "alive": true,
      "title": "",
      "project_path": "/fledge-test/projects/hub",
-     "account": "work"
+     "account": "work",
+     "attention": {
+      "value": "unknown",
+      "age_ms": null
+     }
     },
     "proposals": {
      "status": "ok",
@@ -131,7 +139,11 @@
      "alive": true,
      "title": "",
      "project_path": "/fledge-test/projects/hub",
-     "account": "work"
+     "account": "work",
+     "attention": {
+      "value": "unknown",
+      "age_ms": null
+     }
     },
     "proposals": {
      "status": "ok",
@@ -204,7 +216,11 @@
      "alive": true,
      "title": "",
      "project_path": "/fledge-test/projects/hub",
-     "account": "work"
+     "account": "work",
+     "attention": {
+      "value": "unknown",
+      "age_ms": null
+     }
     },
     "proposals": {
      "status": "ok",
@@ -223,7 +239,11 @@
      "alive": true,
      "title": "",
      "project_path": "/fledge-test/projects/hub",
-     "account": "work"
+     "account": "work",
+     "attention": {
+      "value": "unknown",
+      "age_ms": null
+     }
     },
     "proposals": {
      "status": "ok",
@@ -275,7 +295,11 @@
       "session_id": "session-id-3",
       "title": "標題 p2",
       "project_path": "/fledge-test/projects/app-a",
-      "account": "work"
+      "account": "work",
+      "attention": {
+       "value": "unknown",
+       "age_ms": null
+      }
      }
     ]
    }
@@ -328,7 +352,11 @@
      "alive": true,
      "title": "",
      "project_path": "/fledge-test/projects/hub",
-     "account": "work"
+     "account": "work",
+     "attention": {
+      "value": "unknown",
+      "age_ms": null
+     }
     },
     "proposals": {
      "status": "ok",
@@ -347,7 +375,11 @@
      "alive": true,
      "title": "",
      "project_path": "/fledge-test/projects/hub",
-     "account": "work"
+     "account": "work",
+     "attention": {
+      "value": "unknown",
+      "age_ms": null
+     }
     },
     "proposals": {
      "status": "ok",
@@ -399,7 +431,11 @@
       "session_id": "session-id-3",
       "title": "標題 p2",
       "project_path": "/fledge-test/projects/app-a",
-      "account": "work"
+      "account": "work",
+      "attention": {
+       "value": "unknown",
+       "age_ms": null
+      }
      }
     ]
    }
@@ -430,7 +466,11 @@
      "alive": true,
      "title": "",
      "project_path": "/fledge-test/projects/hub",
-     "account": "work"
+     "account": "work",
+     "attention": {
+      "value": "unknown",
+      "age_ms": null
+     }
     },
     "proposals": {
      "status": "ok",
@@ -449,7 +489,11 @@
      "alive": true,
      "title": "",
      "project_path": "/fledge-test/projects/hub",
-     "account": "work"
+     "account": "work",
+     "attention": {
+      "value": "unknown",
+      "age_ms": null
+     }
     },
     "proposals": {
      "status": "ok",
@@ -501,7 +545,11 @@
       "session_id": "session-id-3",
       "title": "標題 p2",
       "project_path": "/fledge-test/projects/app-a",
-      "account": "work"
+      "account": "work",
+      "attention": {
+       "value": "unknown",
+       "age_ms": null
+      }
      }
     ]
    }

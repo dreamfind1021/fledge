@@ -23,7 +23,7 @@ from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 
-from fledge_sidecar.dispatch import launcher, limits, view
+from fledge_sidecar.dispatch import attention, launcher, limits, view
 from fledge_sidecar.dispatch.compose import Lang
 from fledge_sidecar.dispatch.registry import Outcome, RequestKey, registry
 from fledge_sidecar.dispatch.schema import check_name
@@ -240,8 +240,10 @@ def _launch_if_unchanged(item: LaunchItem, lang: Lang) -> Outcome:
         title, problem = check_name(item.name)
         if problem is not None:
             return registry.reject(key, item.attempt_id, "", "title_invalid")
+    # 要在登記表的鎖之外、程序建立之前取：之後才取，看到的可能已經是換過的資料夾
+    identity = attention.identity_of(attention.config_dir_of(loaded.snapshot))
     return registry.launch(key, item.attempt_id, loaded.snapshot, title, loaded.digest, loaded.stamp,
-                           launcher.spawn)
+                           launcher.spawn, identity)
 
 
 @router.post("/attempts/{attempt_id}/settle")

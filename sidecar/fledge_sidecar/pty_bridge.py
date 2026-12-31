@@ -13,10 +13,10 @@ import signal
 import threading
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import Callable, NamedTuple
 
 from ptyprocess import PtyProcess, PtyProcessError
 
@@ -513,6 +513,37 @@ def _spawn_tracked(control: _TrackedControl, command: list[str], cwd: str, env: 
                        type(e).__name__, getattr(e, "errno", None))
 
 
+class Moment(NamedTuple):
+    """某個當下。兩種時鐘都記：牆上時間會被校時改動，單調時間在電腦睡眠時可能停住。"""
+    wall: float
+    mono: float
+
+
+def moment() -> Moment:
+    return Moment(time.time(), time.monotonic())
+
+
+def child_env(overrides: Mapping[str, str]) -> dict[str, str]:
+    """從這裡開出去的程式拿到的環境變數。"""
+    # claude 等 TUI 用 supports-color 偵測顏色：pty 的 isatty 為真，但 TERM/COLORTERM
+    # 皆未設時仍判定為無色（GUI 啟動的 sidecar 不繼承 terminal 的 TERM，整個終端機會變全黑白）。
+    # LANG 同理：GUI 啟動的 sidecar 無 locale，claude（直接 exec、非 login shell）在缺 UTF-8
+    # locale 下多行/bracketed paste 會壞（一閃就消）；terminal session 走 $SHELL -l 會自設 locale
+    # 故不受影響。先鋪 UTF-8 預設；放在 os.environ 之前，dev 從 terminal 起時的真實值仍能覆蓋。
+    env = {
+        "TERM": "xterm-256color",
+        "COLORTERM": "truecolor",
+        "LANG": "en_US.UTF-8",
+        **os.environ,
+        **overrides,
+    }
+    # 從最終合併 env 剔除 sidecar 自己的 auth secret 與內部協定變數，不灌進子進程
+    # （claude 與使用者 terminal shell 都不該看到）。
+    for _k in ("FLEDGE_TOKEN", "FLEDGE_TEST_UNAUTH", "FLEDGE_PORT"):
+        env.pop(_k, None)
+    return env
+
+
 @dataclass
 class Session:
     """一個終端機 session。三個方法只給 tracked 用。`_control` 只有 tracked 有，`_io` 只有其他的有。"""
@@ -522,8 +553,13 @@ class Session:
     project_path: str = ""
     account: str = ""
     tracked: bool = False
+    created_at: Moment = field(default_factory=moment, compare=False)
     _control: _TrackedControl | None = field(default=None, repr=False, compare=False)
     _io: _PlainIo | None = field(default=None, repr=False, compare=False)
+
+    @property
+    def pid(self) -> int:
+        return self.pty.pid
 
     def alive(self) -> bool:
         """作業系統是否還沒回報這個程序結束。不等待。
@@ -561,22 +597,7 @@ class PtyBridge:
         env_remove: list[str] | None = None,
         tracked: bool = False,
     ) -> Session:
-        # claude 等 TUI 用 supports-color 偵測顏色：pty 的 isatty 為真，但 TERM/COLORTERM
-        # 皆未設時仍判定為無色（GUI 啟動的 sidecar 不繼承 terminal 的 TERM，整個終端機會變全黑白）。
-        # LANG 同理：GUI 啟動的 sidecar 無 locale，claude（直接 exec、非 login shell）在缺 UTF-8
-        # locale 下多行/bracketed paste 會壞（一閃就消）；terminal session 走 $SHELL -l 會自設 locale
-        # 故不受影響。先鋪 UTF-8 預設；放在 os.environ 之前，dev 從 terminal 起時的真實值仍能覆蓋。
-        env = {
-            "TERM": "xterm-256color",
-            "COLORTERM": "truecolor",
-            "LANG": "en_US.UTF-8",
-            **os.environ,
-            **env_overrides,
-        }
-        # 從最終合併 env 剔除 sidecar 自己的 auth secret 與內部協定變數，不灌進子進程
-        # （claude 與使用者 terminal shell 都不該看到）。
-        for _k in ("FLEDGE_TOKEN", "FLEDGE_TEST_UNAUTH", "FLEDGE_PORT"):
-            env.pop(_k, None)
+        env = child_env(env_overrides)
         # 呼叫端要求額外移除的 key（安裝 session 移除 CLAUDE_CONFIG_DIR，spec §6.2）
         for _k in (env_remove or ()):
             env.pop(_k, None)

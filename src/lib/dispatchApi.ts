@@ -35,6 +35,13 @@ export interface RunView {
   workers: WorkerView[];
 }
 
+/** 最近一次問到的「是不是停著等使用者」。只是提示：沒有說在等，不代表沒有停住。 */
+export interface AttentionView {
+  value: "waiting" | "not_listed" | "unknown" | "none";
+  /** 問的時候到組回應時過了多久；null＝還沒有任何一次有結果。 */
+  age_ms: number | null;
+}
+
 export interface DispatcherView {
   session_id: string;
   alive: boolean;
@@ -42,6 +49,8 @@ export interface DispatcherView {
   title: string;
   project_path: string;
   account: string;
+  /** 不列入必要欄位：少了就當成不知道，不能因此整個面板讀不到。 */
+  attention?: AttentionView;
 }
 
 export interface WorkerView {
@@ -50,6 +59,7 @@ export interface WorkerView {
   title: string;
   project_path: string;
   account: string;
+  attention?: AttentionView;
 }
 
 export interface LaunchItem {

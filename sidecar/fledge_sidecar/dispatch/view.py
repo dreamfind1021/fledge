@@ -7,14 +7,13 @@
 from __future__ import annotations
 
 import logging
-import os
 from dataclasses import asdict, dataclass
 from functools import cached_property
 from pathlib import Path
 from typing import Any
 
 from fledge_sidecar.app_config import CONFIG_READ_ERRORS, AppConfig
-from fledge_sidecar.dispatch import files, limits
+from fledge_sidecar.dispatch import attention, files, limits
 from fledge_sidecar.dispatch.compose import (
     Lang, LaunchSnapshot, content_digest, dispatcher_preamble, fingerprint, neutralize_at, session_name,
     worker_preamble,
@@ -22,7 +21,7 @@ from fledge_sidecar.dispatch.compose import (
 from fledge_sidecar.dispatch.files import FileStamp, RawFile
 from fledge_sidecar.dispatch.registry import RegistryView, RequestKey, RequestKind, RunRecord, registry
 from fledge_sidecar.dispatch.schema import Request, check_brief, has_banned, parse_request
-from fledge_sidecar.paths import dir_identity, probe_dir
+from fledge_sidecar.paths import folder_identity
 from fledge_sidecar.project_scanner import scan_all
 
 logger = logging.getLogger(__name__)
@@ -71,18 +70,6 @@ def is_enabled() -> bool:
     return _read_config()[1] or registry.has_live()
 
 
-def _folder_identity(path: str) -> tuple[int, int] | None:
-    """真的存在的資料夾的身分，其他一律 None。
-
-    相對路徑不解析：那會變成以 sidecar 的工作目錄為準。"""
-    if not os.path.isabs(path):
-        return None
-    try:
-        return dir_identity(path) if probe_dir(path) == "dir" else None
-    except ValueError:               # 含 NUL 或無法編碼的字元，不可能是真的路徑
-        return None
-
-
 class _Projects:
     """側欄上的專案。真的要查才掃，而且只掃一次。"""
 
@@ -92,14 +79,14 @@ class _Projects:
     @cached_property
     def _rows(self) -> list[tuple[tuple[int, int] | None, dict[str, Any]]] | None:
         try:
-            return [(_folder_identity(row["path"]), row) for row in scan_all(self._config)[0]]
+            return [(folder_identity(row["path"]), row) for row in scan_all(self._config)[0]]
         except _CONFIG_ERRORS as e:
             logger.debug("調度掃不出專案：%s", type(e).__name__)
             return None
 
     def _find(self, wanted: str) -> tuple[tuple[int, int], list[dict[str, Any]]] | str:
         """跟 `wanted` 是同一個資料夾的每一列：字串不同也可能是同一個（大小寫、連結）。"""
-        identity = _folder_identity(wanted)
+        identity = folder_identity(wanted)
         if identity is None:
             return "project_missing"
         if self._rows is None:
@@ -156,7 +143,7 @@ class _Reading:
     @cached_property
     def _dispatcher_identities(self) -> frozenset[tuple[int, int] | None]:
         """總調度的資料夾：現在設定的，加上執行中各輪啟動當下的（之後可能改名或換了設定）。"""
-        return self._known.dispatcher_identities | {_folder_identity(self._config.dispatcher_project)}
+        return self._known.dispatcher_identities | {folder_identity(self._config.dispatcher_project)}
 
     def _run_id_of(self, key: RequestKey) -> str:
         """這一次回應裡，同一筆請求只決定一次：途中剛好開好的話，登記表會換新的編號，
@@ -328,12 +315,28 @@ class _Reading:
         return {
             "run_id": run.run_id, "active": run.active, "ended_reason": run.ended_reason,
             "dispatcher": {"session_id": run.session_id, "alive": run.alive, "title": run.title,
-                           "project_path": run.snapshot.project_path, "account": run.snapshot.account},
+                           "project_path": run.snapshot.project_path, "account": run.snapshot.account,
+                           "attention": _attention(run.session_id)},
             "proposals": self.folder("proposal", run.run_id),
             "workers": [{"ws": worker.ws, "session_id": worker.session_id, "title": worker.title,
-                         "project_path": worker.snapshot.project_path, "account": worker.snapshot.account}
+                         "project_path": worker.snapshot.project_path, "account": worker.snapshot.account,
+                         "attention": _attention(worker.session_id)}
                         for worker in run.workers],
         }
+
+
+def _attention(session_id: str) -> dict[str, Any]:
+    value, age_ms = attention.read(session_id)
+    return {"value": value, "age_ms": age_ms}
+
+
+def _watched(known: RegistryView) -> list[attention.Target]:
+    """現在活著的每個分頁。"""
+    live = [(run.session_id, run.snapshot, run.process) for run in known.runs]
+    live += [(worker.session_id, worker.snapshot, worker.process) for run in known.runs for worker in run.workers]
+    return [attention.Target(session_id, process.pid, process.created_at, attention.config_dir_of(snap),
+                             process.config_identity)
+            for session_id, snap, process in live if process is not None]
 
 
 _SNAPSHOT_SHOWN = ("project_path", "account", "config_dir", "ws", "session_name", "preamble", "brief")
@@ -349,6 +352,7 @@ def _parse(key: RequestKey, raw: RawFile, *, checks_body: bool = True) -> Reques
 def build_state(lang: Lang) -> dict[str, Any]:
     """面板的全部內容。會等進行中的開工，不能在事件迴圈裡呼叫。"""
     known = registry.view()
+    attention.watch(_watched(known))     # 只有這條路會安排查詢；草稿與開工重算也會看登記表，但不查
     config, is_on = _read_config()
     # 設定不見了，活著的工作也不能從面板消失
     is_shown = is_on or any(run.alive or run.workers for run in known.runs)

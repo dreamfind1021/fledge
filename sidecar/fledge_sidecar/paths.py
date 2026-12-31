@@ -78,6 +78,18 @@ def dir_identity(path: str) -> tuple[int, int] | None:
     return (st.st_dev, st.st_ino)
 
 
+def folder_identity(path: str) -> tuple[int, int] | None:
+    """真的存在的資料夾的身分，其他一律 None。
+
+    相對路徑不解析：那會變成以 sidecar 的工作目錄為準。"""
+    if not os.path.isabs(path):
+        return None
+    try:
+        return dir_identity(path) if probe_dir(path) == "dir" else None
+    except ValueError:               # 含 NUL 或無法編碼的字元，不可能是真的路徑
+        return None
+
+
 def same_dir(a: str, b: str) -> bool:
     """兩個路徑是否指向同一個目錄。字串相等涵蓋尚不存在的目錄，inode 身分涵蓋
     大小寫別名等字串看不出來的同一目錄。"""
