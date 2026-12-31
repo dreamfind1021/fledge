@@ -1,6 +1,6 @@
 // 隨機排列操作，使用者寫的字不能丟。幾個測試檔分著跑不同的種子，說明見 manualWorld.tsx。
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { openWorld, seeded, wait, type World } from "./manualWorld";
+import { fields, openWorld, seeded, wait, type World } from "./manualWorld";
 
 const STEPS = 60;
 const MIN_CREATED = 2;
@@ -46,9 +46,6 @@ const DECK = STEPS_OF.flatMap(([name, , times]) => Array<string>(times).fill(nam
 /** 只有這些動作可以送出開工。 */
 const MAY_SEND = new Set(["按確認", "開成", "沒開成", "失聯", "逾時", SURE[0]]);
 
-/** 每一步之後多做的檢查，第 3 批的畫面判定用。回傳哪裡不對。 */
-export type LookAt = (w: World) => string[] | Promise<string[]>;
-
 export function manualWorldHooks(): void {
   beforeEach(() => {
     vi.useFakeTimers({ now: new Date("2026-01-01T00:00:00Z"), toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance", "requestAnimationFrame", "cancelAnimationFrame"] });
@@ -57,7 +54,7 @@ export function manualWorldHooks(): void {
   afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 }
 
-export function describeRandomText(seeds: number[], look: LookAt = () => []): void {
+export function describeRandomText(seeds: number[]): void {
   it.each(seeds)("種子 %i：隨便怎麼操作，兩格的字都和自己記的帳相同", async (seed) => {
     const { pick } = seeded(seed);
     const world = await openWorld();
@@ -69,11 +66,18 @@ export function describeRandomText(seeds: number[], look: LookAt = () => []): vo
         const { sent } = world.book;
         await STEPS_OF.find(([n]) => n === name)![1](world, pick);
         await wait();
-        const wrong = [...world.check(), ...await look(world)];
+        const wrong = [...world.check(), ...world.look()];
         if (world.book.sent > sent && !MAY_SEND.has(name)) wrong.push("沒有按確認就送出了");
         if (world.book.sent > sent + 1) wrong.push("一次送出兩個");
         expect(wrong, `種子 ${seed}，第 ${step + 1} 步「${name}」；步驟：${done.join(" → ")}`).toEqual([]);
       }
+      // 面板可能一直關著或被蓋住：最後恢復一次，要拿得到
+      await world.cancel();
+      await world.openPanel();
+      await world.reconnect();
+      if (fields().first === null) await world.toggleDraft();
+      const last = [...world.look(), ...(fields().first === null ? ["恢復之後找不到第一句話那一格"] : [])];
+      expect(last, `種子 ${seed}，恢復之後；步驟：${done.join(" → ")}`).toEqual([]);
       expect(world.book.created, `種子 ${seed} 只開成 ${world.book.created} 次，等於沒測到；步驟：${done.join(" → ")}`).toBeGreaterThanOrEqual(MIN_CREATED);
     } finally { world.close(); }
   }, 30_000);

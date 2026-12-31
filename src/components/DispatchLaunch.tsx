@@ -4,13 +4,14 @@ import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type Rea
 import { Trans, useTranslation } from "react-i18next";
 import { readDispatcherProject, type DispatchLang, type LaunchItem, type LaunchResult, type RunView } from "../lib/dispatchApi";
 import {
-  askLaunch, canLaunch, cardKey, dismissResult, endAskAbout, forgetHeadNote, ignoreRepeat, isArriving, isDone, isFinal, isOffered, isSeenVersion, lastFailure,
+  askLaunch, canLaunch, cardKey, dismissResult, endAskAbout, forgetHeadNote, ignoreRepeat, isArriving, isDone, isFinal, isManualCurrent, isOffered, isSeenVersion, lastFailure,
   LAUNCH_BATCH_MAX, markSeen, pressOf, useAttemptStatus, type AttemptStatus,
 } from "../lib/dispatchLaunch";
 import { currentLang } from "../lib/dispatchPoll";
 import { dropManualDraft, requestManualDraft } from "../lib/manualDraft";
 import { isDispatchMounted, useAppStore } from "../store/useAppStore";
-import { elapsed, useDispatchStore, type AskRefusal, type ManualDraft, type Sent } from "../store/useDispatchStore";
+import { elapsed, isManualPending, useDispatchStore, type AskRefusal, type ManualDraft, type Sent } from "../store/useDispatchStore";
+import { ManualInput } from "./ManualInput";
 
 type Snapshot = NonNullable<LaunchItem["snapshot"]>;
 
@@ -417,16 +418,29 @@ export function InboxCards() {
 // ---- 新的總調度 ----
 
 /** 預覽：後端回的那一份。有結果時由 `NewDispatcherButton` 收掉，不在這裡處理：結果出現的同時這張就不在了。 */
+function UpdateButton({ id }: { id?: string }) {
+  const { t } = useTranslation("dispatch");
+  const isUpdating = useDispatchStore((s) => s.manual.isUpdating);
+  const isCovered = useAppStore((s) => s.isCovered);
+  return (
+    <button type="button" className="dispatch-btn dispatch-btn-primary" disabled={isUpdating || isCovered || !useDispatchStore.getState().canAct()}
+      onClick={() => void requestManualDraft(id)}>{t("new.update")}</button>
+  );
+}
+
 function DraftCard({ draft, onClose }: { draft: ManualDraft; onClose: () => void }) {
   const { t } = useTranslation("dispatch");
   const { item, lang } = draft;
+  const brief = useDispatchStore((s) => s.manual.text.brief);
   const status = useAttemptStatus(item);
   const [refusal, report] = useRefusalNotice(item.fingerprint);
   useLayoutEffect(() => () => endAskAbout(item), [item]);      // 草稿收掉或換了一份：問到一半的就不算
   const isWaiting = status === "sending" || status === "unknown";
+  const isCurrent = isManualCurrent(item);
   return (
-    <div className="dispatch-draft">
+    <>
       <TrustNote />
+      {!isWaiting && draft.sentBrief !== brief && <p className="dispatch-warn" role="status">{t("new.edited")}</p>}
       <Card
         item={item} status={status} tone="manual" refusal={refusal}
         actions={
@@ -434,14 +448,16 @@ function DraftCard({ draft, onClose }: { draft: ManualDraft; onClose: () => void
             {!isWaiting && (
               <button type="button" className="dispatch-btn" onClick={onClose}>{t("card.cancel")}</button>
             )}
-            {isOffered(item) && (
+            {/* 被擋下的也能再要一次：擋下的原因可能是設定，改好了內容沒變 */}
+            {!isWaiting && (!isCurrent || item.blocked !== null) && <UpdateButton id={item.id} />}
+            {isOffered(item) && isCurrent && (
               <button type="button" className="dispatch-btn dispatch-btn-primary" data-guard={guardKey("start", item)} onKeyDown={ignoreRepeat} disabled={!canLaunch(item, lang)}
                 onClick={(e) => openConfirm(e, [item], report, { lang })}>{t("new.confirm")}</button>
             )}
           </>
         }
       />
-    </div>
+    </>
   );
 }
 
@@ -474,6 +490,7 @@ export function NewDispatcherButton() {
   const bootId = useDispatchStore((s) => s.data?.boot_id);
   const { draft, isUpdating, draftProblem } = useDispatchStore((s) => s.manual);
   const result = useDispatchStore((s) => (s.lastManualKey === null ? undefined : s.results[s.lastManualKey]));
+  const attempts = useDispatchStore((s) => s.attempts);
   const [isOpen, setOpen] = useState(false);
 
   const close = () => {
@@ -502,15 +519,28 @@ export function NewDispatcherButton() {
 
   if (!hasDispatcher) return null;
   const isLoading = isUpdating && draft === null;
+  const isPending = isManualPending(attempts);
   const shown = isOpen && !isInvalid ? draft : null;
   return (
     <>
       <button type="button" className="dispatch-btn dispatch-new" aria-expanded={isOpen} disabled={isLoading}
         onClick={() => (isOpen && draftProblem === null ? close() : open())}>{t("new.button")}</button>
-      {isOpen && isLoading && <p className="dispatch-note dispatch-draft">{t("loading")}</p>}
-      {isOpen && draftProblem !== null && <p className="dispatch-warn dispatch-draft" role="status">{t(`new.${draftProblem === "busy" ? "busy" : "failed"}`)}</p>}
       <EarlierDrafts shownKey={shown === null ? null : cardKey(shown.item)} />
-      {shown !== null && <DraftCard key={cardKey(shown.item)} draft={shown} onClose={close} />}
+      {isOpen && (
+        <div className="dispatch-draft">
+          {/* 兩格和下面的預覽互不依附：拿不拿得到預覽，寫過的字都看得到，更新時也不會重畫 */}
+          <ManualInput mode="open" />
+          {isLoading && <p className="dispatch-note">{t("loading")}</p>}
+          {draftProblem !== null && <p className="dispatch-warn" role="status">{t(`new.${draftProblem}`)}</p>}
+          {shown !== null ? <DraftCard key={`${cardKey(shown.item)}:${shown.item.fingerprint}`} draft={shown} onClose={close} />
+            : !isLoading && !isPending && (
+              <div className="dispatch-actions">
+                <button type="button" className="dispatch-btn" onClick={close}>{t("card.cancel")}</button>
+                <UpdateButton />
+              </div>
+            )}
+        </div>
+      )}
     </>
   );
 }

@@ -96,7 +96,9 @@ export function Sidebar({ onOpenPicker, onOpenSettings, onSetVaultWorkspace }: {
   const isDispatchOn = useDispatchStore((s) => s.data?.enabled === true
     && (s.data.config_readable || s.data.runs.length > 0 || s.data.inbox.status !== "absent"));
   const dispatchPending = useDispatchStore((s) => dispatchPendingTotal(s.data, s.localEnded));
-  const showDispatch = readDispatcherProject(config) !== "" || isDispatchOn;
+  // 寫了第一句話還沒清掉的，入口要留著，不然拿不回來
+  const hasKeptText = useDispatchStore((s) => s.manual.text.brief !== "");
+  const showDispatch = readDispatcherProject(config) !== "" || isDispatchOn || hasKeptText;
   const dispatchBadge = dispatchPending > 0 && <span className="dispatch-badge">{dispatchPending}</span>;
 
   const [menu, setMenu] = useState<{ x: number; y: number; items: MenuItem[]; path: string } | null>(null);

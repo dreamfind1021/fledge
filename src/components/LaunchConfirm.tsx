@@ -27,9 +27,11 @@ export function LaunchConfirm() {
   return asking === null ? null : <ConfirmBox key={idOf(asking)} ask={asking} />;
 }
 
-function Entry({ item }: { item: LaunchItem }) {
+/** `name`＝使用者替新的總調度取的名字，來自這一次確認，不是卡片。 */
+function Entry({ item, name }: { item: LaunchItem; name: string }) {
   const { t } = useTranslation("dispatch");
   const facts = [
+    ...(name === "" ? [] : [[t("confirm.name"), name]]),
     [t("card.project"), item.snapshot!.project_path],
     [t("card.account"), item.snapshot!.account],
     ...(item.snapshot!.ws === null ? [] : [[t("card.ws"), item.snapshot!.ws]]),
@@ -38,7 +40,7 @@ function Entry({ item }: { item: LaunchItem }) {
   return (
     <li>
       <strong><bdi>{item.kind === "manual" ? t("kind.manual") : item.title || t("card.untitled")}</bdi></strong>
-      <dl>{facts.map(([name, value]) => <div key={name}><dt>{name}</dt><dd><bdi>{value}</bdi></dd></div>)}</dl>
+      <dl>{facts.map(([label, value]) => <div key={label}><dt>{label}</dt><dd><bdi>{value}</bdi></dd></div>)}</dl>
     </li>
   );
 }
@@ -109,8 +111,9 @@ function ConfirmBox({ ask }: { ask: Asking }) {
         {/* 警告不跟著清單捲：開框當下一定看得到 */}
         {ask.items.some((i) => i.maybe_processed) && <p className="dispatch-warn launch-warn">{t("earlier.ask")}</p>}
         {ask.wasUnseen && <p className="dispatch-warn launch-warn">{t("confirm.renewed")}</p>}
+        {ask.isReused && <p className="dispatch-warn launch-warn">{t("new.used")}</p>}
         <ul className="launch-list" ref={list} onScroll={measure} tabIndex={0}>
-          {ask.items.map((item) => <Entry key={item.id} item={item} />)}
+          {ask.items.map((item) => <Entry key={item.id} item={item} name={ask.name} />)}
         </ul>
         {/* 一直占著位置：量完才冒出來的話，清單會被擠到比量的時候小 */}
         <p className={`dispatch-brief-more launch-more${hasMore ? " is-on" : ""}`} aria-hidden={!hasMore}>{t("card.more_below")}</p>

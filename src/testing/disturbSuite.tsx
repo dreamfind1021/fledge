@@ -66,7 +66,7 @@ async function arrange(hasHeadNote: boolean) {
 interface Trace { mine: Asking | null; other: { onSent: Mock<() => void>; onRefused: Mock<() => void> } | null }
 
 const pressStart = async (trace: Trace) => {
-  await act(async () => { fireEvent.click($(".dispatch-draft .dispatch-btn-primary")!, at(AGREE_Y)); });
+  await act(async () => { fireEvent.click($('.dispatch-draft [data-guard^="start:"]')!, at(AGREE_Y)); });
   trace.mine ??= seenManual;
 };
 /** 按框上的確認；框已經不在、或現在是別人的框，就直接拿甲去確認：舊的那一次不能復活。 */

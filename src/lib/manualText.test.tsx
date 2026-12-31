@@ -13,8 +13,8 @@ import i18n from "../i18n";
 import { useDispatchStore } from "../store/useDispatchStore";
 import { manualWorldHooks } from "../testing/manualTextSuite";
 import { openWorld, wait, type World } from "../testing/manualWorld";
-import { checkName, fetchManualDraft } from "./dispatchApi";
-import { effectiveName, isManualCurrent, isNameReady } from "./dispatchLaunch";
+import { checkName, fetchManualDraft, postLaunch } from "./dispatchApi";
+import { confirmAsk, effectiveName, isManualCurrent, isNameReady } from "./dispatchLaunch";
 import { NAME_CHECK_DELAY_MS, scheduleNameCheck } from "./manualDraft";
 
 manualWorldHooks();
@@ -89,6 +89,53 @@ describe("固定要有的交錯", () => {
     w.closePanel();
     await w.openPanel();
     expect([w.book.created, manual().text.brief, manual().launchedBrief, isUsedShown(), w.check()]).toEqual([2, "   ", null, false, []]);
+  });
+});
+
+describe("成立的那一刻，別的程式自己出錯", () => {
+  const launched = () => vi.mocked(postLaunch).mock.calls;
+  const prepare = async () => {
+    w.type({ name: "地端AI", brief: "看 @x" });
+    await wait(300);
+    await w.openDraft();
+    await wait(1100);
+    await w.start();
+    return useDispatchStore.getState().asking!;
+  };
+
+  it("寫入時有訂閱者出錯：錯誤照樣往外傳，確認過的那一份送出剛好一次，之後正常得到結果並解鎖", async () => {
+    const ask = await prepare();
+    const [asked] = ask.items;
+    let locked: boolean | null = null;
+    const off = useDispatchStore.subscribe((s, before) => {
+      if (Object.keys(s.attempts).length === 0 || Object.keys(before.attempts).length > 0) return;
+      off();
+      locked = !s.editManual({ brief: "偷改" });
+      throw new Error("訂閱者壞了");
+    });
+    expect(() => act(() => confirmAsk(ask, null))).toThrow("訂閱者壞了");
+    expect(locked).toBe(true);
+    expect(launched()).toEqual([[1, ask.bootId, "zh-TW", [{ kind: "manual", run_id: asked.run_id, id: asked.id, fingerprint: asked.fingerprint,
+      attempt_id: expect.any(String), name: "地端AI", brief: "看 ＠x" }]]]);
+    act(() => confirmAsk(ask, null));
+    await wait(6000);
+    expect([launched().length, w.book.created, isLocked(), useDispatchStore.getState().confirming, w.check()]).toEqual([1, 1, false, null, []]);
+    expect(manual().text).toEqual({ name: "地端AI", brief: "看 @x" });
+  });
+
+  it("還沒寫進去就出錯：不送，沒有鎖住，之後還開得成", async () => {
+    const ask = await prepare();
+    const { results } = useDispatchStore.getState();
+    let error: unknown;
+    act(() => {      // 組新狀態時會讀到壞掉的結果。放在同一次更新裡，畫面看不到它
+      useDispatchStore.setState({ results: { "manual::壞的": null as never } });
+      try { confirmAsk(ask, null); } catch (e) { error = e; }
+      useDispatchStore.setState({ results });
+    });
+    expect(error).toBeInstanceOf(TypeError);
+    expect([launched().length, isLocked(), useDispatchStore.getState().confirming]).toEqual([0, false, null]);
+    await w.launch("created");
+    expect([launched().length, w.book.created, w.check()]).toEqual([1, 1, []]);
   });
 });
 

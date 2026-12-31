@@ -577,7 +577,7 @@ describe("手動草稿", () => {
 describe("手動：確認的那一份與兩格原文", () => {
   const edit = (brief: string) => store().editManual({ brief });
   const text = () => store().manual.text.brief;
-  const startButton = () => $(".dispatch-draft .dispatch-btn-primary");
+  const startButton = () => $('.dispatch-draft [data-guard^="start:"]');
   const manualSent = () => vi.mocked(postLaunch).mock.calls.flatMap((c) => c[3]).filter((i) => i.kind === "manual");
   const askB = () => {
     const on = { onSent: vi.fn(), onRefused: vi.fn() };
@@ -638,8 +638,8 @@ describe("手動：確認的那一份與兩格原文", () => {
     it("改了又改回來：直接可以開始，不必再要一份", async () => {
       await ready();
       act(() => { edit("B"); });
-      expect(startButton()!.disabled).toBe(true);
-      pressStart();
+      expect(startButton()).toBeNull();                          // 換成「更新內容」
+      expect($(".dispatch-draft")!.textContent).toContain(zh.new.edited);
       act(() => { edit("A"); });
       expect(startButton()!.disabled).toBe(false);
       pressStart();

@@ -9,6 +9,7 @@ import { useAppStore } from "../store/useAppStore";
 import { MAX_OPERABLE_AGE_MS, READ_FAILED_AFTER, useDispatchStore } from "../store/useDispatchStore";
 import { HeadNote, InboxCards, NewDispatcherButton, ProposalCards } from "./DispatchLaunch";
 import { DispatchWork } from "./DispatchWork";
+import { KeptInput } from "./ManualInput";
 import "./Dispatch.css";
 
 /** 本地結束的那幾輪，回來的內容可能還說它在進行，一樣當已結束。 */
@@ -185,6 +186,8 @@ export function Dispatch({ isActive }: { isActive: boolean }) {
               )}
             </>
           )}
+          {/* 開不了總調度的時候，寫過的第一句話放在這裡。只有這一個位置：原因換了，還是同一格 */}
+          {(data === null || !data.enabled || !hasDispatcher) && <KeptInput />}
         </div>
       </div>
     </div>

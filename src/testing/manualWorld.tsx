@@ -21,6 +21,10 @@ const $ = (selector: string) => document.querySelector<HTMLButtonElement>(select
 export const wait = (ms = 0) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
 const press = (el: Element | null, y: number) => act(async () => { if (el) fireEvent.click(el, at(y)); });
 
+export const START = '.dispatch-draft [data-guard^="start:"]';
+/** 開工區與「保留的內容」用的是同一份輸入區，畫面上最多一份。 */
+export const fields = () => ({ name: document.querySelector<HTMLInputElement>(".dispatch-write input"), first: document.querySelector<HTMLTextAreaElement>(".dispatch-write textarea") });
+
 /** 掛在 App 的那幾個，和面板開不開無關。 */
 function Hooks() { useCoverFlags(false); useDispatchPoller(); useDispatchLaunches(); return <LaunchConfirm />; }
 
@@ -29,14 +33,14 @@ interface Pending { id: string; attemptId: string; boot: string; hasBrief: boole
 
 let worlds = 0;
 
-export async function openWorld() {
+export async function openWorld({ isUp = true } = {}) {
   localStorage.clear();
   fakeLaunchLayout();
   await i18n.changeLanguage("zh-TW");
   useDispatchStore.setState(useDispatchStore.getInitialState(), true);
 
   /** 背景服務現在的樣子。 */
-  const sidecar = { boot: 1, isUp: true, hasProject: true, isEnabled: true, cards: 1, drafts: 0, answer: "created" as Answer, late: null as LaunchResult | null };
+  const sidecar = { boot: 1, isUp, hasProject: true, isEnabled: true, cards: 1, drafts: 0, answer: "created" as Answer, late: null as LaunchResult | null };
   // 正式程式會一直記得哪一次啟動已經不在，所以每個世界的編號都要不同
   const mine = (worlds += 1);
   const bootId = () => `w${mine}-b${sidecar.boot}`;
@@ -132,7 +136,7 @@ export async function openWorld() {
     },
     async toggleDraft() { await press($(".dispatch-new"), AGREE_Y); await wait(); },
     async update() { await act(async () => { await requestManualDraft(store().manual.draft?.item.id); }); },
-    async start() { await press($(".dispatch-draft .dispatch-btn-primary"), AGREE_Y); },
+    async start() { await press($(START), AGREE_Y); },
     async cancel() { await press($(".launch-cancel"), GO_Y); },
     async go() { await go(); await wait(); },
     /** 收件匣或提案的第一張。開過的換一張新的。 */
@@ -184,6 +188,28 @@ export async function openWorld() {
       await wait(1100);
       await world.start();
       await world.go();
+    },
+    /** 面板開著、沒有被框蓋住時，看使用者拿不拿得到第一句話。面板關著就不看，也不為了看而去打開。 */
+    look(): string[] {
+      if (panel === null || $(".launch-overlay")) return [];
+      const wrong: string[] = [];
+      const { data } = store();
+      const isStuck = data === null || !data.enabled || !sidecar.hasProject;      // 開不了總調度
+      const { first } = fields();
+      if (first === null) {
+        if (isStuck) { if (book.text.brief !== "") wrong.push("開不了總調度時看不到保留的內容"); }
+        else if ($(".dispatch-new") === null) wrong.push("沒有入口可以打開開工區");
+        else if ($(".dispatch-new")!.disabled) wrong.push("入口按不下去");
+        return wrong;
+      }
+      const want = book.text.brief.replace(/\r\n/g, "\n");      // 多行輸入框一律用 \n
+      first.setSelectionRange(0, want.length);
+      if (first.value.slice(first.selectionStart, first.selectionEnd) !== want) wrong.push(`選到的是 ${JSON.stringify(first.value.slice(0, 60))}`);
+      const isLocked = book.pending !== null;
+      if (first.disabled || first.readOnly !== isLocked) wrong.push(isLocked ? "等結果時應該唯讀、不能停用" : "應該可以改字");
+      const buttons = [...document.querySelectorAll(".dispatch-write button, .dispatch-draft .dispatch-btn-primary")].map((b) => b.textContent);
+      if (isLocked && buttons.length > 0) wrong.push(`等結果時還有按鈕：${buttons.join("、")}`);
+      return wrong;
     },
     /** 帳和 store 對不對得上。 */
     check(): string[] {
