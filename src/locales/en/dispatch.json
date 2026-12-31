@@ -120,7 +120,7 @@
     "edited": "You changed the first message. Press Update, then read the new text before you start. The text below is from before your change.",
     "used": "You already used this first message the last time you started a dispatcher here.",
     "clear_first": "Clear first message",
-    "kept": "Your saved text",
+    "kept": "Retained text",
     "too_big": "The first message is too long. Shorten it, then press Update.",
     "name_too_long": "A name can have up to {{max}} characters.",
     "name_multiline": "A name must be on one line.",

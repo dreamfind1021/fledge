@@ -1,12 +1,12 @@
 // @vitest-environment jsdom
 // 開工的兩步：什麼時候開得了確認框、什麼時候作廢、什麼時候送得出去。真的 store、面板與確認框，假的版面與 sidecar。
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { act, cleanup, fireEvent, render, renderHook } from "@testing-library/react";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 vi.mock("./dispatchApi", async (original) => ({
   ...(await original<typeof import("./dispatchApi")>()),
-  postLaunch: vi.fn(), fetchManualDraft: vi.fn(), readDispatcherProject: () => "/p/hub",
+  postLaunch: vi.fn(), fetchManualDraft: vi.fn(), readDispatcherProject: vi.fn(() => "/p/hub"),
 }));
 
 import i18n from "../i18n";
@@ -16,7 +16,7 @@ import zh from "../locales/zh-TW/dispatch.json";
 import { useAppStore } from "../store/useAppStore";
 import { now, useDispatchStore, type Asking, type Attempt } from "../store/useDispatchStore";
 import { AGREE_Y, fakeLaunchLayout, fakeLayout, GO_Y, type LaunchLayout } from "../testing/fakeLayout";
-import { fetchManualDraft, postLaunch, type DispatchState, type LaunchItem } from "./dispatchApi";
+import { fetchManualDraft, postLaunch, readDispatcherProject, type DispatchState, type LaunchItem } from "./dispatchApi";
 import { askLaunch, confirmAsk, endAsk, endAskAbout, useDispatchLaunches } from "./dispatchLaunch";
 import { requestManualDraft } from "./manualDraft";
 import { manualItem } from "../testing/dispatchFixtures";
@@ -549,6 +549,13 @@ describe("手動草稿", () => {
     ["設定讀不出來", () => arrive(state([item("a")], [letter("i")], { config_readable: false }))],
     ["功能停用", () => arrive(state([item("a")], [letter("i")], { enabled: false }))],
     ["草稿收掉", () => act(() => { $(".dispatch-new")!.click(); })],
+    // 預覽還在 store 裡，只有卡片從畫面上收掉：靠卡片自己通知
+    ["總調度專案的設定拿掉", () => {
+      vi.mocked(readDispatcherProject).mockReturnValue("");
+      onTestFinished(() => { vi.mocked(readDispatcherProject).mockReturnValue("/p/hub"); useAppStore.setState({ config: null }); });
+      act(() => { useAppStore.setState({ config: {} as never }); });
+      expect([$(".dispatch-draft"), store().manual.draft === null]).toEqual([null, false]);
+    }],
     ["換成內容相同的另一份", async () => {
       vi.mocked(fetchManualDraft).mockResolvedValue({ boot_id: "b1", item: draft() });
       await act(async () => { $(".dispatch-new")!.click(); });

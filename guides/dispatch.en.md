@@ -3,7 +3,7 @@
 **English** · [繁體中文](dispatch.md)
 
 > Let one Claude Code conversation act as the "dispatcher" and propose which work to start. The panel shows the full brief; read it first, then press "Approve" and "Start work", and Fledge opens a tab. The program only checks that you pressed both; it can't tell whether you read anything.
-> This is experimental: the file format and the behavior may change. With no dispatcher project set and no dispatcher or work still running, Fledge works as if this feature didn't exist.
+> This is experimental: the file format and the behavior may change. With no dispatcher project set and no dispatcher or work still running, Fledge works as if this feature didn't exist. The exception: while a first message you wrote is still there, "Dispatch" stays in the sidebar.
 
 ## Getting started
 
@@ -11,7 +11,7 @@
 2. Pick a project and press "Save". Only projects already in the sidebar can be picked, including ones Fledge found by scanning, so check the full path under the menu before saving. Once saved, "Dispatch" appears in the sidebar.
 3. Click "Dispatch" to open the panel, then press "New dispatcher". There are two boxes at the top, both optional; the card below lists the project, the account, and the text Fledge adds at the start.
    - **Task name**: up to 12 characters; if it can't be used, you're told why right away. It only helps you recognize the tab; the dispatcher isn't told.
-   - **First message**: given to the dispatcher as soon as it opens, up to 8,000 characters, line breaks allowed. After you change it, "Start" becomes "Update"; press it and read the new full text on the card before you can start. If you change it back to the same text, you don't have to press it.
+   - **First message**: given to the dispatcher as soon as it opens, up to 8,000 characters, line breaks allowed. After you change it, "Start" becomes "Update"; press it and read the new full text on the card before you can start. If the preview is still there and isn't being updated, you can change the text back to what it was and skip "Update"; after an update has failed, press it again. Blank text counts as nothing written, and `@` is replaced with the full-width `＠`, as shown on the card. **Don't put passwords or keys in it**: it ends up in the program's launch arguments, which programs running under the same account on the same computer can see.
 4. Press "Start". A confirmation appears; press "Start work" there.
 5. The view stays on the panel, and the header normally says "The dispatcher is ready. Find it in the tabs above." The message goes away after about 10 seconds, and another message may replace it or the confirmation may cover it; if you don't see it, look for the tab above. If you didn't write a first message, go to that tab and tell it what to do.
 
@@ -21,9 +21,10 @@ If you gave it a name, the tab shows "Dispatcher: name", and hovering over the t
 
 Fledge doesn't clear these two boxes for you: the text stays whether or not the dispatcher opened, after a lost connection, after you switch languages, and after you close the panel. It's lost only when you change or delete it yourself, reload the window, quit Fledge, or Fledge ends unexpectedly.
 
-- If the first message is the same as the last time a dispatcher opened, a note says "You already used this first message the last time you started a dispatcher here." The confirmation says so too, but nothing stops you. "Clear first message" next to it clears only that box, and you can't get the text back.
+- If the first message is the same as the last time a dispatcher opened from here, a note says "You already used this first message the last time you started a dispatcher here." The confirmation says so too, but nothing stops you. Only the most recent one that opened is remembered: if that one had no first message, or only blank text, there's no note. Dispatchers opened from the inbox don't count.
+- "Clear first message" next to the note clears only that box, and you can't get the text back. When the button has just appeared or the view has just changed, wait about a second before you press it.
 - While it's unclear whether a dispatcher you sent has opened, you can't change either box, but you can select and copy the text.
-- While the background service is restarting, when the feature is off, or when no dispatcher project is set, a first message you wrote is shown in the panel under "Your saved text". As long as that box has text, "Dispatch" stays in the sidebar.
+- While the background service is restarting, when the feature is off, or when no dispatcher project is set, a first message you wrote is shown in the panel under "Retained text". As long as that box has text, "Dispatch" stays in the sidebar.
 
 To turn the feature off, close the dispatcher and the work it started, go back to the same place, choose "Off" and press "Save". While a dispatcher or its work is still running, the setting can't be changed or cleared. After a refusal the menu goes back to the original project, so select again before pressing "Save". The exception is when it's still unclear whether an earlier save went through: the menu then shows what you picked that time, and updates once the current setting has been read.
 
@@ -85,7 +86,7 @@ The dispatch folder is `~/.fledge/dispatch/` by default. Writing a file only mak
 - A file can be up to 128 KB. The panel reads up to 50 proposals per run and 20 inbox requests at a time, newest first.
 - Files that end in `.json` but have an invalid ID aren't opened; the panel only says how many it skipped. Other extensions, including uppercase `.JSON`, are ignored and not counted.
 - Fledge creates `runs/`; you create `inbox/` yourself. The folders must be yours and nobody else may write to them, or the panel says they can't be read.
-- **Don't put passwords or keys in a brief.** It ends up in the program's launch arguments, which programs running under the same account on the same computer can see.
+- **Don't put passwords or keys in a brief.** Like the first message, it ends up in the program's launch arguments, which programs running under the same account on the same computer can see.
 
 ### Inbox files are never deleted for you
 
@@ -138,7 +139,7 @@ The panel also can't tell who wrote a proposal: work tabs can write to the same 
 - If the window is too narrow or too short for the confirmation, you're asked to enlarge it or collapse the sidebar.
 - With the keyboard only, focus doesn't come back by itself after a checkbox or "I've read it" is paused; press Tab once more. While the Settings window is open, Tab can still reach the panel underneath, so check where the focus is before you press.
 - Both boxes keep their text after it opens, so if you forget to change them and start again, you get another dispatcher with the same first message and the same name. The confirmation reminds you, but doesn't show the first message itself.
-- The "already used" note compares exactly what you typed: changing `@` to `＠` counts as different, so there's no note, although what gets sent is the same.
+- The "already used" note compares only with the first message of the last dispatcher that opened from here, and compares exactly what you typed: changing `@` to `＠` counts as different, so there's no note, although what gets sent is the same.
 - Text your input method hasn't committed yet doesn't count: if you press a button, lose the connection or switch views while composing, those characters may be lost.
 - Not every invisible character can be caught, and a few legitimate ones are blocked, such as the flag of England emoji.
 
@@ -149,9 +150,14 @@ The panel also can't tell who wrote a proposal: work tabs can write to the same 
 - When a tab shows a name you can't see its ID, so two dispatchers with the same name look the same, and a title from the inbox may be written to look like another dispatcher. To tell them apart, hover over the tab, or look at the panel or the confirmation for closing. Only the first four characters of the ID are shown, and in very rare cases they're the same.
 - A name that doesn't fit in the tab is cut off. With a short account name and the Chinese interface, 12 Chinese characters fit; with the English interface or a longer account name, fewer do. A very long account name is cut off too; the panel shows it in full.
 - In Claude Code's own list of conversations, a dispatcher is still called `dispatcher-` plus its ID, not the name you gave it.
-- The messages about waiting may be missed, and a tab that is working normally may be reported as having no status. If Claude Code changes the format of its list, you'll see "Can't tell whether this tab is waiting for you."
-- If the account's config folder has no `.claude.json` yet (an account that has never been used), Fledge doesn't ask and says it can't tell; once the file exists, it works as usual. If the config folder doesn't exist or can't be read when work starts, or is replaced by another one afterwards, that tab always says it can't tell.
-- While any dispatcher or work is running, whether or not the panel is open, Fledge runs `claude agents --json` about every 2 seconds for each account in use, and force-quits it if it takes longer than 2 seconds or hasn't finished when Fledge quits. Whether this query can rewrite an existing `.claude.json` in the account's config folder hasn't been fully verified, and what happens if it's force-quit while writing that file hasn't been tested.
+- The messages about waiting may be missed, and a tab that is working normally may be reported as having no status. If Claude Code changes the format of its list, you'll usually see "Can't tell whether this tab is waiting for you.", but not every change can be recognized.
+- If the account's config folder has no `.claude.json` yet (an account that has never been used), or that file is empty, Fledge doesn't ask and says it can't tell; once the file has content, it works as usual. A tab that was just opened also says so for the first few seconds.
+- If `.claude.json` changed between two consecutive looks, Fledge skips that query, so that it doesn't run into a half-written file. If Claude Code keeps writing to it, tabs for that account say they can't tell for a long time; how often it really writes hasn't been measured.
+- If the config folder doesn't exist or can't be read when work starts, that tab always says it can't tell. If the folder is replaced by another one afterwards, it can take until the next query before the tab says so; if the original folder is put back, the status may come back too.
+- While any dispatcher or work is running, whether or not the panel is open, Fledge runs `claude agents --json` about every 2 seconds for each config folder in use; two accounts that share a folder are queried once. It's force-quit if more than 2 seconds have passed since Fledge began preparing the query, or if it hasn't finished when Fledge quits. If Fledge quits at the very moment a query is being started, one may be left behind; it ends by itself after listing.
+- **This query may rewrite `.claude.json`.** Tried with Claude Code 2.1.358 and made-up data: the first time this version comes across a settings file, the query reorganizes it (for example, it adds fields) and saves a backup; later queries didn't write again. If Fledge's query happens to be the first, and another program writes the same file just as the query is finishing, that update may be lost; for example, you may have to accept a trust or permission question again.
+  - With a settings file already in use, it was updated by another program 22 times around a query (18 of them certainly during it), and none of those updates was lost; queries were force-quit partway 241 times, and no damaged file appeared. This only means it didn't happen in that many tries.
+  - Not tried, only assumed: the file may be rewritten once more after each Claude Code update; starting Claude Code yourself may write to it in the same way; and a real settings file from a signed-in account has more in it and may behave differently.
 - When a start is refused, Fledge doesn't tell the dispatcher; you have to.
 - In rare cases a tab that was just opened doesn't appear by itself. Press "Attach" under "In progress".
 - The first time you go to a tab opened in the background, its layout may be redrawn.
