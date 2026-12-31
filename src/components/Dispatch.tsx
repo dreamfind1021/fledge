@@ -9,6 +9,7 @@ import { useAppStore } from "../store/useAppStore";
 import { MAX_OPERABLE_AGE_MS, READ_FAILED_AFTER, useDispatchStore } from "../store/useDispatchStore";
 import { HeadNote, InboxCards, NewDispatcherButton, ProposalCards } from "./DispatchLaunch";
 import { DispatchWork } from "./DispatchWork";
+import { DispatcherName } from "./DispatcherName";
 import { KeptInput } from "./ManualInput";
 import "./Dispatch.css";
 
@@ -105,7 +106,7 @@ function Runs({ data }: { data: DispatchState }) {
               aria-pressed={run.run_id === shownId}
               onClick={() => setSelectedId(run.run_id)}
             >
-              <span>{t("run.name", { id: run.run_id.slice(0, 4) })}</span>
+              <DispatcherName runId={run.run_id} name={run.dispatcher.title} layout="stack" />
               <span className="dispatch-run-meta">{t("run.working", { n: run.workers.length, max })}</span>
               {isEnded(run, localEnded) && <span className="dispatch-run-meta">{t("run.ended")}</span>}
               {pending > 0 && <span className="dispatch-badge">{t("run.pending", { n: pending })}</span>}

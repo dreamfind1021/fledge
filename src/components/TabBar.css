@@ -48,6 +48,30 @@
   text-overflow: ellipsis;
 }
 
+/* 總調度的分頁：名字最多 12 個中文字要能完整顯示。太長時只截名字，開頭、狀態點與關閉鈕都不縮 */
+.tabbar-tab.is-dispatcher {
+  max-width: 310px;
+  flex-shrink: 0;
+}
+.tabbar-tab.is-dispatcher .tabbar-tab-title {
+  display: flex;
+  overflow: visible;
+}
+.tabbar-tab.is-dispatcher .tabbar-chip {
+  flex: none;
+  box-sizing: border-box;
+  max-width: 72px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tabbar-tab.is-dispatcher .tabbar-close {
+  flex-shrink: 0;
+}
+/* 斷線的點大 2px：抵掉，寬度才不會跟著連線狀態變 */
+.tabbar-tab.is-dispatcher .tab-dot.is-offline {
+  margin: -1px;
+}
+
 /* 帳號 chip（background 由 inline style 動態注入 accountColor()）*/
 .tabbar-chip {
   font-size: 10px;

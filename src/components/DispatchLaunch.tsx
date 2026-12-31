@@ -16,7 +16,7 @@ import { ManualInput } from "./ManualInput";
 type Snapshot = NonNullable<LaunchItem["snapshot"]>;
 
 /** 交接全文，純文字。捲得動的時候要看得出下面還有：藏在很多空行後面的內容不能沒看到。 */
-function Brief({ text }: { text: string }) {
+function Brief({ text, context }: { text: string; context?: string }) {
   const { t } = useTranslation("dispatch");
   const box = useRef<HTMLPreElement>(null);
   const [left, setLeft] = useState<"none" | "end" | "more">("none");      // 不用捲、捲到底了、下面還有
@@ -28,17 +28,18 @@ function Brief({ text }: { text: string }) {
   return (
     <div className="dispatch-brief">
       <p className="dispatch-brief-head">
-        {t("card.brief", { chars: Array.from(text).length, lines: text.split("\n").length })}
+        {t("card.brief", { context, chars: Array.from(text).length, lines: text.split("\n").length })}
       </p>
-      <pre className="dispatch-text" ref={box} onScroll={measure} tabIndex={0} aria-label={t("card.brief_label")}>{text}</pre>
+      <pre className="dispatch-text" ref={box} onScroll={measure} tabIndex={0} aria-label={t("card.brief_label", { context })}>{text}</pre>
       {/* 捲到底之後仍占著位置：收掉的話按鈕會往上移，剛讀完反而不能按 */}
       {left !== "none" && <p className={`dispatch-brief-more${left === "more" ? " is-on" : ""}`}>{t("card.more_below")}</p>}
     </div>
   );
 }
 
-/** `requestId`＝請求檔的檔名。標題和工作編號都可能重複，只有它在同一個資料夾裡不會。 */
-function Details({ snapshot, requestId }: { snapshot: Snapshot; requestId: string | null }) {
+/** `requestId`＝請求檔的檔名。標題和工作編號都可能重複，只有它在同一個資料夾裡不會。
+ *  `context`＝使用者自己開的總調度，那段字叫「第一句話」；沒有專用的字串就用共同的。 */
+function Details({ snapshot, requestId, context }: { snapshot: Snapshot; requestId: string | null; context?: string }) {
   const { t } = useTranslation("dispatch");
   const facts = [
     [t("card.project"), snapshot.project_path],
@@ -54,20 +55,20 @@ function Details({ snapshot, requestId }: { snapshot: Snapshot; requestId: strin
           <div key={name}><dt>{name}</dt><dd><bdi>{value}</bdi></dd></div>
         ))}
       </dl>
-      {snapshot.brief === "" ? <p className="dispatch-note">{t("card.no_brief")}</p> : <Brief text={snapshot.brief} />}
+      {snapshot.brief === "" ? <p className="dispatch-note">{t("card.no_brief", { context })}</p> : <Brief text={snapshot.brief} context={context} />}
       <details className="dispatch-preamble">
-        <summary>{t("card.preamble")}</summary>
-        <pre className="dispatch-text" tabIndex={0} aria-label={t("card.preamble")}>{snapshot.preamble}</pre>
+        <summary>{t("card.preamble", { context })}</summary>
+        <pre className="dispatch-text" tabIndex={0} aria-label={t("card.preamble", { context })}>{snapshot.preamble}</pre>
       </details>
     </>
   );
 }
 
 /** sidecar 的代碼換成一句話。沒見過的代碼也要說得出東西。 */
-function useCodeText(): (code: string, isBlocked: boolean) => string {
+function useCodeText(): (code: string, isBlocked: boolean, context?: string) => string {
   const { t, i18n } = useTranslation("dispatch");
-  return (code, isBlocked) => (i18n.exists(`dispatch:code.${code}`)
-    ? t(`code.${code}`) : t(isBlocked ? "code_unknown.blocked" : "code_unknown.result", { code }));
+  return (code, isBlocked, context) => (i18n.exists(`dispatch:code.${code}`)
+    ? t(`code.${code}`, { context }) : t(isBlocked ? "code_unknown.blocked" : "code_unknown.result", { code }));
 }
 
 /** 沒開成的原因。 */
@@ -97,7 +98,7 @@ function StatusLine({ item, status }: { item: LaunchItem; status: AttemptStatus 
 
   if (status === "sending" || status === "unknown") return say(t(`status.${status}`), status === "unknown");
   // 要在「開過」之前：編號開過之後檔案又被換掉，這張卡片寫的是新內容，不能說它已經開過
-  if (item.blocked !== null) return say(codeText(item.blocked, true));
+  if (item.blocked !== null) return say(codeText(item.blocked, true, item.kind));
   if (typeof status === "object" && status.outcome === "created") {
     const alive = new Set((data?.runs ?? []).flatMap((r) => [
       ...(r.dispatcher.alive ? [r.dispatcher.session_id] : []), ...r.workers.map((w) => w.session_id)]));
@@ -240,7 +241,7 @@ function Card({ item, status, tone, pick, actions, refusal, isRenewed, canMarkSe
             )}
           </div>
         )}
-        {!isCollapsed && item.snapshot !== null && <Details snapshot={item.snapshot} requestId={tone === "manual" ? null : item.id} />}
+        {!isCollapsed && item.snapshot !== null && <Details snapshot={item.snapshot} requestId={tone === "manual" ? null : item.id} context={tone === "manual" ? tone : undefined} />}
         <StatusLine item={item} status={status} />
         {last !== null && <p className="dispatch-note" role="status">{t("status.last_time", { reason: failureText(last) })}</p>}
         <RefusalNote reason={refusal} />

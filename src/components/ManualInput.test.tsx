@@ -72,7 +72,7 @@ describe("第一句話在哪裡都拿得到", () => {
     ["讀取中", "x", () => { vi.mocked(fetchManualDraft).mockReturnValue(new Promise(() => {})); }, zh.loading],
     ["連不上", "x", () => { vi.mocked(fetchManualDraft).mockRejectedValue(new DispatchError(null, 0)); }, zh.new.failed],
     ["忙", "x", () => { vi.mocked(fetchManualDraft).mockRejectedValue(new DispatchError("busy", 503)); }, zh.new.busy],
-    ["8,001 字", "字".repeat(8001), () => {}, zh.code.brief_too_long],
+    ["8,001 字", "字".repeat(8001), () => {}, zh.code.brief_too_long_manual],
     ["131,073 字", "字".repeat(131_073), () => {}, zh.new.too_big],
   ])("拿不到預覽（%s）：說得出原因，字還能改、能選；關面板再打開也一樣", async (_name, brief, arrange, says) => {
     w.type({ brief });
@@ -196,6 +196,17 @@ describe("改第一句話", () => {
     expect(drafts()).toEqual([["舊的", undefined], ["新的 @x\n第二行", "m1"]]);
     expect(shownBrief()).toBe("新的 ＠x\n第二行");
     expect([start()!.disabled, update(), said().includes(zh.new.edited)]).toEqual([false, null, false]);
+  });
+
+  it("卡片上叫「第一句話」，不叫交接內容；沒寫的時候也是", async () => {
+    await ready("一\n二");
+    const card = () => $<HTMLElement>(".dispatch-draft article")!;
+    expect(card().textContent).toContain("第一句話：3 字、2 行");
+    expect(within(card()).getByLabelText(zh.card.brief_label_manual)).not.toBeNull();
+    expect(card().textContent).not.toContain(zh.card.brief_label);
+    typeFirst("");
+    await click(update());
+    expect(card().textContent).toContain(zh.card.no_brief_manual);
   });
 
   it("改了又改回來：開始直接回來，沒有多要一份", async () => {

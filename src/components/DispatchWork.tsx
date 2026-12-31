@@ -5,20 +5,24 @@ import type { RunView, WorkerView } from "../lib/dispatchApi";
 import { attachDispatcher, attachWorker, closeFromList, goTo, isClosing } from "../lib/dispatchWork";
 import { isDispatchMounted, useAppStore } from "../store/useAppStore";
 import { useDispatchStore, type Closing } from "../store/useDispatchStore";
+import { DispatcherName, dispatcherNameText } from "./DispatcherName";
 import { useOutdatedNotice } from "./DispatchLaunch";
 
 const CLOSING_TEXT = {
   sending: "closing", closed: "closing", unknown: "checking", unsure: "unsure", failed: "failed",
 } as const satisfies Record<Closing["phase"], string>;
 
-function Row({ title, path, account, ws, notes, warning, isOutdated, actions }: {
-  title: string; path: string; account: string; ws?: string; notes: string[]; warning?: string | null;
+function Row({ title, heading, path, account, ws, notes, warning, isOutdated, actions }: {
+  title: string;
+  /** 標題不只是一段文字時怎麼畫；沒給就照 `title`。 */
+  heading?: ReactNode;
+  path: string; account: string; ws?: string; notes: string[]; warning?: string | null;
   isOutdated: boolean; actions: ReactNode;
 }) {
   const { t } = useTranslation("dispatch");
   return (
     <article className="dispatch-work" aria-label={title}>
-      <h3><bdi>{title}</bdi></h3>
+      <h3>{heading ?? <bdi>{title}</bdi>}</h3>
       <p className="dispatch-work-meta">
         <bdi>{path}</bdi><bdi>{account}</bdi>{ws !== undefined && <span>{ws}</span>}
       </p>
@@ -36,8 +40,7 @@ function DispatcherRow({ run, isEnded }: { run: RunView; isEnded: boolean }) {
   const isEnding = useDispatchStore((s) => s.pendingEnds.some((e) => e.run_id === run.run_id));
   const { canAct, isRunOperable, endRunLocally } = useDispatchStore.getState();
   const [isOutdated, report] = useOutdatedNotice();
-  const { alive, session_id: sessionId, project_path: path, account } = run.dispatcher;
-  const title = t("run.name", { id: run.run_id.slice(0, 4) });
+  const { alive, session_id: sessionId, project_path: path, account, title: name } = run.dispatcher;
   if (isEnded && !alive) return null;
 
   // 結束了就不能再掛回去用，只能把還在跑的程式關掉
@@ -52,11 +55,11 @@ function DispatcherRow({ run, isEnded }: { run: RunView; isEnded: boolean }) {
     <button type="button" className="dispatch-btn" onClick={() => goTo(sessionId)}>{t("work.goto")}</button>
   ) : alive && (
     <button type="button" className="dispatch-btn" disabled={!isRunOperable(run.run_id)}
-      onClick={() => report(Number(attachDispatcher(run.run_id, title)))}>{t("work.attach")}</button>
+      onClick={() => report(Number(attachDispatcher(run.run_id)))}>{t("work.attach")}</button>
   );
   const note = isEnded ? (isEnding ? "closing" : "lingering") : !alive ? "exited" : isMounted ? null : "unattached";
   return (
-    <Row title={title} path={path} account={account} isOutdated={isOutdated}
+    <Row title={dispatcherNameText(t, run.run_id, name, "stack")} heading={<DispatcherName runId={run.run_id} name={name} layout="stack" />} path={path} account={account} isOutdated={isOutdated}
       notes={note === null ? [] : [t(`work.${note}`)]} actions={actions} />
   );
 }

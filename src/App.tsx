@@ -13,6 +13,7 @@ import { useDispatchPoller } from "./lib/dispatchPoll";
 import { useCoverFlags } from "./lib/useCoverFlags";
 import { dispatcherRunId, isDispatcherGone, needsCloseConfirm } from "./lib/liveTab";
 import { displayTabTitle } from "./lib/tabTitle";
+import { DispatcherName } from "./components/DispatcherName";
 import { Sidebar } from "./components/Sidebar";
 import { Workspace } from "./components/Workspace";
 import { Settings } from "./components/Settings";
@@ -32,16 +33,17 @@ const resetDispatch = () => useDispatchStore.getState().resetForSidecar();
 // 總調度分頁用 dispatch 語系的同名 key：關掉它是結束一輪，不只是關一個 session。
 function CloseConfirm({
   title,
-  isDispatcher,
+  runId,
   onConfirm,
   onCancel,
 }: {
   title: string;
-  isDispatcher: boolean;
+  /** 總調度分頁屬於哪一輪；其他分頁是 null。 */
+  runId: string | null;
   onConfirm: () => void;
   onCancel: () => void;
 }) {
-  const { t } = useTranslation(isDispatcher ? "dispatch" : "app");
+  const { t } = useTranslation(runId === null ? "app" : "dispatch");
   const confirmRef = useRef<HTMLButtonElement>(null);
   // 一次性 autofocus（deps=[]）：與 Escape listener 分開，避免父層 re-render 重觸發、把焦點從「取消」拉回危險鈕（Codex Area 6）
   useEffect(() => {
@@ -73,6 +75,7 @@ function CloseConfirm({
           <span className="confirm-ico"><AlertTriangle size={18} /></span>
           <div className="confirm-content">
             <div className="confirm-title" id="close-confirm-title">{t("close_confirm.title")}</div>
+            {runId !== null && <div className="confirm-name"><DispatcherName runId={runId} name={title} layout="stack" /></div>}
             <p className="confirm-desc" id="close-confirm-desc">
               {/* title 是使用者可控的分頁名稱，不能走 {{title}} 插值：<Trans> 會把插值後的整句當標籤解析
                   （名稱裡的 <code> 被吃成格式），解析完還會對文字節點再插值一次（`{{title}}` 被展開、
@@ -177,7 +180,7 @@ function App() {
   const permissionError = useAppStore((s) => s.permissionError);
 
   // 拖曳殘影用：記錄拖曳中的標的（tab 顯示用 title）。distance:5 隔離點擊/右鍵/xterm（design §4.2）。
-  const [dragLabel, setDragLabel] = useState<string | null>(null);
+  const [dragged, setDragged] = useState<{ title: string; runId: string | null } | null>(null);
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 5 } }));
 
   const onDragStart = (e: DragStartEvent) => {
@@ -185,14 +188,14 @@ function App() {
     if (d?.type === "tab") {
       const tabs = useAppStore.getState().tabs;
       const t = tabs.find((x) => x.id === e.active.id);
-      setDragLabel(t ? displayTabTitle(tabs, t) : null);
+      setDragged(t ? { title: displayTabTitle(tabs, t), runId: dispatcherRunId(t) } : null);
     } else if (d?.type === "path") {
-      setDragLabel(typeof d.label === "string" ? d.label : null);
+      setDragged(typeof d.label === "string" ? { title: d.label, runId: null } : null);
     }
   };
 
   const onDragEnd = (e: DragEndEvent) => {
-    setDragLabel(null);
+    setDragged(null);
     const { active, over } = e;
     if (!over) return;
     const type = active.data.current?.type;
@@ -395,7 +398,11 @@ function App() {
         <Sidebar onOpenPicker={() => setShowPicker(true)} onOpenSettings={() => setShowSettings(true)}
                  onSetVaultWorkspace={setVaultWorkspaceTarget} />
         <Workspace />
-        <DragOverlay>{dragLabel ? <div className="drag-overlay-chip">{dragLabel}</div> : null}</DragOverlay>
+        <DragOverlay>
+          {dragged === null ? null : dragged.runId !== null ? (
+            <div className="drag-overlay-chip is-dispatcher"><DispatcherName runId={dragged.runId} name={dragged.title} layout="line" /></div>
+          ) : dragged.title && <div className="drag-overlay-chip">{dragged.title}</div>}
+        </DragOverlay>
       </DndContext>
       {showSettings && (
         <Settings
@@ -411,7 +418,7 @@ function App() {
       {closeConfirmOpen && (
         <CloseConfirm
           title={pendingTitle}
-          isDispatcher={pendingRunId !== null}
+          runId={pendingRunId}
           onConfirm={() => {
             const id = pendingCloseTabId;
             setPendingCloseTab(null);

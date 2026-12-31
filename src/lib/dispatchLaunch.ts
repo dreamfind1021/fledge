@@ -2,7 +2,6 @@
 //
 // 狀態放在調度的 store，輪詢才知道還有事要問；這裡掛在 App，跟面板開不開無關。
 import { useEffect } from "react";
-import { useTranslation } from "react-i18next";
 import i18n from "../i18n";
 import { useAppStore } from "../store/useAppStore";
 import {
@@ -499,12 +498,12 @@ function judge({ sessionId, runId, role, link }: Arrival) {
     && run.active && !store.localEnded.includes(runId);
   const from = role === "worker" ? worker : isDispatcherAlive ? run.dispatcher : undefined;
   if (from === undefined) return "never";
-  return store.canAct() ? { projectPath: from.project_path, account: from.account, title: worker?.title, ws: worker?.ws ?? null } : "wait";
+  return store.canAct() ? { projectPath: from.project_path, account: from.account, title: from.title, ws: worker?.ws ?? null } : "wait";
 }
 
 /** 讀到新狀態時，決定剛開好的要不要自動掛上。只有這一次機會：之後一律由使用者按。
  *  `noteBefore` 是這份狀態進來之前標題列說的：確認框可能在輪到這裡之前就因為同一份狀態作廢了。 */
-function welcomeArrivals(noteBefore: HeadNote | null, dispatcherTitle: (runId: string) => string): void {
+function welcomeArrivals(noteBefore: HeadNote | null): void {
   const { data, sent, arrivals } = useDispatchStore.getState();
   if (data === null || sent === null) return;
   for (const arrival of arrivals) {
@@ -514,8 +513,7 @@ function welcomeArrivals(noteBefore: HeadNote | null, dispatcherTitle: (runId: s
     const answer = judge(arrival);                    // 再問一次：移除也會通知訂閱者，任何一項都可能就在那時變掉
     if (typeof answer === "string") continue;
     useAppStore.getState().attachSession({
-      ...answer, sessionId: arrival.sessionId, title: answer.title || dispatcherTitle(arrival.runId),
-      role: arrival.role, runId: arrival.runId, reattach: false, launchedAt: arrival.launchedAt,
+      ...answer, sessionId: arrival.sessionId, role: arrival.role, runId: arrival.runId, reattach: false, launchedAt: arrival.launchedAt,
       activate: false,        // 畫面留在原處，不搶焦點：手還按著的鍵、連按的下一下，都不會落進剛開好的程式
     });
     // 草稿那張卡片開成就收掉了，沒有別的地方說。同一份狀態也讓開著的確認框作廢的話，那一句先說：
@@ -532,11 +530,10 @@ export const isArriving = (sessionId: string) =>
 
 /** 掛在 App：面板沒開也要問到結果、把開好的分頁掛上、確認要關的關掉了沒。 */
 export function useDispatchLaunches(): void {
-  const { t } = useTranslation("dispatch");
   useEffect(() => {
     const read = (noteBefore: HeadNote | null) => {
       settleClosings();
-      welcomeArrivals(noteBefore, (runId) => t("run.name", { id: runId.slice(0, 4) }));
+      welcomeArrivals(noteBefore);
     };
     const offs = [
       onPoll(settleUnknown),
@@ -547,5 +544,5 @@ export function useDispatchLaunches(): void {
       }),
     ];
     return () => offs.forEach((off) => off());
-  }, [t]);
+  }, []);
 }

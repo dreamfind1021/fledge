@@ -110,7 +110,15 @@ describe("切過去與掛上", () => {
     for (const name of [DISPATCHER, "工作 1", "工作 2"]) await click(button(en.work.attach, row(name)));
     expect(app().tabs.map((t) => [t.sessionId, t.dispatch?.role, t.dispatch?.reattached])).toEqual([
       ["d1", "dispatcher", true], ["s1", "worker", true], ["s2", "worker", true]]);
-    expect(app().tabs[0].title).toBe(DISPATCHER);
+    expect(app().tabs[0]).toMatchObject({ title: "", dispatch: { role: "dispatcher", runId: "r1" } });
+  });
+
+  it("有名字的總調度按「掛上」：分頁存的是名字本身", async () => {
+    const named = state();
+    named.runs[0].dispatcher.title = "地端AI {{id}}";
+    await open(named);
+    await click(button(en.work.attach, row(`${DISPATCHER} 地端AI {{id}}`)));
+    expect(app().tabs.map((t) => [t.sessionId, t.title])).toEqual([["d1", "地端AI {{id}}"]]);
   });
 
   it("內容太舊：畫面沒有重畫時直接按，不掛上、說等更新", async () => {

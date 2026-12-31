@@ -1136,7 +1136,7 @@ describe("新的總調度", () => {
     await openDraft();
     expect(launched).toEqual([]);
     expect(text()).toContain("/Users/me/.claude-work");
-    expect(text()).toContain(en.card.no_brief);
+    expect(text()).toContain(en.card.no_brief_manual);
     answers = () => ({ role: "dispatcher", run_id: "new2", session_id: "d2", ws: null });
     await consent(start());
     expect(launched[0][0]).toMatchObject({ kind: "manual", run_id: "new2", id: "m1", fingerprint: "f-m1" });
@@ -1373,8 +1373,12 @@ describe("文案", () => {
 
   it("每個代碼中英都有自己的一句話，沒有多的", () => {
     for (const catalog of [en.code, zh.code] as Record<string, string>[]) {
-      expect(Object.keys(catalog).sort()).toEqual([...BLOCKED, ...RESULTS].sort());
-      expect(new Set(Object.values(catalog)).size).toBe(BLOCKED.length + RESULTS.length);
+      // `_manual`＝同一個代碼在「新的總調度」那張卡片上的說法
+      const own = Object.keys(catalog).filter((key) => !key.endsWith("_manual"));
+      const manual = Object.keys(catalog).filter((key) => key.endsWith("_manual"));
+      expect(own.sort()).toEqual([...BLOCKED, ...RESULTS].sort());
+      expect(manual.sort()).toEqual(["brief_has_control_manual", "brief_too_long_manual"]);
+      expect(new Set(Object.values(catalog)).size).toBe(own.length + manual.length);
     }
   });
 

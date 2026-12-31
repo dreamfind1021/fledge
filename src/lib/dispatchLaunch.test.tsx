@@ -406,14 +406,15 @@ describe("第一次掛上分頁", () => {
     expect(store().arrivals).toEqual([]);
   });
 
-  it("總調度：有自己的名稱；一樣不搶焦點，由面板說開好了", async () => {
+  it.each(["", "地端AI"])("總調度：分頁存的是名字本身（「%s」）；一樣不搶焦點，由面板說開好了", async (name) => {
     app.setState({ activeTabId: "here" });
     onLaunch = (body) => reply(200, { boot_id: "b1", results: [
       result(body.items[0].attempt_id, { role: "dispatcher", run_id: "r2abcd", ws: null, session_id: "d-r2abcd", title: "" })] });
-    onState = () => reply(200, state({ runs: [run("r2abcd")] }));
+    const opened = run("r2abcd");
+    onState = () => reply(200, state({ runs: [{ ...opened, dispatcher: { ...opened.dispatcher, title: name } }] }));
     await agree(item({ kind: "manual", run_id: "r2abcd", id: "m1" }));
     await wait();
-    expect(tabs()).toMatchObject([{ sessionId: "d-r2abcd", title: "Dispatcher r2ab", dispatch: { role: "dispatcher", ws: null } }]);
+    expect(tabs()).toMatchObject([{ sessionId: "d-r2abcd", title: name, dispatch: { role: "dispatcher", runId: "r2abcd", ws: null } }]);
     expect(app.getState().activeTabId).toBe("here");
     expect(store().headNote?.text).toBe("opened");
   });

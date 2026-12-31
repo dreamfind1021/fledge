@@ -5,6 +5,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import i18n from "./i18n";
 import type { DispatchState } from "./lib/dispatchApi";
 import { askLaunch } from "./lib/dispatchLaunch";
+import { NAMES, nameParts } from "./testing/dispatcherNames";
 import { fakeLaunchLayout } from "./testing/fakeLayout";
 import en from "./locales/en/dispatch.json";
 import { useAppStore } from "./store/useAppStore";
@@ -90,4 +91,22 @@ it.each<[string, () => void, () => void]>([
   await act(async () => { document.querySelector<HTMLElement>(".launch-go")!.click(); });
   expect(launched).toEqual([["第一張"]]);
   expect(screen.queryByRole("alertdialog")).toBeNull();
+});
+
+it.each([...NAMES, ["沒有名字", ""] as const])("拖著總調度的分頁：標籤和分頁列相同，不是空的（%s）", async (_what, name) => {
+  render(<App />);
+  await wait(3000);
+  await act(async () => { useAppStore.getState().attachSession({ sessionId: "d1", projectPath: "/p/hub", account: "work", title: name, role: "dispatcher", runId: "1234abcd", ws: null, reattach: false, activate: true }); });
+  const tab = document.querySelector(".tabbar-tab")!;
+  const pointer = (type: string, clientX: number) => Object.assign(new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, clientX }), { isPrimary: true, pointerId: 1 });
+  await act(async () => { tab.dispatchEvent(pointer("pointerdown", 0)); });
+  await act(async () => { document.dispatchEvent(pointer("pointermove", 30)); });
+  await wait(50);
+  expect(document.querySelectorAll(".drag-overlay-chip.is-dispatcher")).toHaveLength(1);
+  const chip = document.querySelector(".drag-overlay-chip")!;
+  expect(nameParts(chip)).toEqual(name === "" ? ["Dispatcher 1234"] : ["Dispatcher: ", name]);
+  expect(nameParts(chip)).toEqual(nameParts(tab.querySelector(".tabbar-tab-title")!));
+  await act(async () => { document.dispatchEvent(pointer("pointerup", 30)); });
+  await wait(500);
+  expect(document.querySelector(".drag-overlay-chip")).toBeNull();
 });

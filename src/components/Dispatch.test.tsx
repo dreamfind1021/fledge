@@ -12,6 +12,7 @@ import i18n from "../i18n";
 import en from "../locales/en/dispatch.json";
 import zh from "../locales/zh-TW/dispatch.json";
 import type { DispatchState, LaunchItem, RunView } from "../lib/dispatchApi";
+import { nameParts } from "../testing/dispatcherNames";
 import { useAppStore } from "../store/useAppStore";
 import { useDispatchStore } from "../store/useDispatchStore";
 import { Dispatch, dispatchPendingTotal } from "./Dispatch";
@@ -323,6 +324,15 @@ describe("調度面板外殼", () => {
     expect(text()).not.toContain(en.config_unreadable);
     show(state({ config_readable: false }));
     expect(text()).toContain(en.config_unreadable);
+  });
+
+  it("每一輪的按鈕：代號一行、名字一行；沒有名字的只有代號", () => {
+    render(panel());
+    const named = run("1234abcd");
+    named.dispatcher.title = "עברית";
+    show(state({ runs: [named, run("abcd2222")] }));
+    expect(runButtons().map((b) => nameParts(b.querySelector(".dispatch-name")!)))
+      .toEqual([[fill(en.run.name, { id: "1234" }), "עברית"], [fill(en.run.name, { id: "abcd" })]]);
   });
 
   it("兩個 run 的內容不混在一起", () => {

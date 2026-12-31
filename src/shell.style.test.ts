@@ -34,6 +34,17 @@ describe("外殼：側欄浮起、主區與分頁列（spec §2.2、S1–S4、S7
   const workspace = baseOf("/src/components/Workspace.css");
   const tabbar = baseOf("/src/components/TabBar.css");
 
+  it("只有總調度的分頁放寬到 310px；開頭、帳號標籤、關閉鈕不縮，斷線的點不多占寬度", () => {
+    const own = ".tabbar-tab.is-dispatcher";
+    expect([decl(tabbar, ".tabbar-tab", "max-width"), decl(tabbar, own, "max-width")]).toEqual(["200px", "310px"]);
+    expect(decl(tabbar, `${own} .tabbar-tab-title`, "overflow")).toBe("visible");
+    expect(decl(tabbar, `${own} .tabbar-chip`, "max-width")).toBe("72px");
+    expect(decl(tabbar, `${own} .tabbar-chip`, "flex")).toBe("none");
+    expect(decl(tabbar, `${own} .tabbar-close`, "flex-shrink")).toBe("0");
+    expect(decl(tabbar, `${own} .tab-dot.is-offline`, "margin")).toBe("-1px");
+    expect(decl(app, ".drag-overlay-chip.is-dispatcher", "max-width")).toBe("310px");
+  });
+
   it("視窗與主區的底色是終端機的顏色，主區左邊 5px 縫", () => {
     expect(decl(app, ".app-root", "background")).toBe("var(--term-bg)");
     expect(decl(workspace, ".ws-main", "background")).toBe("var(--term-bg)");
