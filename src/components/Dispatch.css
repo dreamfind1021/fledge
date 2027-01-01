@@ -74,6 +74,10 @@
 /* 自己占一行：放在同一行的話，看不見也占寬度，會把「看過了」擠到下一行左邊 */
 .dispatch-renewed .dispatch-moved { flex: 0 0 100%; order: 1; }
 
+/* 哪一張沒有開工：第一行是標題與請求編號，第二行是那句話 */
+.dispatch-refused p > span { display: block; }
+.dispatch-refused-id { margin-left: 8px; font-family: var(--font-mono); font-size: 11.5px; }
+
 /* 只有這一格會捲：再長的內容，同意按鈕也不會被推走 */
 .dispatch-brief { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .dispatch-brief-head, .dispatch-brief-more { margin: 0; font-size: 11.5px; }

@@ -223,6 +223,15 @@ def test_fingerprint_changes_with_every_field():
     assert compose.fingerprint(**{**base, "snapshot": _snapshot()}) == prints[0]
 
 
+def test_only_the_inbox_fingerprint_covers_the_reminder():
+    def prints(kind):
+        return {compose.fingerprint(kind, "r-9f", "p1", "標題", _snapshot(), **given)
+                for given in ({}, {"maybe_processed": False}, {"maybe_processed": True})}
+
+    assert len(prints("inbox")) == 2            # 沒給＝沒有提醒
+    assert len(prints("proposal")) == len(prints("manual")) == 1
+
+
 def test_content_digest_ignores_settings_and_language():
     request = schema.Request("p1", "/work/demo", "標題", "內容", None)
     digest = compose.content_digest(request)

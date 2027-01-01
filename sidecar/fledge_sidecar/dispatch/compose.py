@@ -172,7 +172,10 @@ def content_digest(req: Request) -> str:
 
 
 def fingerprint(kind: str, run_id: str, request_id: str, title: str,
-                snapshot: LaunchSnapshot | None) -> str:
-    """卡片的指紋：使用者同意的版本要跟實際處理的版本相同。"""
+                snapshot: LaunchSnapshot | None, *, maybe_processed: bool = False) -> str:
+    """卡片的指紋：使用者同意的版本要跟實際處理的版本相同。
+
+    「可能已經處理過」的提醒只有收件匣有，所以只有它的指紋放進去。"""
+    reminder = {"maybe_processed": maybe_processed} if kind == "inbox" else {}
     return _sha256({"kind": kind, "run_id": run_id, "id": request_id, "title": title,
-                    "snapshot": None if snapshot is None else asdict(snapshot)})
+                    "snapshot": None if snapshot is None else asdict(snapshot), **reminder})
