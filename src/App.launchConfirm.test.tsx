@@ -191,3 +191,163 @@ it("框上的字用目前的語言", async () => {
   expect(box()!.textContent).toContain(en.confirm.go);
   expect(box()!.textContent).toContain(en.card.request_id);
 });
+
+// 票 90：按鈕沒有移動，是蓋在上面的東西自己出現或消失。都用假時鐘，差 1 毫秒也分得出來
+describe("浮在面板上的東西自己出現、消失：會改寫紀錄的操作停 1 秒", () => {
+  const isPaused = () => useDispatchStore.getState().isMoving;
+  const permission = (permissionError: boolean) => act(async () => { useAppStore.setState({ permissionError }); });
+  const box1 = () => $(".dispatch-pick input") as HTMLInputElement;
+  const toast = () => $(".app-toast");
+  /** 剛好停 1000 毫秒：999 還停著，勾了也不算；1000 就恢復。 */
+  const pausedForOneSecond = async () => {
+    expect([isPaused(), box1().disabled]).toEqual([true, true]);
+    await wait(999);
+    expect([isPaused(), box1().disabled]).toEqual([true, true]);
+    await act(async () => { box1().click(); });
+    expect(box1().checked).toBe(false);
+    await wait(1);
+    expect([isPaused(), box1().disabled]).toEqual([false, false]);
+  };
+
+  it("小提示：出現停一次，1.5 秒後自己消失再停一次", async () => {
+    press("r");
+    expect(toast()).not.toBeNull();
+    await pausedForOneSecond();
+    await wait(499);
+    expect([toast() !== null, isPaused()]).toEqual([true, false]);
+    await wait(1);
+    expect(toast()).toBeNull();
+    await pausedForOneSecond();
+  });
+
+  it("連按兩次 Cmd+R：照小提示真的消失的那一刻起算，晚到的計時不會再停一次、也不會提早恢復", async () => {
+    press("r");
+    await wait(1200);
+    press("r");
+    await wait(300);
+    expect(toast()).toBeNull();
+    await pausedForOneSecond();
+    await wait(300);
+    expect(isPaused()).toBe(false);
+  });
+
+  it.each<[string, Partial<ReturnType<typeof useAppStore.getState>>, Partial<ReturnType<typeof useAppStore.getState>>]>([
+    ["沒有權限", { permissionError: true }, { permissionError: false }],
+    ["找不到 Claude", { claudeFound: false }, { claudeFound: true }],
+  ])("橫幅「%s」：沒有小提示，自己出現、消失各停 1 秒", async (_name, on, off) => {
+    for (const next of [on, off]) {
+      await act(async () => { useAppStore.setState(next); });
+      expect(toast()).toBeNull();
+      await pausedForOneSecond();
+    }
+  });
+
+  it("橫幅「背景服務斷線」：出現、恢復之後收掉，各停 1 秒", async () => {
+    for (const backendStatus of ["down", "up"] as const) {      // 斷線時勾選框另外有別的原因停用，所以只看這個旗標
+      await act(async () => { useAppStore.setState({ backendStatus }); });
+      expect([$(".app-banner--error") !== null, isPaused()]).toEqual([backendStatus === "down", true]);
+      await wait(999);
+      expect(isPaused()).toBe(true);
+      await wait(1);
+      expect(isPaused()).toBe(false);
+    }
+  });
+
+  it("底部橫幅一條變兩條、兩條變一條，各停 1 秒", async () => {
+    cleanup();
+    useAppStore.setState({ bootstrap: vi.fn(async () => { useAppStore.setState({ startup: "ready" }); return { firstRun: false, projectsError: "壞了" } as never; }) });
+    render(<App />);
+    await wait(6000);                                      // 啟動畫面收掉、面板剛出現的那 1 秒都過了
+    const bars = () => document.querySelectorAll(".app-banner--warning-bottom").length;
+    expect([bars(), isPaused()]).toEqual([1, false]);
+    await permission(true);
+    expect(bars()).toBe(2);
+    await pausedForOneSecond();
+    await permission(false);
+    expect(bars()).toBe(1);
+    await pausedForOneSecond();
+  });
+
+  it("停到一半又有一個消失：從最後一次重新算", async () => {
+    await permission(true);
+    await wait(1100);
+    press("r");
+    await wait(1400);
+    await permission(false);
+    await wait(100);
+    expect([toast(), isPaused()]).toEqual([null, true]);
+    await pausedForOneSecond();
+  });
+
+  it("四種會改寫紀錄的都擋得住，恢復之後都正常：勾選、看過了、沒看過新版的較早請求、清空第一句話", async () => {
+    const renewed = { ...proposal("乙"), fingerprint: "乙2" };
+    const old = { ...proposal("舊"), kind: "inbox", run_id: "new", maybe_processed: true, fingerprint: "舊1" };
+    let shown: object = state;
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => new Response(JSON.stringify(url.includes("/api/dispatch/state") ? shown : { claude_found: true }))));
+    const showing = async (proposals: object[], inbox: object[]) => {
+      shown = { ...state, inbox: folder(inbox), runs: [{ ...state.runs[0], proposals: folder(proposals) }] };
+      await wait(2000);
+    };
+    await showing([proposal("甲"), proposal("乙")], [old]);
+    await click(".dispatch-earlier");
+    await showing([proposal("甲"), renewed], [{ ...old, fingerprint: "舊2" }]);
+    await act(async () => {
+      useAppStore.setState((s) => ({ config: { ...s.config!, dispatcher_project: "" } }));
+      useDispatchStore.setState((s) => ({ manual: { ...s.manual, text: { name: "", brief: "用過的" }, launchedBrief: "用過的" } }));
+    });
+    await permission(true);
+    await wait(1100);
+    const seen = () => useDispatchStore.getState().seen;
+    const buttons = () => ["pick:", "seen:", "ask:", "clear-first"].map((name) => $(`[data-guard^="${name}"]`) as HTMLButtonElement);
+    const before = [...buttons()];
+    expect(before.map((b) => b.disabled)).toEqual([false, false, false, false]);
+    const was = JSON.stringify(seen());
+    await permission(false);
+    expect(buttons().map((b) => b.disabled)).toEqual([true, true, true, true]);
+    for (const b of buttons()) await act(async () => { b.click(); });
+    expect([box1().checked, JSON.stringify(seen()) === was, box(), useDispatchStore.getState().manual.text.brief]).toEqual([false, true, null, "用過的"]);
+    await wait(1000);
+    const [pick, read, , clear] = buttons();
+    await act(async () => { pick.click(); });
+    expect(box1().checked).toBe(true);
+    await wait(1000);
+    await act(async () => { read.click(); });
+    expect(seen()["b1:proposal:r1:乙"]).toBe("乙2");
+    await wait(1000);
+    await act(async () => { clear.click(); });
+    expect(useDispatchStore.getState().manual.text.brief).toBe("");
+    await wait(1000);
+    await act(async () => { buttons()[2].click(); });
+    expect([box() !== null, seen()["b1:inbox::舊"]]).toEqual([true, "舊2"]);
+  });
+
+  it("確認框開著時小提示消失：框不關，照樣確認得了", async () => {
+    press("r");
+    await ask();
+    await wait(2000);
+    expect([toast(), box() !== null]).toEqual([null, true]);
+    await click(".launch-go");
+    expect(launched).toEqual([["甲"]]);
+  });
+
+  it("移除的同一次更新裡就停用：先通知、再移除、接著停用，這一段同步工作一結束就看得到已經停著", async () => {
+    press("r");
+    await wait(1490);
+    const order: string[] = [];
+    const remove = Node.prototype.removeChild;
+    vi.spyOn(Node.prototype, "removeChild").mockImplementation(function <T extends Node>(this: Node, child: T): T {
+      if ((child as Node) === toast()) {
+        order.push("移除");
+        queueMicrotask(() => order.push(isPaused() ? "看：停著" : "看：還沒停"));      // 排在任何「晚一點才停」的前面
+      }
+      return remove.call(this, child) as T;
+    });
+    const offs = [
+      useAppStore.subscribe(() => order.push("通知")),
+      useDispatchStore.subscribe((s, before) => { if (s.isMoving && !before.isMoving) order.push("停用"); }),
+    ];
+    await wait(10);
+    offs.forEach((off) => off());
+    expect(order).toEqual(["通知", "移除", "停用", "看：停著"]);
+  });
+});

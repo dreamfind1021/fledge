@@ -819,7 +819,7 @@ describe("按鈕的位置變了", () => {
     const events: (() => Promise<unknown>)[] = [
       () => show(showing([two[1], two[0]])),                                                  // 內容變動
       () => click(document.body),                                                             // 面板外按一下
-      () => act(async () => { useAppStore.setState((s) => ({ menuChanges: s.menuChanges + 1 })); }),      // 選單開或關
+      () => act(async () => { useAppStore.setState((s) => ({ floatChanges: s.floatChanges + 1 })); }),      // 選單開或關
       () => act(async () => { fireEvent.scroll(scroller()); fireEvent(window, new Event("resize")); }),
     ];
     for (const event of events) {
