@@ -196,6 +196,11 @@
   text-align: justify;
 }
 
+/* 關的是哪一個總調度：全文，會換行 */
+.confirm-name {
+  margin-bottom: 7px;
+}
+
 .confirm-desc code {
   font-family: var(--font-mono);
   font-size: 12px;
@@ -285,4 +290,10 @@
   box-shadow: var(--shadow-sm);   /* 原本寫死很重的黑影，淺色主題下太重（票 07）；午夜藍因此多一層弱柔光 */
   pointer-events: none;
   white-space: nowrap;
+}
+/* 總調度的分頁最寬 310px，拖著的時候也一樣 */
+.drag-overlay-chip.is-dispatcher {
+  box-sizing: border-box;
+  width: fit-content;
+  max-width: 310px;
 }

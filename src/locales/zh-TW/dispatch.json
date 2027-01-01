@@ -4,7 +4,7 @@
   },
   "close_confirm": {
     "title": "關閉總調度？",
-    "desc": "關閉「<name/>」會停止總調度正在做的事，並結束這一輪，不能再開新工作。已經開出去的工作分頁不受影響。確定要關閉嗎？",
+    "desc": "關閉後會停止總調度正在做的事，並結束這一輪，不能再開新工作。已經開出去的工作分頁不受影響。確定要關閉嗎？",
     "cancel": "取消",
     "confirm": "關閉總調度"
   },
@@ -42,6 +42,7 @@
   },
   "run": {
     "name": "總調度 {{id}}",
+    "prefix": "總調度：",
     "working": "進行中 {{n}}/{{max}}",
     "pending": "待同意 {{n}}",
     "ended": "已結束",
@@ -59,10 +60,14 @@
     "config_dir": "設定目錄",
     "ws": "工作編號",
     "brief": "交接內容：{{chars}} 字、{{lines}} 行",
+    "brief_manual": "第一句話：{{chars}} 字、{{lines}} 行",
     "brief_label": "交接內容",
+    "brief_label_manual": "第一句話",
     "more_below": "下面還有，往下捲看完",
     "no_brief": "沒有交接內容，開好後直接在分頁裡交代。",
+    "no_brief_manual": "沒有第一句話，開好後直接在分頁裡交代。",
     "preamble": "Fledge 加在前面的說明（會一起送出）",
+    "preamble_manual": "Fledge 加在前面的說明（會一起送出）",
     "trust": "專案還沒在 Claude Code 信任過的話，新分頁會先問要不要信任。",
     "waited_now": "剛剛",
     "waited_minutes": "{{n}} 分鐘前",
@@ -108,7 +113,21 @@
     "confirm": "開始",
     "failed": "現在拿不到內容，等狀態更新後再試一次。",
     "busy": "正在忙，請再試一次。",
-    "dismiss": "知道了"
+    "dismiss": "知道了",
+    "name": "任務名稱（可不填）",
+    "first": "第一句話（可不填）",
+    "update": "更新內容",
+    "edited": "第一句話改過了。按「更新內容」，看過新的全文再開始。下面是更新前的內容。",
+    "used": "這段第一句話，上次從這裡開總調度時用過了。",
+    "clear_first": "清空第一句話",
+    "kept": "保留的內容",
+    "too_big": "第一句話太長了，請縮短後再按「更新內容」。",
+    "name_too_long": "名字最多 {{max}} 個字。",
+    "name_multiline": "名字不能換行。",
+    "name_control": "名字裡有看不見的字，請刪掉再試。",
+    "name_special": "名字裡不能有 @ 或反引號，開頭不能是 /、! 或 #。",
+    "name_unknown": "現在沒辦法檢查名字，等狀態更新後會再試。",
+    "name_too_big": "名字太長了，請縮短。"
   },
   "code": {
     "unreadable": "這個檔案讀不出來。",
@@ -118,7 +137,9 @@
     "title_invalid": "標題不能用：可能是空白、太長、有換行、含看不見的字，或含指令符號。",
     "brief_empty": "沒有交接內容。",
     "brief_too_long": "交接內容太長，最多 8,000 字。",
+    "brief_too_long_manual": "第一句話太長，最多 8,000 字。",
     "brief_has_control": "交接內容含看不見的字。",
+    "brief_has_control_manual": "第一句話含看不見的字。",
     "project_unknown": "這個專案不在側欄裡。",
     "project_missing": "找不到這個專案的資料夾。",
     "project_is_dispatcher": "這是總調度自己的專案，不能拿來開工作。",
@@ -154,14 +175,18 @@
     "closing": "關閉中…",
     "checking": "還不知道有沒有關掉，正在確認…",
     "unsure": "不確定有沒有關掉，可以再試。",
-    "failed": "沒有關掉，程式還在執行，可以再試。"
+    "failed": "沒有關掉，程式還在執行，可以再試。",
+    "attn_waiting": "在等你回答，切過去看看。",
+    "attn_not_listed": "還查不到這個分頁的狀態，可能正在等你確認資料夾信任。切過去看看。",
+    "attn_unknown": "看不出是不是在等你，切過去看看。"
   },
   "confirm": {
     "label": "確認開工",
     "title": "要開工嗎？",
     "title_many": "要開這 {{n}} 件嗎？",
     "go": "確認開工",
-    "renewed": "內容剛更新過，請先看過卡片上的新內容。"
+    "renewed": "內容剛更新過，請先看過卡片上的新內容。",
+    "name": "任務名稱"
   },
   "setting": {
     "title": "總調度專案",

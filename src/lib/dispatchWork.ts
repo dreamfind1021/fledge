@@ -90,11 +90,11 @@ export function attachWorker(sessionId: string): boolean {
   return true;
 }
 
-export function attachDispatcher(runId: string, title: string): boolean {
+export function attachDispatcher(runId: string): boolean {
   const { data, isRunOperable } = useDispatchStore.getState();
   const run = data?.runs.find((r) => r.run_id === runId);
   if (!isRunOperable(runId) || !run?.dispatcher.alive) return false;
-  attach(run.dispatcher, { title, role: "dispatcher", runId, ws: null });
+  attach(run.dispatcher, { title: run.dispatcher.title, role: "dispatcher", runId, ws: null });
   return true;
 }
 

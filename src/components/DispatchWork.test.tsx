@@ -17,11 +17,12 @@ import en from "../locales/en/dispatch.json";
 import { useAppStore, type Tab } from "../store/useAppStore";
 import { useDispatchStore } from "../store/useDispatchStore";
 import { Dispatch } from "./Dispatch";
+import { attentionOf } from "./DispatchWork";
 
 const worker = (n = 1) => ({ ws: `w${n}`, session_id: `s${n}`, title: `工作 ${n}`, project_path: `/p/app${n}`, account: "work" });
 const run = (over: Partial<RunView> = {}): RunView => ({
   run_id: "r1", active: true, ended_reason: null,
-  dispatcher: { session_id: "d1", alive: true, project_path: "/p/hub", account: "work" },
+  dispatcher: { session_id: "d1", alive: true, title: "", project_path: "/p/hub", account: "work" },
   proposals: { status: "ok", truncated: false, skipped: 0, items: [] }, workers: [worker()], ...over,
 });
 const state = (over: Partial<RunView> = {}, top: Partial<DispatchState> = {}): DispatchState => ({
@@ -110,7 +111,15 @@ describe("切過去與掛上", () => {
     for (const name of [DISPATCHER, "工作 1", "工作 2"]) await click(button(en.work.attach, row(name)));
     expect(app().tabs.map((t) => [t.sessionId, t.dispatch?.role, t.dispatch?.reattached])).toEqual([
       ["d1", "dispatcher", true], ["s1", "worker", true], ["s2", "worker", true]]);
-    expect(app().tabs[0].title).toBe(DISPATCHER);
+    expect(app().tabs[0]).toMatchObject({ title: "", dispatch: { role: "dispatcher", runId: "r1" } });
+  });
+
+  it("有名字的總調度按「掛上」：分頁存的是名字本身", async () => {
+    const named = state();
+    named.runs[0].dispatcher.title = "地端AI {{id}}";
+    await open(named);
+    await click(button(en.work.attach, row(`${DISPATCHER} 地端AI {{id}}`)));
+    expect(app().tabs.map((t) => [t.sessionId, t.title])).toEqual([["d1", "地端AI {{id}}"]]);
   });
 
   it("內容太舊：畫面沒有重畫時直接按，不掛上、說等更新", async () => {
@@ -405,5 +414,106 @@ describe("已經結束的一輪", () => {
   it("沒有工作時照樣說一聲", async () => {
     await open(state({ workers: [] }));
     expect(screen.getByTestId("dispatch-panel").textContent).toContain(en.working.empty);
+  });
+});
+
+describe("分頁停著等你", () => {
+  type Value = "waiting" | "not_listed" | "unknown" | "none";
+  const seen = (value: Value, age_ms: number | null = 0) => ({ attention: { value, age_ms } });
+  const both = (value: Value, age_ms: number | null = 0) => state({
+    dispatcher: { ...run().dispatcher, ...seen(value, age_ms) }, workers: [{ ...worker(), ...seen(value, age_ms) }] });
+  const TEXTS = { waiting: en.work.attn_waiting, not_listed: en.work.attn_not_listed, unknown: en.work.attn_unknown, none: null };
+  /** 兩列各說了哪一句。 */
+  const said = () => [DISPATCHER, "工作 1"].map((name) => {
+    const found = Object.entries(TEXTS).filter(([, text]) => text !== null && row(name).textContent!.includes(text)).map(([value]) => value);
+    return found.join("、") || "none";
+  });
+
+  it.each(["waiting", "not_listed", "unknown", "none"] as const)("%s：總調度與工作都說對應的那一句，不多按鈕", async (value) => {
+    await open(both("none"));
+    const buttons = [names(row(DISPATCHER)), names()];
+    await show(both(value));
+    expect(said()).toEqual([value, value]);
+    expect([names(row(DISPATCHER)), names()]).toEqual(buttons);
+  });
+
+  it("兩列各看各的", async () => {
+    await open(state({ dispatcher: { ...run().dispatcher, ...seen("none") }, workers: [{ ...worker(), ...seen("waiting") }] }));
+    expect(said()).toEqual(["none", "waiting"]);
+  });
+
+  it.each<[string, unknown]>([
+    ["沒給", undefined], ["還沒有結果", { value: "none", age_ms: null }], ["是空的", null], ["不是物件", "waiting"], ["沒看過的值", { value: "sleeping", age_ms: 0 }],
+    ["值不是字", { value: ["waiting"], age_ms: 0 }], ["物件本來就有的名字", { value: "toString", age_ms: 0 }],
+    ["時間是負的", { value: "waiting", age_ms: -1 }], ["時間不是數字", { value: "waiting", age_ms: "0" }], ["時間不是有限的", { value: "waiting", age_ms: Infinity }], ["沒有時間", { value: "waiting" }],
+  ])("%s：說不知道，面板照常", async (_what, attention) => {
+    await open(state({ dispatcher: { ...run().dispatcher, attention } as never, workers: [{ ...worker(), attention } as never] }));
+    expect(said()).toEqual(["unknown", "unknown"]);
+  });
+
+  it.each(["waiting", "none"] as const)("觀測的時間加上讀取的時間超過 10 秒：%s 變成不知道，不必等新的內容", async (value) => {
+    await open(both(value, 7000));
+    onState = () => new Promise(() => {});           // 之後讀不到新的，也還沒算失敗
+    await wait(3000);
+    expect(said()).toEqual([value, value]);          // 剛好 10 秒
+    await wait(1000);
+    expect(said()).toEqual(["unknown", "unknown"]);
+  });
+
+  it("後端說的已經超過 10 秒：一開始就不知道；時鐘往回調也是", async () => {
+    await open(both("waiting", 10_001));
+    expect(said()).toEqual(["unknown", "unknown"]);
+    await show(both("waiting"));
+    expect(said()).toEqual(["waiting", "waiting"]);
+    onState = () => new Promise(() => {});
+    vi.setSystemTime(Date.now() - 60_000);
+    await wait(1000);
+    expect(said()).toEqual(["unknown", "unknown"]);
+  });
+
+  it("連不上、換過連線：立刻不知道，不等 10 秒", async () => {
+    await open(both("waiting"));
+    await act(async () => { useAppStore.setState({ backendStatus: "restarting" }); });
+    expect(said()).toEqual(["unknown", "unknown"]);
+    onState = () => new Promise(() => {});
+    await act(async () => { useAppStore.setState({ backendStatus: "up" }); });
+    expect(attentionOf({ value: "waiting", age_ms: 0 }, { ...useDispatchStore.getState().sent!, link: -1 })).toBe("unknown");
+    expect(attentionOf({ value: "waiting", age_ms: 0 }, null)).toBe("unknown");
+  });
+
+  it("連線狀態一變就不算數，不必等內容清掉", async () => {
+    await open(both("waiting"));
+    cleanup();                                       // 輪詢會跟著重設內容，拿掉它才看得出是哪一個在擋
+    const { sent } = useDispatchStore.getState();
+    const ask = () => attentionOf({ value: "waiting", age_ms: 0 }, sent);
+    expect(ask()).toBe("waiting");
+    useAppStore.setState({ backendStatus: "restarting" });
+    expect(ask()).toBe("unknown");
+  });
+
+  it("連續讀取失敗：和「讀不到最新狀態」同時變成不知道", async () => {
+    await open(both("waiting"));
+    onState = () => reply(503, { boot_id: "b1", error: "busy" });
+    await wait(2000);
+    expect(said()).toEqual(["waiting", "waiting"]);
+    await wait(2000);
+    expect(said()).toEqual(["unknown", "unknown"]);
+  });
+
+  it("正在關、已結束、程式不在了：不再說它在等你", async () => {
+    onDelete = () => new Promise(() => {});
+    await open(both("waiting"));
+    await close();
+    expect(said()).toEqual(["waiting", "none"]);
+    await show({ ...both("waiting"), runs: [{ ...both("waiting").runs[0], ...ended }] });
+    expect(said()[0]).toBe("none");
+    await show({ ...both("waiting"), runs: [{ ...both("waiting").runs[0], dispatcher: { ...run().dispatcher, alive: false, ...seen("waiting") } }] });
+    expect(said()[0]).toBe("none");
+  });
+
+  it("中文介面說中文", async () => {
+    await act(async () => { await i18n.changeLanguage("zh-TW"); });
+    await open(both("not_listed"));
+    expect(document.body.textContent!.split("還查不到這個分頁的狀態，可能正在等你確認資料夾信任。切過去看看。")).toHaveLength(3);
   });
 });

@@ -29,7 +29,7 @@ from fastapi.testclient import TestClient
 from fledge_sidecar import project_scanner, pty_bridge
 from fledge_sidecar.app import create_app
 from fledge_sidecar.app_config import AppConfig
-from fledge_sidecar.dispatch import files, limits, schema, view
+from fledge_sidecar.dispatch import attention, files, limits, schema, view
 from fledge_sidecar.dispatch.compose import content_digest, fingerprint
 from fledge_sidecar.dispatch.registry import Outcome, registry
 from fledge_sidecar.paths import dir_identity
@@ -296,10 +296,12 @@ def test_live_sessions_stay_visible_when_setting_vanishes(rig):
     assert state["enabled"] is True and view.is_enabled() is True
     assert state["total_active"] == 1
     [seen] = state["runs"]
+    for shown in (seen["dispatcher"], *seen["workers"]):      # 值看查詢做完了沒，在 test_dispatch_attention 測
+        assert set(shown.pop("attention")) == {"value", "age_ms"}
     assert seen["workers"] == [{
         "ws": worker.ws, "session_id": worker.session_id, "title": "標題 p1",
         "project_path": rig.path("app-a"), "account": "work"}]
-    assert seen["dispatcher"] == {"session_id": run.session_id, "alive": True,
+    assert seen["dispatcher"] == {"session_id": run.session_id, "alive": True, "title": "",
                                   "project_path": rig.path("hub"), "account": "work"}
     by_id = {i["id"]: i for i in seen["proposals"]["items"]}
     assert by_id["p2"]["blocked"] == "project_unknown" and by_id["p2"]["snapshot"] is None
@@ -2013,7 +2015,8 @@ def test_dispatch_code_never_writes_pty(rig, monkeypatch):
     rig.write("i1")
     rig.state()
     assert rig.redraw(run.session_id).status_code == 200
-    draft = rig.client.get("/api/dispatch/manual-draft", params={"lang": ZH}).json()["item"]
+    draft = rig.client.post("/api/dispatch/manual-draft", json={"lang": ZH, "brief": ""}).json()["item"]
+    assert rig.client.post("/api/dispatch/name-check", json={"name": "x"}).status_code == 200
     monkeypatch.setenv("FLEDGE_TEST_COMMAND", "cat")
     item = {name: draft[name] for name in ("kind", "run_id", "id", "fingerprint")} | {"attempt_id": "a1"}
     body = {"boot_id": registry.boot_id, "lang": ZH, "items": [item]}
@@ -2026,7 +2029,7 @@ def test_dispatch_code_never_writes_pty(rig, monkeypatch):
     # 加了端點就要一起跑過
     assert _dispatch_routes() == {
         ("GET", "/api/dispatch/state"), ("POST", "/api/dispatch/runs/{run_id}/end"),
-        ("GET", "/api/dispatch/manual-draft"), ("POST", "/api/dispatch/launch"),
+        ("POST", "/api/dispatch/manual-draft"), ("POST", "/api/dispatch/name-check"), ("POST", "/api/dispatch/launch"),
         ("POST", "/api/dispatch/attempts/{attempt_id}/settle"),
         ("POST", "/api/dispatch/sessions/{session_id}/redraw")}
 
@@ -2084,6 +2087,7 @@ def _stable(rig: Rig, state: dict) -> dict:
 def test_frontend_samples_are_what_the_sidecar_really_returns(rig, monkeypatch):
     """前端收到形狀不對的回應會當成讀取失敗。它檢查得太嚴時，沒啟用的人會一直重問，
     所以那邊的測試用這裡產生的樣本，不用手寫的。"""
+    monkeypatch.setattr(attention, "watch", lambda _targets: None)     # 有沒有剛好查完，樣本會不一樣
     states = {"empty": _stable(rig, rig.state())}
     rig.save_config(dispatcher_project="")
     states["disabled"] = _stable(rig, rig.state())

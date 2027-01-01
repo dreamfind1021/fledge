@@ -23,7 +23,7 @@ const item = (over: Partial<LaunchItem> = {}): LaunchItem => ({
 });
 const run = (runId: string, over: Partial<RunView> = {}): RunView => ({
   run_id: runId, active: true, ended_reason: null,
-  dispatcher: { session_id: `d-${runId}`, alive: true, project_path: "/p/hub", account: "work" },
+  dispatcher: { session_id: `d-${runId}`, alive: true, title: "", project_path: "/p/hub", account: "work" },
   proposals: { status: "ok", truncated: false, skipped: 0, items: [item({ run_id: runId })] }, workers: [], ...over,
 });
 const worker = (sessionId: string) => ({ ws: "w1", session_id: sessionId, title: "標題 p1", project_path: "/p/app", account: "work" });
@@ -118,6 +118,16 @@ beforeEach(async () => {
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 describe("送出", () => {
+  it("手動的帶確認過的那份第一句話；提案與收件匣沒有這兩欄：帶了會整批被拒絕", async () => {
+    const snapshot = { ...item().snapshot!, ws: null, brief: "看 ＠README.md\n第二行" };
+    expect(await agree(item({ kind: "manual", run_id: "r9", id: "m1", snapshot }))).toBe(1);
+    expect(launches[0].items[0]).toMatchObject({ kind: "manual", name: "", brief: snapshot.brief });
+    for (const other of [item(), item({ kind: "inbox", run_id: "r8", id: "i1" })]) {
+      expect(await agree(other)).toBe(1);
+      expect(Object.keys(launches[launches.length - 1].items[0]).sort()).toEqual(["attempt_id", "fingerprint", "id", "kind", "run_id"]);
+    }
+  });
+
   it("帶使用者看到的那一張：指紋、語言、啟動編號；每筆各有自己的嘗試編號，順序照勾選", async () => {
     const both = [item({ id: "p2", fingerprint: "f2" }), item()];
     expect(await agree(...both)).toBe(2);
@@ -396,14 +406,15 @@ describe("第一次掛上分頁", () => {
     expect(store().arrivals).toEqual([]);
   });
 
-  it("總調度：有自己的名稱；一樣不搶焦點，由面板說開好了", async () => {
+  it.each(["", "地端AI"])("總調度：分頁存的是名字本身（「%s」）；一樣不搶焦點，由面板說開好了", async (name) => {
     app.setState({ activeTabId: "here" });
     onLaunch = (body) => reply(200, { boot_id: "b1", results: [
       result(body.items[0].attempt_id, { role: "dispatcher", run_id: "r2abcd", ws: null, session_id: "d-r2abcd", title: "" })] });
-    onState = () => reply(200, state({ runs: [run("r2abcd")] }));
+    const opened = run("r2abcd");
+    onState = () => reply(200, state({ runs: [{ ...opened, dispatcher: { ...opened.dispatcher, title: name } }] }));
     await agree(item({ kind: "manual", run_id: "r2abcd", id: "m1" }));
     await wait();
-    expect(tabs()).toMatchObject([{ sessionId: "d-r2abcd", title: "Dispatcher r2ab", dispatch: { role: "dispatcher", ws: null } }]);
+    expect(tabs()).toMatchObject([{ sessionId: "d-r2abcd", title: name, dispatch: { role: "dispatcher", runId: "r2abcd", ws: null } }]);
     expect(app.getState().activeTabId).toBe("here");
     expect(store().headNote?.text).toBe("opened");
   });
@@ -591,7 +602,7 @@ describe("第一次掛上分頁", () => {
     expect(store().isRunOperable("r1")).toBe(false);
   });
 
-  it.each([["角色已撤銷", { active: false }], ["程序已結束", { dispatcher: { session_id: "d-r1", alive: false, project_path: "/p", account: "w" } }]])(
+  it.each([["角色已撤銷", { active: false }], ["程序已結束", { dispatcher: { session_id: "d-r1", alive: false, title: "", project_path: "/p", account: "w" } }]])(
     "總調度%s：不掛上", async (_name, over) => {
       onLaunch = (body) => reply(200, { boot_id: "b1", results: [
         result(body.items[0].attempt_id, { role: "dispatcher", ws: null, session_id: "d-r1" })] });

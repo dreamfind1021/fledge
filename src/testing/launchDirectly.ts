@@ -24,6 +24,12 @@ export function launchDirectly({ launch, dispatch, app }: Modules, items: Launch
       inbox: { ...data.inbox, items: items.filter((i) => i.kind === "inbox") },
       runs: data.runs.map((r) => ({ ...r, proposals: { ...r.proposals, items: items.filter((i) => i.kind === "proposal" && i.run_id === r.run_id) } })) } });
   }
+  // 手動的要先是眼前的預覽才開得了。走完不收掉：正式畫面也是留到有結果為止
+  const manual = items.find((i) => i.kind === "manual");
+  if (manual && data !== null) {
+    dispatch.setState((s) => ({ manual: { ...s.manual, isUpdating: false,
+      draft: { item: manual, lang: s.sent!.lang, bootId: data.boot_id, sentBrief: s.manual.text.brief } } }));
+  }
   launch.askLaunch(items, { opener: stage.querySelector("button")!, press: null }, { onSent: () => {}, onRefused: () => {} });
   const { asking } = dispatch.getState();
   if (asking !== null) {

@@ -4,8 +4,10 @@ import { SortableContext, horizontalListSortingStrategy, useSortable } from "@dn
 import { CSS } from "@dnd-kit/utilities";
 import { useAppStore } from "../store/useAppStore";
 import { accountColor } from "../lib/accountColor";
+import { dispatcherRunId } from "../lib/liveTab";
 import { tabDotState } from "../lib/tabDotState";
 import { displayTabTitle } from "../lib/tabTitle";
+import { DispatcherName, dispatcherNameText } from "./DispatcherName";
 import "./TabBar.css";
 
 function SortableTab({
@@ -29,7 +31,7 @@ function SortableTab({
   tDash: (k: string) => string;
   tMem: (k: string) => string;
   tTasks: (k: string) => string;
-  tDispatch: (k: string) => string;
+  tDispatch: (k: string, vars?: Record<string, string>) => string;
   tSide: (k: string) => string;
   tVault: (k: string) => string;
 }) {
@@ -42,6 +44,7 @@ function SortableTab({
     transition,
     opacity: isDragging ? 0.5 : 1,
   };
+  const runId = dispatcherRunId(t);
   return (
     <div
       ref={setNodeRef}
@@ -49,7 +52,8 @@ function SortableTab({
       {...attributes}
       {...listeners}
       onClick={onSelect}
-      className={`tabbar-tab${isActive ? " is-active" : ""}`}
+      className={`tabbar-tab${isActive ? " is-active" : ""}${runId === null ? "" : " is-dispatcher"}`}
+      title={runId === null ? undefined : dispatcherNameText(tDispatch, runId, "", "line")}
     >
       {t.kind === "terminal" ? (
         <span className="tabbar-term-ico" aria-label={tSide("tabBar.terminal")}><SquareTerminal size={13} strokeWidth={1.75} /></span>
@@ -65,7 +69,7 @@ function SortableTab({
         <span className={`tab-dot is-${tabDotState(t)}`} />
       )}
       <span className="tabbar-tab-title">
-        {t.kind === "dashboard" ? tDash("tabTitle") : t.kind === "memory" ? tMem("tabTitle") : t.kind === "tasks" ? tTasks("tabTitle") : t.kind === "dispatch" ? tDispatch("tabTitle") : title}
+        {t.kind === "dashboard" ? tDash("tabTitle") : t.kind === "memory" ? tMem("tabTitle") : t.kind === "tasks" ? tTasks("tabTitle") : t.kind === "dispatch" ? tDispatch("tabTitle") : runId === null ? title : <DispatcherName runId={runId} name={title} layout="line" />}
       </span>
       {t.vault && (
         <span className="tabbar-vault-mark" aria-label={tVault("tab.mark")}><Lock size={12} strokeWidth={1.75} /></span>

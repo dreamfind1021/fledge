@@ -130,3 +130,18 @@ def test_same_dir_and_within_on_plain_paths(tmp_path):
     # 尚不存在的目錄：只有字串比對可用，不得拋例外
     assert paths.same_dir(str(tmp_path / "ghost"), str(tmp_path / "ghost"))
     assert paths.dir_identity(str(tmp_path / "ghost")) is None
+
+
+def test_folder_identity_looks_once(tmp_path, monkeypatch):
+    """是不是資料夾、是哪一個，要從同一次查看得到：分兩次的話，中間可能換成別的。"""
+    file, link = tmp_path / "file", tmp_path / "link"
+    file.touch()
+    link.symlink_to(tmp_path)
+    here = tmp_path.stat()
+    assert paths.folder_identity(str(tmp_path)) == paths.folder_identity(str(link)) == (here.st_dev, here.st_ino)
+    for bad in (str(file), str(tmp_path / "ghost"), str(file / "x"), "relative", "bad\0name", "/bad\ud800"):
+        assert paths.folder_identity(bad) is None
+    seen, real = [], os.stat
+    monkeypatch.setattr(paths.os, "stat", lambda path, *a, **k: (seen.append(path), real(path, *a, **k))[1])
+    paths.folder_identity(str(tmp_path))
+    assert seen == [str(tmp_path)]

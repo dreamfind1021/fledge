@@ -7,22 +7,21 @@
 from __future__ import annotations
 
 import logging
-import os
 from dataclasses import asdict, dataclass
 from functools import cached_property
 from pathlib import Path
 from typing import Any
 
 from fledge_sidecar.app_config import CONFIG_READ_ERRORS, AppConfig
-from fledge_sidecar.dispatch import files, limits
+from fledge_sidecar.dispatch import attention, files, limits
 from fledge_sidecar.dispatch.compose import (
     Lang, LaunchSnapshot, content_digest, dispatcher_preamble, fingerprint, neutralize_at, session_name,
     worker_preamble,
 )
 from fledge_sidecar.dispatch.files import FileStamp, RawFile
 from fledge_sidecar.dispatch.registry import RegistryView, RequestKey, RequestKind, RunRecord, registry
-from fledge_sidecar.dispatch.schema import Request, has_banned, parse_request
-from fledge_sidecar.paths import dir_identity, probe_dir
+from fledge_sidecar.dispatch.schema import Request, check_brief, has_banned, parse_request
+from fledge_sidecar.paths import folder_identity
 from fledge_sidecar.project_scanner import scan_all
 
 logger = logging.getLogger(__name__)
@@ -71,18 +70,6 @@ def is_enabled() -> bool:
     return _read_config()[1] or registry.has_live()
 
 
-def _folder_identity(path: str) -> tuple[int, int] | None:
-    """真的存在的資料夾的身分，其他一律 None。
-
-    相對路徑不解析：那會變成以 sidecar 的工作目錄為準。"""
-    if not os.path.isabs(path):
-        return None
-    try:
-        return dir_identity(path) if probe_dir(path) == "dir" else None
-    except ValueError:               # 含 NUL 或無法編碼的字元，不可能是真的路徑
-        return None
-
-
 class _Projects:
     """側欄上的專案。真的要查才掃，而且只掃一次。"""
 
@@ -92,14 +79,14 @@ class _Projects:
     @cached_property
     def _rows(self) -> list[tuple[tuple[int, int] | None, dict[str, Any]]] | None:
         try:
-            return [(_folder_identity(row["path"]), row) for row in scan_all(self._config)[0]]
+            return [(folder_identity(row["path"]), row) for row in scan_all(self._config)[0]]
         except _CONFIG_ERRORS as e:
             logger.debug("調度掃不出專案：%s", type(e).__name__)
             return None
 
     def _find(self, wanted: str) -> tuple[tuple[int, int], list[dict[str, Any]]] | str:
         """跟 `wanted` 是同一個資料夾的每一列：字串不同也可能是同一個（大小寫、連結）。"""
-        identity = _folder_identity(wanted)
+        identity = folder_identity(wanted)
         if identity is None:
             return "project_missing"
         if self._rows is None:
@@ -156,7 +143,7 @@ class _Reading:
     @cached_property
     def _dispatcher_identities(self) -> frozenset[tuple[int, int] | None]:
         """總調度的資料夾：現在設定的，加上執行中各輪啟動當下的（之後可能改名或換了設定）。"""
-        return self._known.dispatcher_identities | {_folder_identity(self._config.dispatcher_project)}
+        return self._known.dispatcher_identities | {folder_identity(self._config.dispatcher_project)}
 
     def _run_id_of(self, key: RequestKey) -> str:
         """這一次回應裡，同一筆請求只決定一次：途中剛好開好的話，登記表會換新的編號，
@@ -327,13 +314,29 @@ class _Reading:
     def run(self, run: RunRecord) -> dict[str, Any]:
         return {
             "run_id": run.run_id, "active": run.active, "ended_reason": run.ended_reason,
-            "dispatcher": {"session_id": run.session_id, "alive": run.alive,
-                           "project_path": run.snapshot.project_path, "account": run.snapshot.account},
+            "dispatcher": {"session_id": run.session_id, "alive": run.alive, "title": run.title,
+                           "project_path": run.snapshot.project_path, "account": run.snapshot.account,
+                           "attention": _attention(run.session_id)},
             "proposals": self.folder("proposal", run.run_id),
             "workers": [{"ws": worker.ws, "session_id": worker.session_id, "title": worker.title,
-                         "project_path": worker.snapshot.project_path, "account": worker.snapshot.account}
+                         "project_path": worker.snapshot.project_path, "account": worker.snapshot.account,
+                         "attention": _attention(worker.session_id)}
                         for worker in run.workers],
         }
+
+
+def _attention(session_id: str) -> dict[str, Any]:
+    value, age_ms = attention.read(session_id)
+    return {"value": value, "age_ms": age_ms}
+
+
+def _watched(known: RegistryView) -> list[attention.Target]:
+    """現在活著的每個分頁。"""
+    live = [(run.session_id, run.snapshot, run.process) for run in known.runs]
+    live += [(worker.session_id, worker.snapshot, worker.process) for run in known.runs for worker in run.workers]
+    return [attention.Target(session_id, process.pid, process.created_at, attention.config_dir_of(snap),
+                             process.config_identity)
+            for session_id, snap, process in live if process is not None]
 
 
 _SNAPSHOT_SHOWN = ("project_path", "account", "config_dir", "ws", "session_name", "preamble", "brief")
@@ -349,6 +352,7 @@ def _parse(key: RequestKey, raw: RawFile, *, checks_body: bool = True) -> Reques
 def build_state(lang: Lang) -> dict[str, Any]:
     """面板的全部內容。會等進行中的開工，不能在事件迴圈裡呼叫。"""
     known = registry.view()
+    attention.watch(_watched(known))     # 只有這條路會安排查詢；草稿與開工重算也會看登記表，但不查
     config, is_on = _read_config()
     # 設定不見了，活著的工作也不能從面板消失
     is_shown = is_on or any(run.alive or run.workers for run in known.runs)
@@ -365,24 +369,32 @@ def build_state(lang: Lang) -> dict[str, Any]:
     }
 
 
-def _manual_request(request_id: str) -> Request:
-    return Request(request_id, "", "", "", None)
+def _manual_request(request_id: str, brief: str) -> Request:
+    """名字不放進來：它只給人看，不是同意的內容，也不能進到 claude 收得到的任何地方。
+
+    `@` 在這裡就換掉：開工時送回來的是換過的字，要草稿時是原文，不先統一的話同一份會被當成編號重用。"""
+    text, problem = check_brief(brief)
+    return Request(request_id, "", "", neutralize_at(text), problem)
 
 
-def manual_draft(lang: Lang) -> dict[str, Any]:
-    """使用者自己要開的總調度，還沒同意的那一張卡片。每次都是新的一份。"""
+def manual_draft(lang: Lang, brief: str, request_id: str | None) -> dict[str, Any]:
+    """使用者自己要開的總調度，還沒同意的那一張卡片。只算出內容，不記住。
+
+    帶著原本的編號＝同一張換了第一句話，總調度的編號才不會每改一次就換；沒帶就是新的一張。"""
     reading = _Reading(lang, _read_config()[0], registry.view())
-    request = _manual_request(files.new_id())
+    request = _manual_request(request_id or files.new_id(), brief)
     return reading._card(reading.judge(("manual", "", request.id), request, None))
 
 
-def load_launch(kind: RequestKind, run_id: str, request_id: str, lang: Lang) -> LoadedLaunch | None:
+def load_launch(kind: RequestKind, run_id: str, request_id: str, lang: Lang, *,
+                brief: str = "") -> LoadedLaunch | None:
     """重新讀檔、讀設定、掃專案，算出現在會開的內容。None＝請求不存在。
 
-    `run_id` 只有提案用得到；inbox 與 manual 的編號以登記表配的為準。"""
+    `run_id` 只有提案用得到；inbox 與 manual 的編號以登記表配的為準。
+    `brief` 只有 manual 用得到：它沒有檔案，內容由畫面送回來。"""
     if kind == "manual":
         key: RequestKey = (kind, "", request_id)
-        request, stamp = _manual_request(request_id), None
+        request, stamp = _manual_request(request_id, brief), None
     else:
         raw = files.read_request("inbox" if kind == "inbox" else "proposals", request_id, run_id)
         if raw is None:

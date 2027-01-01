@@ -5,6 +5,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import i18n from "./i18n";
 import type { DispatchState } from "./lib/dispatchApi";
 import { askLaunch } from "./lib/dispatchLaunch";
+import { NAMES, nameParts } from "./testing/dispatcherNames";
 import { fakeLaunchLayout } from "./testing/fakeLayout";
 import en from "./locales/en/dispatch.json";
 import { useAppStore } from "./store/useAppStore";
@@ -26,7 +27,7 @@ const proposal = (id: string) => ({
 const state = {
   enabled: true, boot_id: "b1", config_readable: true, limits: { per_run: 3, total: 6 }, total_active: 0, inbox: folder([]),
   runs: [{ run_id: "r1", active: true, ended_reason: null, workers: [], proposals: folder([proposal("第一張"), proposal("第二張")]),
-    dispatcher: { session_id: "d1", alive: true, project_path: "/p/hub", account: "work" } }],
+    dispatcher: { session_id: "d1", alive: true, title: "", project_path: "/p/hub", account: "work" } }],
 } as unknown as DispatchState;
 
 let launched: string[][];
@@ -90,4 +91,43 @@ it.each<[string, () => void, () => void]>([
   await act(async () => { document.querySelector<HTMLElement>(".launch-go")!.click(); });
   expect(launched).toEqual([["第一張"]]);
   expect(screen.queryByRole("alertdialog")).toBeNull();
+});
+
+it("關閉總調度的確認框：報讀的說明裡有代號與名字，同名的也分得出來；一般分頁照舊", async () => {
+  render(<App />);
+  await wait(3000);
+  const open = (sessionId: string, runId: string) => useAppStore.getState().attachSession({ sessionId, projectPath: "/p/hub", account: "work", title: "地端AI", role: "dispatcher", runId, ws: null, reattach: false, activate: true });
+  await act(async () => { open("d1", "1234abcd"); open("d2", "5678abcd"); });
+  await act(async () => { useAppStore.setState((s) => ({ tabs: [...s.tabs, { id: "plain", projectPath: "/p/demo", account: "work", title: "demo", sessionId: "s1", status: "ready", kind: "claude" }] })); });
+  const describe = async (tabId: string) => {
+    await act(async () => { useAppStore.setState({ pendingCloseTabId: tabId }); });
+    const box = screen.getByRole("alertdialog");
+    const ids = box.getAttribute("aria-describedby")!.split(" ");
+    const texts = ids.map((id) => [...document.querySelectorAll(`#${id}`)].map((el) => el.textContent));      // 每個都要剛好指到一個
+    await act(async () => { fireEvent.keyDown(window, { key: "Escape" }); });
+    return texts;
+  };
+  const tabs = useAppStore.getState().tabs.filter((t) => t.kind !== "dispatch");
+  const [first, second, plain] = [await describe(tabs[0].id), await describe(tabs[1].id), await describe("plain")];
+  expect(first).toEqual([[expect.stringMatching(/1234.*地端AI/)], [en.close_confirm.desc]]);
+  expect(second).toEqual([[expect.stringMatching(/5678.*地端AI/)], [en.close_confirm.desc]]);
+  expect(plain).toEqual([[expect.stringContaining("demo")]]);
+});
+
+it.each([...NAMES, ["沒有名字", ""] as const])("拖著總調度的分頁：標籤和分頁列相同，不是空的（%s）", async (_what, name) => {
+  render(<App />);
+  await wait(3000);
+  await act(async () => { useAppStore.getState().attachSession({ sessionId: "d1", projectPath: "/p/hub", account: "work", title: name, role: "dispatcher", runId: "1234abcd", ws: null, reattach: false, activate: true }); });
+  const tab = document.querySelector(".tabbar-tab")!;
+  const pointer = (type: string, clientX: number) => Object.assign(new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, clientX }), { isPrimary: true, pointerId: 1 });
+  await act(async () => { tab.dispatchEvent(pointer("pointerdown", 0)); });
+  await act(async () => { document.dispatchEvent(pointer("pointermove", 30)); });
+  await wait(50);
+  expect(document.querySelectorAll(".drag-overlay-chip.is-dispatcher")).toHaveLength(1);
+  const chip = document.querySelector(".drag-overlay-chip")!;
+  expect(nameParts(chip)).toEqual(name === "" ? ["Dispatcher 1234"] : ["Dispatcher: ", name]);
+  expect(nameParts(chip)).toEqual(nameParts(tab.querySelector(".tabbar-tab-title")!));
+  await act(async () => { document.dispatchEvent(pointer("pointerup", 30)); });
+  await wait(500);
+  expect(document.querySelector(".drag-overlay-chip")).toBeNull();
 });

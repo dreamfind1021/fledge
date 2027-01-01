@@ -39,10 +39,25 @@ def _no_real_dispatch_dir(monkeypatch, tmp_path):
     monkeypatch.setenv("FLEDGE_DISPATCH_DIR", str(tmp_path / "no-dispatch"))
 
 
+@pytest.fixture(autouse=True)
+def _no_real_attention_query():
+    """讀調度狀態會在背景問 `claude agents --json`；測試一律問不到，不得執行真的 claude，也不會動到假的 claude。
+    要測查詢本身的測試自己換掉 `attention.find_command`。
+
+    不用 monkeypatch：它在測試結束時還原，晚一拍才跑到的背景查詢就會執行真的那個。"""
+    module = sys.modules.get("fledge_sidecar.dispatch.attention")
+    if module is not None:
+        module.find_command = lambda: None
+
+
 def _reset_dispatch_registry() -> None:
     # 已經載入才重設：為了重設而匯入，會讓沒用到調度的測試也付匯入的時間，還會改變匯入順序
     module = sys.modules.get("fledge_sidecar.dispatch.registry")
     if module is not None:
+        module.reset_for_tests()
+    module = sys.modules.get("fledge_sidecar.dispatch.attention")
+    if module is not None:
+        module.shutdown()                # 前一條測試的查詢可能還在跑
         module.reset_for_tests()
 
 

@@ -209,7 +209,7 @@ describe("Sidebar 的調度入口", () => {
     inbox: folder(inbox),
     runs: proposals.length === 0 ? [] : [{
       run_id: "r1", active: true, ended_reason: null,
-      dispatcher: { session_id: "s", alive: true, project_path: "/p/demo", account: "work" },
+      dispatcher: { session_id: "s", alive: true, title: "", project_path: "/p/demo", account: "work" },
       proposals: folder(proposals), workers: [],
     }],
   });

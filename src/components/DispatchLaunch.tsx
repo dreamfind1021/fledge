@@ -2,19 +2,21 @@
 // 使用者看到的就是會送出去的：每一格都來自伺服器那份快照，這裡不自己組。
 import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { Trans, useTranslation } from "react-i18next";
-import { fetchManualDraft, readDispatcherProject, type DispatchLang, type LaunchItem, type LaunchResult, type RunView } from "../lib/dispatchApi";
+import { readDispatcherProject, type DispatchLang, type LaunchItem, type LaunchResult, type RunView } from "../lib/dispatchApi";
 import {
-  askLaunch, canLaunch, cardKey, dismissResult, endAskAbout, forgetHeadNote, ignoreRepeat, isArriving, isDone, isManualPending, isOffered, isSeenVersion, lastFailure,
+  askLaunch, canLaunch, cardKey, dismissResult, endAskAbout, forgetHeadNote, ignoreRepeat, isArriving, isDone, isFinal, isManualCurrent, isOffered, isSeenVersion, lastFailure,
   LAUNCH_BATCH_MAX, markSeen, pressOf, useAttemptStatus, type AttemptStatus,
 } from "../lib/dispatchLaunch";
 import { currentLang } from "../lib/dispatchPoll";
+import { dropManualDraft, requestManualDraft } from "../lib/manualDraft";
 import { isDispatchMounted, useAppStore } from "../store/useAppStore";
-import { elapsed, useDispatchStore, type AskRefusal, type Sent } from "../store/useDispatchStore";
+import { elapsed, isManualPending, useDispatchStore, type AskRefusal, type ManualDraft, type Sent } from "../store/useDispatchStore";
+import { ManualInput } from "./ManualInput";
 
 type Snapshot = NonNullable<LaunchItem["snapshot"]>;
 
 /** 交接全文，純文字。捲得動的時候要看得出下面還有：藏在很多空行後面的內容不能沒看到。 */
-function Brief({ text }: { text: string }) {
+function Brief({ text, context }: { text: string; context?: string }) {
   const { t } = useTranslation("dispatch");
   const box = useRef<HTMLPreElement>(null);
   const [left, setLeft] = useState<"none" | "end" | "more">("none");      // 不用捲、捲到底了、下面還有
@@ -26,17 +28,18 @@ function Brief({ text }: { text: string }) {
   return (
     <div className="dispatch-brief">
       <p className="dispatch-brief-head">
-        {t("card.brief", { chars: Array.from(text).length, lines: text.split("\n").length })}
+        {t("card.brief", { context, chars: Array.from(text).length, lines: text.split("\n").length })}
       </p>
-      <pre className="dispatch-text" ref={box} onScroll={measure} tabIndex={0} aria-label={t("card.brief_label")}>{text}</pre>
+      <pre className="dispatch-text" ref={box} onScroll={measure} tabIndex={0} aria-label={t("card.brief_label", { context })}>{text}</pre>
       {/* 捲到底之後仍占著位置：收掉的話按鈕會往上移，剛讀完反而不能按 */}
       {left !== "none" && <p className={`dispatch-brief-more${left === "more" ? " is-on" : ""}`}>{t("card.more_below")}</p>}
     </div>
   );
 }
 
-/** `requestId`＝請求檔的檔名。標題和工作編號都可能重複，只有它在同一個資料夾裡不會。 */
-function Details({ snapshot, requestId }: { snapshot: Snapshot; requestId: string | null }) {
+/** `requestId`＝請求檔的檔名。標題和工作編號都可能重複，只有它在同一個資料夾裡不會。
+ *  `context`＝使用者自己開的總調度，那段字叫「第一句話」；沒有專用的字串就用共同的。 */
+function Details({ snapshot, requestId, context }: { snapshot: Snapshot; requestId: string | null; context?: string }) {
   const { t } = useTranslation("dispatch");
   const facts = [
     [t("card.project"), snapshot.project_path],
@@ -52,20 +55,20 @@ function Details({ snapshot, requestId }: { snapshot: Snapshot; requestId: strin
           <div key={name}><dt>{name}</dt><dd><bdi>{value}</bdi></dd></div>
         ))}
       </dl>
-      {snapshot.brief === "" ? <p className="dispatch-note">{t("card.no_brief")}</p> : <Brief text={snapshot.brief} />}
+      {snapshot.brief === "" ? <p className="dispatch-note">{t("card.no_brief", { context })}</p> : <Brief text={snapshot.brief} context={context} />}
       <details className="dispatch-preamble">
-        <summary>{t("card.preamble")}</summary>
-        <pre className="dispatch-text" tabIndex={0} aria-label={t("card.preamble")}>{snapshot.preamble}</pre>
+        <summary>{t("card.preamble", { context })}</summary>
+        <pre className="dispatch-text" tabIndex={0} aria-label={t("card.preamble", { context })}>{snapshot.preamble}</pre>
       </details>
     </>
   );
 }
 
 /** sidecar 的代碼換成一句話。沒見過的代碼也要說得出東西。 */
-function useCodeText(): (code: string, isBlocked: boolean) => string {
+function useCodeText(): (code: string, isBlocked: boolean, context?: string) => string {
   const { t, i18n } = useTranslation("dispatch");
-  return (code, isBlocked) => (i18n.exists(`dispatch:code.${code}`)
-    ? t(`code.${code}`) : t(isBlocked ? "code_unknown.blocked" : "code_unknown.result", { code }));
+  return (code, isBlocked, context) => (i18n.exists(`dispatch:code.${code}`)
+    ? t(`code.${code}`, { context }) : t(isBlocked ? "code_unknown.blocked" : "code_unknown.result", { code }));
 }
 
 /** 沒開成的原因。 */
@@ -95,7 +98,7 @@ function StatusLine({ item, status }: { item: LaunchItem; status: AttemptStatus 
 
   if (status === "sending" || status === "unknown") return say(t(`status.${status}`), status === "unknown");
   // 要在「開過」之前：編號開過之後檔案又被換掉，這張卡片寫的是新內容，不能說它已經開過
-  if (item.blocked !== null) return say(codeText(item.blocked, true));
+  if (item.blocked !== null) return say(codeText(item.blocked, true, item.kind));
   if (typeof status === "object" && status.outcome === "created") {
     const alive = new Set((data?.runs ?? []).flatMap((r) => [
       ...(r.dispatcher.alive ? [r.dispatcher.session_id] : []), ...r.workers.map((w) => w.session_id)]));
@@ -238,7 +241,7 @@ function Card({ item, status, tone, pick, actions, refusal, isRenewed, canMarkSe
             )}
           </div>
         )}
-        {!isCollapsed && item.snapshot !== null && <Details snapshot={item.snapshot} requestId={tone === "manual" ? null : item.id} />}
+        {!isCollapsed && item.snapshot !== null && <Details snapshot={item.snapshot} requestId={tone === "manual" ? null : item.id} context={tone === "manual" ? tone : undefined} />}
         <StatusLine item={item} status={status} />
         {last !== null && <p className="dispatch-note" role="status">{t("status.last_time", { reason: failureText(last) })}</p>}
         <RefusalNote reason={refusal} />
@@ -415,44 +418,47 @@ export function InboxCards() {
 
 // ---- 新的總調度 ----
 
-interface Draft { item: LaunchItem; lang: DispatchLang; bootId: string }
+/** 預覽：後端回的那一份。有結果時由 `NewDispatcherButton` 收掉，不在這裡處理：結果出現的同時這張就不在了。 */
+function UpdateButton({ id }: { id?: string }) {
+  const { t } = useTranslation("dispatch");
+  const isUpdating = useDispatchStore((s) => s.manual.isUpdating);
+  const isCovered = useAppStore((s) => s.isCovered);
+  return (
+    <button type="button" className="dispatch-btn dispatch-btn-primary" disabled={isUpdating || isCovered || !useDispatchStore.getState().canAct()}
+      onClick={() => void requestManualDraft(id)}>{t("new.update")}</button>
+  );
+}
 
-function DraftCard({ draft, onClose, onRetry }: { draft: Draft; onClose: () => void; onRetry: () => void }) {
+function DraftCard({ draft, onClose }: { draft: ManualDraft; onClose: () => void }) {
   const { t } = useTranslation("dispatch");
   const { item, lang } = draft;
+  const brief = useDispatchStore((s) => s.manual.text.brief);
   const status = useAttemptStatus(item);
   const [refusal, report] = useRefusalNotice(item.fingerprint);
-  const result = typeof status === "object" ? status : null;
-  const isCreated = result?.outcome === "created";
-  const isLost = result !== null && !isCreated && !isOffered(item);      // 可能開過，不能再按：說明留到使用者說知道了
-  const canRetry = result !== null && isOffered(item);      // 沒開成、可以再來：要拿一份新的草稿重新確認
-  useEffect(() => {
-    if (isCreated) onClose();                                // 分頁會自己掛上，由標題列說開好了
-    else if (canRetry) onRetry();                            // 原因留在 store，由外面說
-  });
   useLayoutEffect(() => () => endAskAbout(item), [item]);      // 草稿收掉或換了一份：問到一半的就不算
   const isWaiting = status === "sending" || status === "unknown";
+  const isCurrent = isManualCurrent(item);
   return (
-    <div className="dispatch-draft">
+    <>
       <TrustNote />
+      {!isWaiting && draft.sentBrief !== brief && <p className="dispatch-warn" role="status">{t("new.edited")}</p>}
       <Card
         item={item} status={status} tone="manual" refusal={refusal}
         actions={
           <>
             {!isWaiting && (
-              <button type="button" className="dispatch-btn" onClick={() => {
-                if (isLost) dismissResult(cardKey(item));
-                onClose();
-              }}>{t(isLost ? "new.dismiss" : "card.cancel")}</button>
+              <button type="button" className="dispatch-btn" onClick={onClose}>{t("card.cancel")}</button>
             )}
-            {isOffered(item) && (
+            {/* 被擋下的也能再要一次：擋下的原因可能是設定，改好了內容沒變 */}
+            {!isWaiting && (!isCurrent || item.blocked !== null) && <UpdateButton id={item.id} />}
+            {isOffered(item) && isCurrent && (
               <button type="button" className="dispatch-btn dispatch-btn-primary" data-guard={guardKey("start", item)} onKeyDown={ignoreRepeat} disabled={!canLaunch(item, lang)}
                 onClick={(e) => openConfirm(e, [item], report, { lang })}>{t("new.confirm")}</button>
             )}
           </>
         }
       />
-    </div>
+    </>
   );
 }
 
@@ -478,54 +484,63 @@ function EarlierDrafts({ shownKey }: { shownKey: string | null }) {
   );
 }
 
+/** 開工區。開著沒有只記在這裡：面板關掉再開，要使用者自己再打開。使用者寫的字在 store，不受影響。 */
 export function NewDispatcherButton() {
   const { t, i18n } = useTranslation("dispatch");
-  const isPending = useDispatchStore((s) => isManualPending(s.attempts));
   const hasDispatcher = useAppStore((s) => readDispatcherProject(s.config) !== "");
   const bootId = useDispatchStore((s) => s.data?.boot_id);
-  const [phase, setPhase] = useState<"closed" | "loading" | "failed" | "busy" | Draft>("closed");
-  const asked = useRef(0);                                   // 只認最後一次問的
+  const { draft, isUpdating, draftProblem } = useDispatchStore((s) => s.manual);
+  const result = useDispatchStore((s) => (s.lastManualKey === null ? undefined : s.results[s.lastManualKey]));
+  const attempts = useDispatchStore((s) => s.attempts);
+  const [isOpen, setOpen] = useState(false);
 
   const close = () => {
-    asked.current += 1;
-    setPhase("closed");
+    dropManualDraft();
+    setOpen(false);
   };
   const open = () => {
-    const { port } = useAppStore.getState();
-    const { data, canAct } = useDispatchStore.getState();
-    if (port === null || data === null || !canAct()) {
-      setPhase("failed");
-      return;
-    }
-    const mine = (asked.current += 1);
-    const lang = currentLang();
-    setPhase("loading");
-    fetchManualDraft(port, lang)
-      .then(({ boot_id, item }) => {
-        if (mine !== asked.current) return;
-        // 草稿的請求不帶啟動編號，要自己核對：別次啟動的不能用
-        const isOurs = boot_id === useDispatchStore.getState().data?.boot_id;
-        setPhase(isOurs ? { item, lang, bootId: boot_id } : "failed");
-      })
-      .catch((e) => { if (mine === asked.current) setPhase(e?.code === "busy" ? "busy" : "failed"); });
+    setOpen(true);
+    void requestManualDraft();
   };
 
-  const draft = typeof phase === "object" ? phase : null;
+  // 每個結果只處理一次；面板剛打開時就在的那個，先前已經處理過，或是關著的時候得到的
+  const handled = useRef(result);
+  useEffect(() => {
+    if (result === handled.current) return;
+    handled.current = result;
+    if (result === undefined || !isOpen) return;
+    if (result.result.outcome === "created") close();             // 分頁會自己掛上，由標題列說開好了
+    else if (!isFinal(result.result)) void requestManualDraft();      // 沒開成、可以再來：要一份新編號的重新確認。可能開過的不自己要
+  });
+  useEffect(() => dropManualDraft, []);      // 面板關掉
+
   // 換了語言或背景服務換過：看到的不是會送出的那一份了
   const isInvalid = draft !== null && (draft.lang !== currentLang() || (bootId !== undefined && draft.bootId !== bootId));
   useEffect(() => { if (isInvalid) close(); }, [isInvalid, i18n.language]);
 
   if (!hasDispatcher) return null;
+  const isLoading = isUpdating && draft === null;
+  const isPending = isManualPending(attempts);
+  const shown = isOpen && !isInvalid ? draft : null;
   return (
     <>
-      <button type="button" className="dispatch-btn dispatch-new" aria-expanded={phase !== "closed"}
-        disabled={phase === "loading" || isPending || !useDispatchStore.getState().canAct()}
-        onClick={() => (phase === "closed" || draft === null ? open() : close())}>{t("new.button")}</button>
-      {phase === "loading" && <p className="dispatch-note dispatch-draft">{t("loading")}</p>}
-      {(phase === "failed" || phase === "busy") && <p className="dispatch-warn dispatch-draft" role="status">{t(`new.${phase}`)}</p>}
-      <EarlierDrafts shownKey={draft !== null && !isInvalid ? cardKey(draft.item) : null} />
-      {draft !== null && !isInvalid && (
-        <DraftCard key={cardKey(draft.item)} draft={draft} onClose={close} onRetry={open} />
+      <button type="button" className="dispatch-btn dispatch-new" aria-expanded={isOpen} disabled={isLoading}
+        onClick={() => (isOpen && draftProblem === null ? close() : open())}>{t("new.button")}</button>
+      <EarlierDrafts shownKey={shown === null ? null : cardKey(shown.item)} />
+      {isOpen && (
+        <div className="dispatch-draft">
+          {/* 兩格和下面的預覽互不依附：拿不拿得到預覽，寫過的字都看得到，更新時也不會重畫 */}
+          <ManualInput mode="open" />
+          {isLoading && <p className="dispatch-note">{t("loading")}</p>}
+          {draftProblem !== null && <p className="dispatch-warn" role="status">{t(`new.${draftProblem}`)}</p>}
+          {shown !== null ? <DraftCard key={`${cardKey(shown.item)}:${shown.item.fingerprint}`} draft={shown} onClose={close} />
+            : !isLoading && !isPending && (
+              <div className="dispatch-actions">
+                <button type="button" className="dispatch-btn" onClick={close}>{t("card.cancel")}</button>
+                <UpdateButton />
+              </div>
+            )}
+        </div>
       )}
     </>
   );

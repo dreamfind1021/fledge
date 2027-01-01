@@ -4,7 +4,7 @@
   },
   "close_confirm": {
     "title": "Close the dispatcher?",
-    "desc": "Closing \"<name/>\" stops whatever the dispatcher is doing and ends this run, and it can't start any new work. Worker tabs that are already open aren't affected. Close it anyway?",
+    "desc": "Closing it stops whatever the dispatcher is doing and ends this run, and it can't start any new work. Worker tabs that are already open aren't affected. Close it anyway?",
     "cancel": "Cancel",
     "confirm": "Close dispatcher"
   },
@@ -42,6 +42,7 @@
   },
   "run": {
     "name": "Dispatcher {{id}}",
+    "prefix": "Dispatcher: ",
     "working": "In progress {{n}}/{{max}}",
     "pending": "To approve: {{n}}",
     "ended": "Ended",
@@ -59,10 +60,14 @@
     "config_dir": "Config folder",
     "ws": "Work ID",
     "brief": "Brief: {{chars}} characters, {{lines}} lines",
+    "brief_manual": "First message: {{chars}} characters, {{lines}} lines",
     "brief_label": "Brief",
+    "brief_label_manual": "First message",
     "more_below": "There's more below. Scroll to read it all.",
     "no_brief": "There's no brief. Tell it what to do in its tab once it's open.",
+    "no_brief_manual": "There's no first message. Tell it what to do in its tab once it's open.",
     "preamble": "What Fledge adds at the start (sent along with the brief)",
+    "preamble_manual": "What Fledge adds at the start (sent along with the first message)",
     "trust": "If the project hasn't been trusted in Claude Code yet, the new tab asks about that first.",
     "waited_now": "Just now",
     "waited_minutes": "{{n}} min ago",
@@ -108,7 +113,21 @@
     "confirm": "Start",
     "failed": "Can't get the content right now. Wait for the status to update, then try again.",
     "busy": "Busy right now. Please try again.",
-    "dismiss": "Got it"
+    "dismiss": "Got it",
+    "name": "Task name (optional)",
+    "first": "First message (optional)",
+    "update": "Update",
+    "edited": "You changed the first message. Press Update, then read the new text before you start. The text below is from before your change.",
+    "used": "You already used this first message the last time you started a dispatcher here.",
+    "clear_first": "Clear first message",
+    "kept": "Retained text",
+    "too_big": "The first message is too long. Shorten it, then press Update.",
+    "name_too_long": "A name can have up to {{max}} characters.",
+    "name_multiline": "A name must be on one line.",
+    "name_control": "The name contains invisible characters. Remove them and try again.",
+    "name_special": "A name can't contain @ or a backtick, or start with /, ! or #.",
+    "name_unknown": "The name can't be checked right now. It will be checked again after the next status update.",
+    "name_too_big": "The name is too long. Please shorten it."
   },
   "code": {
     "unreadable": "This file can't be read.",
@@ -118,7 +137,9 @@
     "title_invalid": "The title can't be used. It may be empty, too long, on several lines, or contain invisible characters or command symbols.",
     "brief_empty": "There's no brief.",
     "brief_too_long": "The brief is too long. The limit is 8,000 characters.",
+    "brief_too_long_manual": "The first message is too long. The limit is 8,000 characters.",
     "brief_has_control": "The brief contains invisible characters.",
+    "brief_has_control_manual": "The first message contains invisible characters.",
     "project_unknown": "This project isn't in the sidebar.",
     "project_missing": "This project's folder can't be found.",
     "project_is_dispatcher": "This is the dispatcher's own project, so work can't be started in it.",
@@ -154,14 +175,18 @@
     "closing": "Closing…",
     "checking": "Not sure yet whether it closed. Checking…",
     "unsure": "Not sure whether it closed. You can try again.",
-    "failed": "It didn't close and is still running. You can try again."
+    "failed": "It didn't close and is still running. You can try again.",
+    "attn_waiting": "Waiting for your answer. Switch to this tab to check.",
+    "attn_not_listed": "This tab's status isn't available yet. It may be asking you to trust the folder. Switch to it to check.",
+    "attn_unknown": "Can't tell whether this tab is waiting for you. Switch to it to check."
   },
   "confirm": {
     "label": "Confirm start",
     "title": "Start this work?",
     "title_many": "Start these {{n}}?",
     "go": "Start work",
-    "renewed": "The content was just updated. Read the new version on the card first."
+    "renewed": "The content was just updated. Read the new version on the card first.",
+    "name": "Task name"
   },
   "setting": {
     "title": "Dispatcher project",

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { AlertTriangle } from "lucide-react";
 import { DndContext, DragOverlay, PointerSensor, pointerWithin, useSensor, useSensors, type DragEndEvent, type DragStartEvent } from "@dnd-kit/core";
@@ -10,8 +10,10 @@ import { useAppStore } from "./store/useAppStore";
 import { useDispatchStore } from "./store/useDispatchStore";
 import { useDispatchLaunches } from "./lib/dispatchLaunch";
 import { useDispatchPoller } from "./lib/dispatchPoll";
+import { useCoverFlags } from "./lib/useCoverFlags";
 import { dispatcherRunId, isDispatcherGone, needsCloseConfirm } from "./lib/liveTab";
 import { displayTabTitle } from "./lib/tabTitle";
+import { DispatcherName } from "./components/DispatcherName";
 import { Sidebar } from "./components/Sidebar";
 import { Workspace } from "./components/Workspace";
 import { Settings } from "./components/Settings";
@@ -31,16 +33,17 @@ const resetDispatch = () => useDispatchStore.getState().resetForSidecar();
 // 總調度分頁用 dispatch 語系的同名 key：關掉它是結束一輪，不只是關一個 session。
 function CloseConfirm({
   title,
-  isDispatcher,
+  runId,
   onConfirm,
   onCancel,
 }: {
   title: string;
-  isDispatcher: boolean;
+  /** 總調度分頁屬於哪一輪；其他分頁是 null。 */
+  runId: string | null;
   onConfirm: () => void;
   onCancel: () => void;
 }) {
-  const { t } = useTranslation(isDispatcher ? "dispatch" : "app");
+  const { t } = useTranslation(runId === null ? "app" : "dispatch");
   const confirmRef = useRef<HTMLButtonElement>(null);
   // 一次性 autofocus（deps=[]）：與 Escape listener 分開，避免父層 re-render 重觸發、把焦點從「取消」拉回危險鈕（Codex Area 6）
   useEffect(() => {
@@ -65,13 +68,14 @@ function CloseConfirm({
         role="alertdialog"
         aria-modal="true"
         aria-labelledby="close-confirm-title"
-        aria-describedby="close-confirm-desc"
+        aria-describedby={runId === null ? "close-confirm-desc" : "close-confirm-name close-confirm-desc"}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="confirm-row">
           <span className="confirm-ico"><AlertTriangle size={18} /></span>
           <div className="confirm-content">
             <div className="confirm-title" id="close-confirm-title">{t("close_confirm.title")}</div>
+            {runId !== null && <div className="confirm-name" id="close-confirm-name"><DispatcherName runId={runId} name={title} layout="stack" /></div>}
             <p className="confirm-desc" id="close-confirm-desc">
               {/* title 是使用者可控的分頁名稱，不能走 {{title}} 插值：<Trans> 會把插值後的整句當標籤解析
                   （名稱裡的 <code> 被吃成格式），解析完還會對文字節點再插值一次（`{{title}}` 被展開、
@@ -149,7 +153,6 @@ function App() {
   const requestCloseTab = useAppStore((s) => s.requestCloseTab);
   const pendingCloseTabId = useAppStore((s) => s.pendingCloseTabId);
   const setPendingCloseTab = useAppStore((s) => s.setPendingCloseTab);
-  const setModalOpen = useAppStore((s) => s.setModalOpen);
   // 只取 pending tab 的標題（primitive string|null，避免訂閱整個 tabs 陣列、在 activity churn 時狂 re-render）。
   // 回 null＝框該收掉：驅動「框是否顯示」與下方懸空清理。判斷式與 store requestCloseTab 一致：
   // status==="ready" && sessionId（working/idle 等 ready 子狀態都續顯示）；tab 變 offline/ended/消失 → null
@@ -168,12 +171,16 @@ function App() {
   // string | boolean | null。不要加型別註記：畫確認框時 TypeScript 靠這個常數的推導把 pendingCloseTabId、
   // pendingTitle 收窄成 string，寫成 `: boolean` 就失去收窄、編譯失敗
   const closeConfirmOpen = pendingCloseTabId !== null && pendingTitle !== null;
-  const isAskingLaunch = useDispatchStore((s) => s.asking !== null);
+  // 任一 modal 開啟 → 寫進 store 的旗標，供 Terminal 的拖檔 drop gate 判定（modal 期間 drop no-op，
+  // design §5；drop 穿透背景 terminal 會破壞 modal 語義）。App 是所有 modal 的開關來源 → 唯一寫入者。
+  // 關閉確認框的「開啟」＝ closeConfirmOpen（與 render 顯示條件一致）。
+  const isAskingLaunch = useCoverFlags(
+    !splashDone || showSettings || showPicker || vaultWorkspaceTarget !== null || showOnboarding || closeConfirmOpen);
   const claudeFound = useAppStore((s) => s.claudeFound);
   const permissionError = useAppStore((s) => s.permissionError);
 
   // 拖曳殘影用：記錄拖曳中的標的（tab 顯示用 title）。distance:5 隔離點擊/右鍵/xterm（design §4.2）。
-  const [dragLabel, setDragLabel] = useState<string | null>(null);
+  const [dragged, setDragged] = useState<{ title: string; runId: string | null } | null>(null);
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 5 } }));
 
   const onDragStart = (e: DragStartEvent) => {
@@ -181,14 +188,14 @@ function App() {
     if (d?.type === "tab") {
       const tabs = useAppStore.getState().tabs;
       const t = tabs.find((x) => x.id === e.active.id);
-      setDragLabel(t ? displayTabTitle(tabs, t) : null);
+      setDragged(t ? { title: displayTabTitle(tabs, t), runId: dispatcherRunId(t) } : null);
     } else if (d?.type === "path") {
-      setDragLabel(typeof d.label === "string" ? d.label : null);
+      setDragged(typeof d.label === "string" ? { title: d.label, runId: null } : null);
     }
   };
 
   const onDragEnd = (e: DragEndEvent) => {
-    setDragLabel(null);
+    setDragged(null);
     const { active, over } = e;
     if (!over) return;
     const type = active.data.current?.type;
@@ -289,16 +296,6 @@ function App() {
   useEffect(() => {
     if (pendingCloseTabId && pendingTitle === null) setPendingCloseTab(null);
   }, [pendingCloseTabId, pendingTitle, setPendingCloseTab]);
-
-  // 任一 modal 開啟 → 寫進 store 單一旗標，供 Terminal 的拖檔 drop gate 判定（modal 期間 drop no-op，
-  // design §5；drop 穿透背景 terminal 會破壞 modal 語義）。App 是所有 modal 的開關來源 → 唯一寫入者。
-  // 關閉確認框的「開啟」＝ closeConfirmOpen（與 render 顯示條件一致）。
-  // 用 useLayoutEffect：paint 前同步更新旗標，避免「modal 開啟到旗標寫入」之間的 drop 漏判（Codex 階段3）。
-  useLayoutEffect(() => {
-    const isCovered = !splashDone || showSettings || showPicker || vaultWorkspaceTarget !== null || showOnboarding || closeConfirmOpen;
-    useAppStore.setState({ isCovered });
-    setModalOpen(isCovered || isAskingLaunch);
-  }, [splashDone, showSettings, showPicker, vaultWorkspaceTarget, showOnboarding, closeConfirmOpen, isAskingLaunch, setModalOpen]);
 
   // 調度面板的輪詢掛在這裡：面板開不開都要讀得到
   useDispatchPoller();
@@ -401,7 +398,11 @@ function App() {
         <Sidebar onOpenPicker={() => setShowPicker(true)} onOpenSettings={() => setShowSettings(true)}
                  onSetVaultWorkspace={setVaultWorkspaceTarget} />
         <Workspace />
-        <DragOverlay>{dragLabel ? <div className="drag-overlay-chip">{dragLabel}</div> : null}</DragOverlay>
+        <DragOverlay>
+          {dragged === null ? null : dragged.runId !== null ? (
+            <div className="drag-overlay-chip is-dispatcher"><DispatcherName runId={dragged.runId} name={dragged.title} layout="line" /></div>
+          ) : dragged.title && <div className="drag-overlay-chip">{dragged.title}</div>}
+        </DragOverlay>
       </DndContext>
       {showSettings && (
         <Settings
@@ -417,7 +418,7 @@ function App() {
       {closeConfirmOpen && (
         <CloseConfirm
           title={pendingTitle}
-          isDispatcher={pendingRunId !== null}
+          runId={pendingRunId}
           onConfirm={() => {
             const id = pendingCloseTabId;
             setPendingCloseTab(null);

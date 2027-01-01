@@ -114,6 +114,16 @@ def line_problem(value: object, max_len: int) -> str | None:
     return None
 
 
+def check_name(raw: str) -> tuple[str, str | None]:
+    """使用者替新的總調度取的名字：（有效的名字, 問題）。看起來是空白的算沒填；有問題時名字是空字串。
+
+    打字當下的檢查與開工都用這一個，兩邊說的才不會不同。"""
+    if _is_blank(raw):
+        return "", None
+    problem = line_problem(raw, limits.MANUAL_NAME_MAX)
+    return ("", problem) if problem else (raw, None)
+
+
 def display_text(value: object, max_len: int) -> str:
     """不合格的標題只供顯示用：拿掉禁用字元，超長截斷（含「…」不超過 max_len）。
 
@@ -138,6 +148,16 @@ def _brief_problem(brief: str) -> str | None:
     if suspects and any(char in suspects and _is_banned_at(brief, index) for index, char in enumerate(brief)):
         return "brief_has_control"
     return None
+
+
+def _unix_newlines(text: str) -> str:
+    return text.replace("\r\n", "\n")
+
+
+def check_brief(raw: str) -> tuple[str, str | None]:
+    """使用者寫的第一句話：（換行統一過的內容, 問題）。可以不寫，看起來是空白的也算沒寫。"""
+    brief = _unix_newlines(raw)
+    return ("", None) if _is_blank(brief) else (brief, _brief_problem(brief))
 
 
 def _usable_project(value: object) -> bool:
@@ -166,7 +186,7 @@ def parse_request(file_id: str, data: bytes, *, needs_project: bool, checks_body
     title = raw_title if title_problem is None else display_text(raw_title, limits.TITLE_MAX)
 
     raw_brief = body.get("brief")
-    brief = raw_brief.replace("\r\n", "\n") if isinstance(raw_brief, str) else ""
+    brief = _unix_newlines(raw_brief) if isinstance(raw_brief, str) else ""
 
     project = ""
     project_problem = None

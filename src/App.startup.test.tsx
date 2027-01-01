@@ -11,6 +11,7 @@ import appEn from "./locales/en/app.json";
 import dispatchEn from "./locales/en/dispatch.json";
 import type { DispatchState } from "./lib/dispatchApi";
 import { useDispatchStore } from "./store/useDispatchStore";
+import { NAMES, nameParts } from "./testing/dispatcherNames";
 import { registerTerminal, unregisterTerminal } from "./lib/terminalRegistry";
 import { applyTermFontAction, getTermFontSize } from "./lib/termFontSize";
 
@@ -716,7 +717,7 @@ describe("App：關閉確認框與總調度分頁", () => {
   const dispatcherTab = (over: Partial<Tab> = {}): Tab => ({
     ...liveTab("總調度"), dispatch: { role: "dispatcher", runId: "r1", ws: null, reattached: false }, ...over });
   const run = (alive: boolean) => ({
-    run_id: "r1", active: alive, dispatcher: { session_id: "s-1", alive }, workers: [], proposals: { status: "ok", items: [] } });
+    run_id: "r1", active: alive, dispatcher: { session_id: "s-1", alive, title: "" }, workers: [], proposals: { status: "ok", items: [] } });
   let body: Record<string, unknown>;                         // 讀狀態的回應，除了 boot_id
   let sent: string[];
 
@@ -894,14 +895,29 @@ describe("App：關閉確認框與總調度分頁", () => {
     pressClose();
     const desc = () => ui.container.querySelector("#close-confirm-desc")!;
     expect(ui.queryByText("關閉總調度？")).not.toBeNull();
+    const name = () => nameParts(ui.container.querySelector(".confirm-name")!);
+    expect(name()).toEqual(["總調度 r1", title]);
     expect(desc().textContent).toBe(
-      `關閉「${title}」會停止總調度正在做的事，並結束這一輪，不能再開新工作。已經開出去的工作分頁不受影響。確定要關閉嗎？`);
-    expect(desc().querySelector("b")).toBeNull();
+      "關閉後會停止總調度正在做的事，並結束這一輪，不能再開新工作。已經開出去的工作分頁不受影響。確定要關閉嗎？");
     await act(async () => { await i18n.changeLanguage("en"); });
     expect(ui.queryByText(dispatchEn.close_confirm.title)).not.toBeNull();
     expect(ui.queryByText(dispatchEn.close_confirm.cancel)).not.toBeNull();
     expect(ui.queryByText(dispatchEn.close_confirm.confirm)).not.toBeNull();
-    expect(desc().textContent).toBe(dispatchEn.close_confirm.desc.replace("<name/>", title));
+    expect(desc().textContent).toBe(dispatchEn.close_confirm.desc);
+    expect(name()).toEqual(["Dispatcher r1", title]);
     expect(ui.queryByText(appEn.close_confirm.title)).toBeNull();
+  });
+
+  it.each([...NAMES, ["沒有名字", ""] as const])("框裡的名字：代號一行、名字一行，全文（%s）", async (_what, title) => {
+    const ui = await start(dispatcherTab({ title }));
+    pressClose();
+    expect(nameParts(ui.container.querySelector(".confirm-name")!)).toEqual(title === "" ? ["總調度 r1"] : ["總調度 r1", title]);
+  });
+
+  it("一般分頁與工作分頁的框照舊：名稱在說明那句裡，沒有另外一行", async () => {
+    const ui = await start(liveTab("改登入頁"));
+    pressClose();
+    expect(ui.container.querySelector("#close-confirm-desc")!.textContent).toContain("改登入頁");
+    expect(ui.container.querySelector(".confirm-name")).toBeNull();
   });
 });

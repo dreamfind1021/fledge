@@ -37,7 +37,7 @@ const draftItem = (over: Partial<LaunchItem> = {}) =>
 const folder = (items: LaunchItem[]) => ({ status: "ok" as const, truncated: false, skipped: 0, items });
 const run = (items: LaunchItem[], over: Partial<RunView> = {}): RunView => ({
   run_id: "r1", active: true, ended_reason: null,
-  dispatcher: { session_id: "d-r1", alive: true, project_path: "/p/hub", account: "work" },
+  dispatcher: { session_id: "d-r1", alive: true, title: "", project_path: "/p/hub", account: "work" },
   proposals: folder(items), workers: [], ...over,
 });
 const state = (over: Partial<DispatchState> = {}): DispatchState => ({
@@ -61,7 +61,7 @@ let onDraft: () => Response | Promise<Response>;
 let onLaunch: (() => Response | Promise<Response>) | null;
 let onSettle: () => Response;
 let launched: LaunchRequestItem[][];
-let drafts: string[];
+let drafts: { method?: string; body: unknown }[];
 
 const wait = (ms = 0) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
 const show = async (next: DispatchState) => { current = next; await wait(2000); };
@@ -106,7 +106,7 @@ beforeEach(async () => {
   drafts = [];
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
     if (url.includes("/api/dispatch/state")) return onState ? onState() : reply(200, current);
-    if (url.includes("/manual-draft")) { drafts.push(url); return onDraft(); }
+    if (url.includes("/manual-draft")) { drafts.push({ method: init?.method, body: JSON.parse(String(init?.body)) }); return onDraft(); }
     if (url.endsWith("/api/dispatch/launch")) {
       const { items } = JSON.parse(String(init!.body)) as { items: LaunchRequestItem[] };
       launched.push(items);
@@ -1136,7 +1136,7 @@ describe("新的總調度", () => {
     await openDraft();
     expect(launched).toEqual([]);
     expect(text()).toContain("/Users/me/.claude-work");
-    expect(text()).toContain(en.card.no_brief);
+    expect(text()).toContain(en.card.no_brief_manual);
     answers = () => ({ role: "dispatcher", run_id: "new2", session_id: "d2", ws: null });
     await consent(start());
     expect(launched[0][0]).toMatchObject({ kind: "manual", run_id: "new2", id: "m1", fingerprint: "f-m1" });
@@ -1181,14 +1181,17 @@ describe("新的總調度", () => {
     expect(drafts).toHaveLength(1);
   });
 
-  it("還不知道開成了沒：不能再開一個；換語言、離開面板再回來，提醒都還在", async () => {
+  it("還不知道開成了沒：可以打開來看，不能再開一個；換語言、離開面板再回來，提醒都還在", async () => {
     onLaunch = () => Promise.reject(new TypeError("Failed to fetch"));
     const ui = await open(state({ runs: [] }));
     await openDraft();
     await consent(start());
     expect(text()).toContain(en.status.unknown);
-    expect(button(en.new.button)!.disabled).toBe(true);
-    await openDraft();
+    expect(button(en.new.button)!.disabled).toBe(false);
+    expect(start()).toBeNull();
+    await openDraft();                                     // 收起來
+    await openDraft();                                     // 再打開
+    expect(start()).toBeNull();
     expect(drafts).toHaveLength(1);
     cannotAsk([draftItem({ id: "m2", run_id: "new9" })]);
     await act(async () => { await i18n.changeLanguage("zh-TW"); });
@@ -1201,7 +1204,10 @@ describe("新的總調度", () => {
     render(<Panel />);
     await wait(2000);
     expect(text()).toContain(en.status.unknown);
-    expect(button(en.new.button)!.disabled).toBe(true);
+    await openDraft();
+    expect(start()).toBeNull();
+    expect(drafts).toHaveLength(1);
+    expect(ids()).toEqual([["m1"]]);
   });
 
   it("畫面收掉之後才知道失聯：說明留著，按了知道了才收掉", async () => {
@@ -1367,8 +1373,12 @@ describe("文案", () => {
 
   it("每個代碼中英都有自己的一句話，沒有多的", () => {
     for (const catalog of [en.code, zh.code] as Record<string, string>[]) {
-      expect(Object.keys(catalog).sort()).toEqual([...BLOCKED, ...RESULTS].sort());
-      expect(new Set(Object.values(catalog)).size).toBe(BLOCKED.length + RESULTS.length);
+      // `_manual`＝同一個代碼在「新的總調度」那張卡片上的說法
+      const own = Object.keys(catalog).filter((key) => !key.endsWith("_manual"));
+      const manual = Object.keys(catalog).filter((key) => key.endsWith("_manual"));
+      expect(own.sort()).toEqual([...BLOCKED, ...RESULTS].sort());
+      expect(manual.sort()).toEqual(["brief_has_control_manual", "brief_too_long_manual"]);
+      expect(new Set(Object.values(catalog)).size).toBe(own.length + manual.length);
     }
   });
 

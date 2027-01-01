@@ -51,6 +51,28 @@ def test_display_text(value, want):
     assert schema.display_text(value, 80) == want
 
 
+@pytest.mark.parametrize("raw, expected", [
+    ("", ("", None)), (" \u3000 ", ("", None)), (" " * 13, ("", None)),
+    ("整理週報資料與寄送提醒信", ("整理週報資料與寄送提醒信", None)), ("ticket-97+99", ("ticket-97+99", None)),
+    ("𠮷" * 12, ("𠮷" * 12, None)), (" 前後空白也算 ", (" 前後空白也算 ", None)), ("x" * 13, ("", "too_long")),
+    (" " + "x" * 12, ("", "too_long")), ("a\nb", ("", "multiline")),
+    ("a\u200bb", ("", "control")), ("看 @x", ("", "special")), ("`x`", ("", "special")), ("/clear", ("", "special")),
+], ids=["empty", "blank", "long-blank", "zh12", "ascii12", "astral12", "spaces-kept", "13", "spaces-count", "newline",
+        "hidden", "at", "tick", "command"])
+def test_check_name(raw, expected):
+    assert schema.check_name(raw) == expected
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ("", ("", None)), (" \n\t\r\n\u3000", ("", None)), ("a\r\nb\tc\n", ("a\nb\tc\n", None)),
+    ("字" * 8000, ("字" * 8000, None)), ("字" * 8001, ("字" * 8001, "brief_too_long")),
+    ("\r\n" * 4000 + "x" * 4000, ("\n" * 4000 + "x" * 4000, None)),       # 換行換過才算字數
+    ("a\u200bb", ("a\u200bb", "brief_has_control")), ("a\rb", ("a\rb", "brief_has_control")),
+], ids=["empty", "blank", "newlines", "8000", "8001", "crlf-counts-once", "hidden", "lone-cr"])
+def test_check_brief(raw, expected):
+    assert schema.check_brief(raw) == expected
+
+
 def test_valid_request():
     raw = json.dumps(GOOD, ensure_ascii=False).encode("utf-8")
     assert _parse(raw) == schema.Request("p1", "/work/demo", "票 03 可以合入嗎？", "第一行\n第二行", None)

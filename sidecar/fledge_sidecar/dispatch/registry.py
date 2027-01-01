@@ -37,7 +37,7 @@ from typing import Literal
 from fledge_sidecar.dispatch import limits
 from fledge_sidecar.dispatch.compose import LaunchSnapshot
 from fledge_sidecar.dispatch.files import FileStamp, new_id
-from fledge_sidecar.pty_bridge import Session
+from fledge_sidecar.pty_bridge import Moment, Session
 
 logger = logging.getLogger(__name__)
 
@@ -76,11 +76,20 @@ class Outcome:
 
 
 @dataclass(frozen=True)
+class LiveProcess:
+    """還活著的程序，給查它停在哪裡用。"""
+    pid: int
+    created_at: Moment
+    config_identity: tuple[int, int] | None      # 設定目錄的身分，建立程序之前取的；取不到就是 None
+
+
+@dataclass(frozen=True)
 class WorkerRecord:
     ws: str
     session_id: str
     title: str
     snapshot: LaunchSnapshot
+    process: LiveProcess
 
 
 @dataclass(frozen=True)
@@ -89,8 +98,10 @@ class RunRecord:
     active: bool
     ended_reason: EndedReason | None
     session_id: str                  # 總調度的
+    title: str                       # 總調度的名字；沒取就是空字串
     snapshot: LaunchSnapshot         # 總調度的
     alive: bool                      # 總調度的程序；角色撤銷後可能還是 True
+    process: LiveProcess | None      # 總調度的；結束了就是 None
     workers: tuple[WorkerRecord, ...]   # 程序還沒確認結束的
 
 
@@ -110,10 +121,15 @@ class _Member:
     session_id: str
     snapshot: LaunchSnapshot
     title: str
+    config_identity: tuple[int, int] | None = None
     session: Session | None = None   # 只占了位置、還沒建立，或結束後已經交給 bridge 收尾
 
     def alive(self) -> bool:
         return self.session is not None and self.session.alive()
+
+    def process(self) -> LiveProcess:
+        """只能問還活著的。"""
+        return LiveProcess(self.session.pid, self.session.created_at, self.config_identity)
 
 
 @dataclass
@@ -248,7 +264,8 @@ class DispatchRegistry:
     # ---- 開工 ----
 
     def launch(self, key: RequestKey, attempt_id: str, snap: LaunchSnapshot, title: str,
-               digest: str, stamp: FileStamp | None, spawn: Spawn) -> Outcome:
+               digest: str, stamp: FileStamp | None, spawn: Spawn,
+               config_identity: tuple[int, int] | None = None) -> Outcome:
         """開一筆。spawn 的錯誤（含中斷）會變成結果，不往外拋。
 
         只保證到這裡：前後的記帳自己出錯（例如記憶體不足）仍會往外拋，這時以 `settle` 的答案為準；
@@ -257,13 +274,15 @@ class DispatchRegistry:
         同時有好幾個理由不能開時，先說的依序是：sidecar 正在關閉、這個 attempt 已有結果、這一筆
         處理過、這一輪已結束、這一輪額滿、合計額滿。
 
+        `config_identity` 是設定目錄的身分，由呼叫端先取好：這裡握著鎖，不能碰檔案。
+
         spawn 執行時登記表的鎖還握著：它做多久，`settle`、`reject`、`view` 就等多久。
         """
         launching = _Launching(new_id(length=32))
         try:
             with self._lock:
                 outcome, error = self._launch_locked(
-                    key, attempt_id, snap, title, digest, stamp, spawn, launching)
+                    key, attempt_id, snap, title, digest, stamp, spawn, launching, config_identity)
         finally:
             # 關閉要等程序結束，還會回呼到結束一輪那邊：一定要在兩把鎖之外。建立途中才開始關閉
             # sidecar 的也要關：close_all 可能在它放進 bridge 之前就取完清單，沒有別人會關它
@@ -276,7 +295,8 @@ class DispatchRegistry:
 
     def _launch_locked(self, key: RequestKey, attempt_id: str, snap: LaunchSnapshot, title: str,
                        digest: str, stamp: FileStamp | None, spawn: Spawn,
-                       launching: _Launching) -> tuple[Outcome, BaseException | None]:
+                       launching: _Launching, config_identity: tuple[int, int] | None,
+                       ) -> tuple[Outcome, BaseException | None]:
         """回（結果, 要記下的錯誤）。檢查的順序就是優先序。"""
         session_id = launching.session_id
 
@@ -327,7 +347,7 @@ class DispatchRegistry:
             record = _Settled(result("failed", "start_lost"), digest, stamp, snap.run_id, session_id)
             created = replace(result("created", None), run_id=snap.run_id, ws=snap.ws,
                               session_id=session_id)
-            member = _Member(session_id, snap, title)
+            member = _Member(session_id, snap, title, config_identity)
             spawn(snap, session_id, gate)
         except BaseException as e:   # 中斷也要留下結果，否則 settle 會說「沒有執行過」
             error = e
@@ -543,9 +563,10 @@ class DispatchRegistry:
     def _describe(run_id: str, run: _Run, live: set[str]) -> RunRecord:
         return RunRecord(
             run_id=run_id, active=run.ended_reason is None, ended_reason=run.ended_reason,
-            session_id=run.dispatcher.session_id, snapshot=run.dispatcher.snapshot,
+            session_id=run.dispatcher.session_id, title=run.dispatcher.title, snapshot=run.dispatcher.snapshot,
             alive=run.dispatcher.session_id in live,
-            workers=tuple(WorkerRecord(w.snapshot.ws or "", w.session_id, w.title, w.snapshot)
+            process=run.dispatcher.process() if run.dispatcher.session_id in live else None,
+            workers=tuple(WorkerRecord(w.snapshot.ws or "", w.session_id, w.title, w.snapshot, w.process())
                           for w in run.workers if w.session_id in live))
 
     def has_live(self) -> bool:

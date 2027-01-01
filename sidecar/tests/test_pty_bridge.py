@@ -1675,7 +1675,7 @@ def test_grace_starts_when_session_is_registered(rig, monkeypatch):
     from fledge_sidecar import pty_bridge
 
     now, real_spawn = [time.monotonic()], pty_bridge._spawn_tracked
-    clock = types.SimpleNamespace(sleep=time.sleep, monotonic=lambda: now[0])
+    clock = types.SimpleNamespace(sleep=time.sleep, time=time.time, monotonic=lambda: now[0])
 
     def slow_spawn(*args):
         real_spawn(*args)
@@ -1907,9 +1907,12 @@ def test_untracked_session_behaviour_unchanged(monkeypatch):
         pytest.fail("一般 session 不得走 alive()")
 
     pty = _Pty()
+    before = time.monotonic()
     session = Session(session_id="s", pty=pty)  # type: ignore[arg-type]
-    # 建構時就不建立任何鎖或狀態：除了原本四個欄位，只多這三個
-    assert vars(session) == {"session_id": "s", "pty": pty, "project_path": "", "account": "",
+    assert before <= session.created_at.mono <= time.monotonic()
+    # 建構時就不建立任何鎖或狀態：除了原本四個欄位，只多建立時間與這三個
+    assert vars(session) == {"created_at": session.created_at,
+                             "session_id": "s", "pty": pty, "project_path": "", "account": "",
                              "tracked": False, "_control": None, "_io": None}
     session._io = _PlainIo("s", fd.fileno())
     session._io.start()

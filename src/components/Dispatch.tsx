@@ -9,6 +9,8 @@ import { useAppStore } from "../store/useAppStore";
 import { MAX_OPERABLE_AGE_MS, READ_FAILED_AFTER, useDispatchStore } from "../store/useDispatchStore";
 import { HeadNote, InboxCards, NewDispatcherButton, ProposalCards } from "./DispatchLaunch";
 import { DispatchWork } from "./DispatchWork";
+import { DispatcherName } from "./DispatcherName";
+import { KeptInput } from "./ManualInput";
 import "./Dispatch.css";
 
 /** 本地結束的那幾輪，回來的內容可能還說它在進行，一樣當已結束。 */
@@ -104,7 +106,7 @@ function Runs({ data }: { data: DispatchState }) {
               aria-pressed={run.run_id === shownId}
               onClick={() => setSelectedId(run.run_id)}
             >
-              <span>{t("run.name", { id: run.run_id.slice(0, 4) })}</span>
+              <DispatcherName runId={run.run_id} name={run.dispatcher.title} layout="stack" />
               <span className="dispatch-run-meta">{t("run.working", { n: run.workers.length, max })}</span>
               {isEnded(run, localEnded) && <span className="dispatch-run-meta">{t("run.ended")}</span>}
               {pending > 0 && <span className="dispatch-badge">{t("run.pending", { n: pending })}</span>}
@@ -185,6 +187,8 @@ export function Dispatch({ isActive }: { isActive: boolean }) {
               )}
             </>
           )}
+          {/* 開不了總調度的時候，寫過的第一句話放在這裡。只有這一個位置：原因換了，還是同一格 */}
+          {(data === null || !data.enabled || !hasDispatcher) && <KeptInput />}
         </div>
       </div>
     </div>

@@ -29,10 +29,28 @@ export interface RunView {
   run_id: string;
   active: boolean;
   ended_reason: null | "closed" | "exited";
-  dispatcher: { session_id: string; alive: boolean; project_path: string; account: string };
+  dispatcher: DispatcherView;
   proposals: { status: ReadStatus; truncated: boolean; skipped: number; items: LaunchItem[] };
   /** 程序還沒確認結束的。 */
   workers: WorkerView[];
+}
+
+/** 最近一次問到的「是不是停著等使用者」。只是提示：沒有說在等，不代表沒有停住。 */
+export interface AttentionView {
+  value: "waiting" | "not_listed" | "unknown" | "none";
+  /** 問的時候到組回應時過了多久；null＝還沒有任何一次有結果。 */
+  age_ms: number | null;
+}
+
+export interface DispatcherView {
+  session_id: string;
+  alive: boolean;
+  /** 使用者取的名字，或收件匣請求的標題；沒有就是空字串。 */
+  title: string;
+  project_path: string;
+  account: string;
+  /** 不列入必要欄位：少了就當成不知道，不能因此整個面板讀不到。 */
+  attention?: AttentionView;
 }
 
 export interface WorkerView {
@@ -41,6 +59,7 @@ export interface WorkerView {
   title: string;
   project_path: string;
   account: string;
+  attention?: AttentionView;
 }
 
 export interface LaunchItem {
@@ -86,6 +105,9 @@ export interface LaunchRequestItem {
   id: string;
   fingerprint: string;
   attempt_id: string;
+  /** 使用者自己寫的兩格。只有 `manual` 能帶，其他種類帶了會整批被拒絕。 */
+  name?: string;
+  brief?: string;
 }
 
 export class DispatchError extends Error {
@@ -191,6 +213,7 @@ function isUsableState(state: DispatchState | null): state is DispatchState {
       && typeof r.active === "boolean"
       && typeof r.dispatcher?.alive === "boolean"
       && isSessionId(r.dispatcher.session_id)
+      && isText(r.dispatcher.title)
       && Array.isArray(r.workers)
       && r.workers.every((w: WorkerView | null) => isSessionId(w?.session_id))
       && isUsableFolder(r.proposals));
@@ -208,10 +231,21 @@ export async function endDispatchRun(
   return request(port, "POST", `/api/dispatch/runs/${seg(runId)}/end`, { boot_id: bootId });
 }
 
-export async function fetchManualDraft(port: number, lang: DispatchLang): Promise<{ boot_id: string; item: LaunchItem }> {
-  const draft = await request<{ boot_id: string; item: LaunchItem } | null>(port, "GET", `/api/dispatch/manual-draft?lang=${lang}`);
+/** 新的總調度的卡片內容。`id`＝同一張換了第一句話；沒給就是新的一張。 */
+export async function fetchManualDraft(
+  port: number, lang: DispatchLang, brief: string, id?: string,
+): Promise<{ boot_id: string; item: LaunchItem }> {
+  const draft = await request<{ boot_id: string; item: LaunchItem } | null>(
+    port, "POST", "/api/dispatch/manual-draft", { lang, brief, ...(id === undefined ? {} : { id }) });
   if (!isText(draft?.boot_id) || !isUsableItem(draft?.item) || draft?.item.kind !== "manual") throw new DispatchError(null, 200);
   return draft;
+}
+
+/** 名字能不能用。規則只在 sidecar，開工時用的是同一份。 */
+export async function checkName(port: number, name: string): Promise<{ name: string; problem: string | null; max: number }> {
+  const answer = await request<{ name: string; problem: string | null; max: number } | null>(port, "POST", "/api/dispatch/name-check", { name });
+  if (!isText(answer?.name) || !isTextOrNull(answer?.problem) || !Number.isFinite(answer?.max)) throw new DispatchError(null, 200);
+  return answer!;
 }
 
 export async function postLaunch(
@@ -222,7 +256,7 @@ export async function postLaunch(
 
 /** 要帶是哪一張卡片的：編號被用在別張卡片上時，不能拿到那一張的結果。 */
 export async function settleAttempt(
-  port: number, bootId: string, { attempt_id, kind, run_id, id }: Omit<LaunchRequestItem, "fingerprint">,
+  port: number, bootId: string, { attempt_id, kind, run_id, id }: Omit<LaunchRequestItem, "fingerprint" | "name" | "brief">,
 ): Promise<{ boot_id: string; result: LaunchResult }> {
   return request(port, "POST", `/api/dispatch/attempts/${seg(attempt_id)}/settle`, { boot_id: bootId, kind, run_id, id });
 }
