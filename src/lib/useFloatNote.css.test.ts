@@ -37,6 +37,8 @@ function declarations(css: string): { selector: string; text: string }[] {
   return found;
 }
 
+/** 同一件事用兩種方法數：逐字走出來的宣告，和直接在文字裡找的。 */
+const counts = (css: string) => [declarations(css).filter((d) => FIXED.test(d.text)).length, stripComments(css).match(/(?<=[{;}]\s*)position\s*:\s*fixed\b/gi)?.length ?? 0];
 const fixedIn = (css: string) => declarations(css).filter((d) => FIXED.test(d.text)).flatMap((d) => d.selector.split(",").map((s) => s.trim()));
 const fixed = Object.entries(CSS).flatMap(([path, text]) => fixedIn(text).map((selector) => `${path} ${selector}`));
 
@@ -58,12 +60,14 @@ describe("固定在畫面上的東西都歸過類", () => {
     [".a { --position: fixed; position: relative; }", []],
   ])("掃得到：%s", (css, want) => {
     expect(fixedIn(css)).toEqual(want);
+    const [walked, written] = counts(css);
+    expect(walked).toBe(written);
   });
 
   it("樣式檔裡寫了幾次固定定位，就掃到幾條宣告", () => {
     for (const [path, text] of Object.entries(CSS)) {
-      const written = stripComments(text).match(/(?<=[{;]\s*)position\s*:\s*fixed\b/gi)?.length ?? 0;
-      expect([path, declarations(text).filter((d) => FIXED.test(d.text)).length]).toEqual([path, written]);
+      const [walked, written] = counts(text);
+      expect([path, walked]).toEqual([path, written]);
     }
   });
 

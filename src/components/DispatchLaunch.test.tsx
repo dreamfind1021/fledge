@@ -1472,7 +1472,9 @@ describe("收件匣的請求被拒絕：內容或提醒變了", () => {
     await click(box()!.querySelector<HTMLElement>(".launch-cancel"));
     await wait(60_000);
     expect([box(), sent()]).toEqual([null, ["沒有提醒"]]);
-    await consent(agree("甲"));
+    await click(agree("甲"));                              // 分兩下按：框沒開就送出去的話，這裡看得出來
+    expect([box() !== null, sent()]).toEqual([true, ["沒有提醒"]]);
+    await click(go());
     expect(sent()).toEqual(["沒有提醒", "有提醒"]);
   });
 
