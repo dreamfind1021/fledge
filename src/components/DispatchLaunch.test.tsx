@@ -1460,6 +1460,22 @@ describe("收件匣的請求被拒絕：內容或提醒變了", () => {
     expect(refusals()).toEqual([]);                        // 同一張重新送出就收掉
   });
 
+  it("重新確認時打開框不按、再取消：過了一分鐘都沒有再送；之後按確認才送", async () => {
+    await start();
+    await answer();
+    await show(showing([reminded]));
+    await settle();
+    await expand();
+    await click(agree("甲"));
+    await wait(60_000);
+    expect([box() !== null, sent()]).toEqual([true, ["沒有提醒"]]);
+    await click(box()!.querySelector<HTMLElement>(".launch-cancel"));
+    await wait(60_000);
+    expect([box(), sent()]).toEqual([null, ["沒有提醒"]]);
+    await consent(agree("甲"));
+    expect(sent()).toEqual(["沒有提醒", "有提醒"]);
+  });
+
   it("先讀到新卡片、結果還沒回來：不說沒有開工；收到拒絕才說", async () => {
     await start();
     await show(showing([reminded]));

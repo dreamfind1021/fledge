@@ -106,7 +106,7 @@ it("框一成立就能確認：自己打開的框不會擋掉自己，1 秒規�
 it("框開著很久、輪詢好幾次：不會自己關，仍可確認", async () => {
   await ask();
   await wait(20_000);
-  expect(box()).not.toBeNull();
+  expect([box() !== null, launched]).toEqual([true, []]);
   await click(".launch-go");
   expect(launched).toEqual([["甲"]]);
 });

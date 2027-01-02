@@ -17,7 +17,7 @@ const NOTED = ["/src/App.css .app-banner", "/src/App.css .app-banner-stack--bott
 /** 擋不到滑鼠的。 */
 const CLICK_THROUGH = ["/src/components/Onboarding.css .ob-glow", "/src/components/Onboarding.css .ob-glow-two", "/src/components/Splash.css .splash-glow"];
 
-const FIXED = /position\s*:\s*fixed\b/i;
+const FIXED = /^position\s*:\s*fixed\b/i;      // 屬性名稱要整個相同：`--position`、字串裡的字都不算
 
 /** 每一條宣告與它所在的選擇器，巢狀的把外層接在前面；`@media` 這類不算選擇器。逐字走，不用一條正規表示式配大括號：那樣外層有巢狀規則時，外層自己的宣告會不見。 */
 function declarations(css: string): { selector: string; text: string }[] {
@@ -54,13 +54,15 @@ describe("固定在畫面上的東西都歸過類", () => {
     [".a { color: red; .b { top: 0; position: fixed; } }", [".a .b"]],
     ["@media (min-width: 1px) { .a, .b { position:fixed !important; } }", [".a", ".b"]],
     ["/* .a { position: fixed; } */ .b { position: sticky; }", []],
+    ['.a::before { content: "position: fixed"; }', []],
+    [".a { --position: fixed; position: relative; }", []],
   ])("掃得到：%s", (css, want) => {
     expect(fixedIn(css)).toEqual(want);
   });
 
   it("樣式檔裡寫了幾次固定定位，就掃到幾條宣告", () => {
     for (const [path, text] of Object.entries(CSS)) {
-      const written = stripComments(text).match(new RegExp(FIXED, "gi"))?.length ?? 0;
+      const written = stripComments(text).match(/(?<=[{;]\s*)position\s*:\s*fixed\b/gi)?.length ?? 0;
       expect([path, declarations(text).filter((d) => FIXED.test(d.text)).length]).toEqual([path, written]);
     }
   });
