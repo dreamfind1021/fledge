@@ -973,3 +973,120 @@ def test_every_kind_of_waiting_has_its_own_places(rig):
     assert remembered <= seen
     outcomes = [r.result().json()["results"][0]["outcome"] for r in asked["launch"] if not _is_busy(r)]
     assert sorted(outcomes) == ["created", *["rejected"] * 4]
+
+
+# ---- 「可能已經處理過」的提醒（票 102）----
+
+def test_reminder_that_appears_after_reading_needs_another_look(rig):
+    """使用者看的時候沒有提醒，按下確認時已經該有了：不能開，要重新看過。內容從頭到尾都一樣。"""
+    assert rig.client.get("/api/dispatch/state", params={"lang": ZH}).json()["inbox"]["items"] == []
+    path = rig.write("x1")
+    seen = rig.card("inbox")
+    assert seen["maybe_processed"] is False
+
+    an_hour_ago = time.time() - 3600
+    os.utime(path, (an_hour_ago, an_hour_ago))
+    [result] = rig.launch(seen)
+    assert (result["outcome"], result["code"]) == ("rejected", "stale")
+    rig.assert_no_program()
+
+    again = rig.card("inbox")
+    assert again["maybe_processed"] is True
+    assert again["snapshot"]["brief"] == seen["snapshot"]["brief"]
+    [result] = rig.launch(again)
+    assert result["outcome"] == "created"
+
+
+def _touch(path: Path, seconds_from_now: float) -> None:
+    when = time.time() + seconds_from_now
+    os.utime(path, (when, when))
+
+
+def test_reminder_that_goes_away_needs_another_look(rig):
+    """反過來也一樣：看的時候有提醒，現在沒有了。"""
+    assert rig.inbox() == {}
+    path = rig.write("x1", mtime=time.time() - 3600)
+    seen = rig.card("inbox")
+    assert seen["maybe_processed"] is True
+
+    _touch(path, 0)
+    assert _answer(rig.launch(seen)[0]) == ("rejected", "stale")
+    rig.assert_no_program()
+    assert rig.card("inbox")["maybe_processed"] is False
+
+
+@pytest.mark.parametrize("before, after, reminded", [(0, 60, False), (-7200, -3600, True)], ids=["new", "old"])
+def test_file_time_alone_does_not_ask_for_another_look(rig, before, after, reminded):
+    """檔案的時間變了、提醒沒有變：指紋不變，照樣開得了。放進去的是「有沒有提醒」，不是時間。"""
+    assert rig.inbox() == {}
+    path = rig.write("x1")
+    _touch(path, before)
+    seen = rig.card("inbox")
+    _touch(path, after)
+    again = rig.card("inbox")
+    assert seen["maybe_processed"] is again["maybe_processed"] is reminded
+    assert seen["mtime"] != again["mtime"] and seen["fingerprint"] == again["fingerprint"]
+    assert rig.launch(seen)[0]["outcome"] == "created"
+
+
+def test_proposals_never_depend_on_the_file_time(rig):
+    run_id = rig.real_run()
+    path = rig.write("x1", run_id)
+    seen = rig.card("proposal", run_id=run_id)
+    _touch(path, -3600)
+    again = rig.card("proposal", run_id=run_id)
+    assert seen["maybe_processed"] is again["maybe_processed"] is False
+    assert rig.launch(seen)[0]["outcome"] == "created"
+
+
+@pytest.mark.parametrize("age", [0, -3600], ids=["new", "old"])
+def test_card_and_recheck_give_the_same_reminder(rig, age):
+    """建立卡片和按下確認用同一個判斷。"""
+    assert rig.inbox() == {}
+    _touch(rig.write("x1"), age)
+    card = rig.card("inbox")
+    loaded = view.load_launch("inbox", "", "x1", ZH)
+    assert loaded.fingerprint == card["fingerprint"]
+    assert loaded.maybe_processed is card["maybe_processed"] is (age < 0)
+
+
+def test_request_pushed_off_the_list_can_be_confirmed_once_it_is_listed_again(rig):
+    """時間變舊之後排到第 21 筆，清單上看不到它：一樣不能開；別的處理掉、又列出來了就能重新確認。"""
+    assert rig.inbox() == {}
+    others = [rig.write(f"o{i}", mtime=time.time() - 60) for i in range(limits.INBOX_MAX)]
+    path = rig.write("x1")
+    seen = rig.card("inbox")
+    _touch(path, -3600)
+    assert _answer(rig.launch(seen)[0]) == ("rejected", "stale")
+    rig.assert_no_program()
+    state = rig.state()["inbox"]
+    assert "x1" not in {i["id"] for i in state["items"]} and state["truncated"] is True
+
+    others[0].unlink()
+    again = rig.card("inbox")
+    assert again["maybe_processed"] is True
+    assert rig.launch(again)[0]["outcome"] == "created"
+
+
+def test_answers_after_it_was_started_and_the_reminder_changed(rig):
+    """開成之後提醒才變：同一次送出照原本的答案；另一次拿舊卡片送，說內容變了。都不會再開一個。"""
+    assert rig.inbox() == {}
+    path = rig.write("x1")
+    seen = rig.card("inbox")
+    [first] = rig.launch(seen, attempts=["first"])
+    assert first["outcome"] == "created"
+    rig.program(1)
+
+    assert _answer(rig.launch(seen)[0]) == ("rejected", "already_handled")      # 提醒還沒變
+    _touch(path, -3600)
+    assert rig.launch(seen, attempts=["first"]) == [first]
+    assert _answer(rig.launch(seen)[0]) == ("rejected", "stale")
+    assert rig.settle("first", seen) == first
+
+    [second] = rig.launch(seen, attempts=["second"])
+    assert _answer(second) == ("rejected", "stale")
+    assert rig.settle("second", seen) == second
+    now = view.load_launch("inbox", "", "x1", ZH)           # 開成過的不再列出來，直接問現在的指紋
+    assert _answer(rig.launch(seen | {"fingerprint": now.fingerprint})[0]) == ("rejected", "already_handled")
+    assert registry.view().outcomes[("inbox", "", "x1")].outcome == "created"
+    rig.program(1)

@@ -625,7 +625,7 @@ def test_card_uses_one_run_id_even_if_launched_midway(rig, monkeypatch, step):
     assert f"/runs/{card['run_id']}" in card["snapshot"]["preamble"]
     assert card["snapshot"]["session_name"] == f"dispatcher-{card['run_id']}"
     snap = next(run for run in registry.view().runs).snapshot        # 剛剛開好的那一筆就是同一份內容
-    assert card["fingerprint"] == fingerprint("inbox", card["run_id"], "i1", card["title"], snap)
+    assert card["fingerprint"] == fingerprint("inbox", card["run_id"], "i1", card["title"], snap, maybe_processed=True)
 
 
 @pytest.mark.parametrize("others", [2_000, 2_001])

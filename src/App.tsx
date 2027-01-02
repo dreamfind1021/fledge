@@ -11,6 +11,7 @@ import { useDispatchStore } from "./store/useDispatchStore";
 import { useDispatchLaunches } from "./lib/dispatchLaunch";
 import { useDispatchPoller } from "./lib/dispatchPoll";
 import { useCoverFlags } from "./lib/useCoverFlags";
+import { useFloatNote } from "./lib/useFloatNote";
 import { dispatcherRunId, isDispatcherGone, needsCloseConfirm } from "./lib/liveTab";
 import { displayTabTitle } from "./lib/tabTitle";
 import { DispatcherName } from "./components/DispatcherName";
@@ -108,6 +109,17 @@ function dropPathsToActiveTerminal(paths: string[]): void {
   const text = formatPathsForPaste(paths);
   if (!text) return;                                              // 格式化非空
   handle.paste(text);
+}
+
+/** 放在橫幅裡面：跟著它出現、消失各記一次。`place` 是底部那一塊用的，少一條也會露出底下。 */
+function FloatNote({ place }: { place: string }) {
+  useFloatNote(place);
+  return null;
+}
+
+function Toast({ text }: { text: string }) {
+  useFloatNote(text);
+  return <div className="app-toast">{text}</div>;
 }
 
 function App() {
@@ -350,6 +362,7 @@ function App() {
     <div className="app-root" inert={!splashDone || showOnboarding || isAskingLaunch}>
       {(backendStatus === "down" || backendStatus === "restarting") && (
         <div className="app-banner app-banner--error" role="alert">
+          <FloatNote place="error" />
           <span className="app-banner-icon"><AlertTriangle size={15} /></span>
           <span className="app-banner-msg">{t(restarting ? "banners.backend_restarting" : "banners.backend_down")}</span>
           <button
@@ -363,6 +376,7 @@ function App() {
       )}
       {!claudeFound && (
         <div className="app-banner app-banner--warning app-banner--warning-top" role="status">
+          <FloatNote place="claude" />
           <span className="app-banner-icon"><AlertTriangle size={15} /></span>
           <span className="app-banner-msg">{t("banners.claude_missing")}</span>
           <button onClick={() => { import("@tauri-apps/plugin-opener").then((m) => m.openUrl("https://docs.claude.com/en/docs/claude-code/setup")).catch(() => {}); }} className="app-banner-btn--warning">{t("banners.install_guide")}</button>
@@ -371,6 +385,7 @@ function App() {
       {/* 底部 banner 堆疊：兩條可能同時出現，交給容器排序而非各自 fixed 疊在一起 */}
       {(projectsError || permissionError) && (
         <div className="app-banner-stack--bottom">
+          <FloatNote place={`${projectsError !== null},${permissionError}`} />
           {projectsError && (
             <div className="app-banner app-banner--warning app-banner--warning-bottom" role="status">
               <span className="app-banner-icon"><AlertTriangle size={15} /></span>
@@ -428,9 +443,7 @@ function App() {
         />
       )}
       {toast && (
-        <div className="app-toast">
-          {toast}
-        </div>
+        <Toast text={toast} />
       )}
     </div>
     <LaunchConfirm />

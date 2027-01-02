@@ -329,7 +329,24 @@ export function ProposalCards({ run }: { run: RunView }) {
   );
 }
 
-/** 按過同意、之後從清單上消失的卡片：沒有卡片可以說結果，在這一區最上面說。開成的不說，通常有分頁和工作清單可看。 */
+/** 收件匣的請求，後端因為內容或提醒變了而沒有開。 */
+const isRefusedInbox = (key: string, result: LaunchResult) => key.startsWith("inbox:") && result.code === "stale";
+
+/** 哪一張沒有開工。卡片這時可能換了一版、移到收合的那一區，或掉出清單，所以不寫在卡片上；和別的請求開成沒有無關，所以寫出是哪一張。
+ *  標題可能重複，靠請求編號分辨。留到使用者說知道了，或同一張重新送出（那時結果就清掉了）。 */
+function RefusedInbox() {
+  const { t } = useTranslation("dispatch");
+  const results = useDispatchStore((s) => s.results);
+  return Object.entries(results).filter(([key, { result }]) => isRefusedInbox(key, result)).map(([key, { title }]) => (
+    <Dismissible key={key} className="dispatch-refused" resultKey={key} text={<>
+      <span><bdi>{title || t("card.untitled")}</bdi> <span className="dispatch-refused-id">{t("card.request_id")} {key.slice("inbox::".length)}</span></span>
+      <span>{t("status.changed")}</span>
+    </>} />
+  ));
+}
+
+/** 按過同意、之後從清單上消失的卡片：沒有卡片可以說結果，在這一區最上面說。開成的不說，通常有分頁和工作清單可看；
+ *  `RefusedInbox` 說過的也不說。 */
 function Vanished({ prefix, items }: { prefix: "inbox::" | `proposal:${string}:`; items: LaunchItem[] }) {
   const { t } = useTranslation("dispatch");
   const failureText = useFailureText();
@@ -346,7 +363,7 @@ function Vanished({ prefix, items }: { prefix: "inbox::" | `proposal:${string}:`
       {Object.entries(attempts).filter(isGone).map(([key, { title }]) => (
         <p key={key} className="dispatch-warn" role="status">{line("waiting", title)}</p>
       ))}
-      {Object.entries(results).filter(isGone).filter(([, { result }]) => result.outcome !== "created").map(([key, { title, result }]) => (
+      {Object.entries(results).filter(isGone).filter(([key, { result }]) => result.outcome !== "created" && !isRefusedInbox(key, result)).map(([key, { title, result }]) => (
         <Dismissible key={key} resultKey={key} text={line(result.outcome === "never_ran" ? "never_ran" : "failed", title, failureText(result))} />
       ))}
     </>
@@ -354,10 +371,10 @@ function Vanished({ prefix, items }: { prefix: "inbox::" | `proposal:${string}:`
 }
 
 /** 一句結果，留到使用者說知道了。 */
-function Dismissible({ resultKey, text }: { resultKey: string; text: ReactNode }) {
+function Dismissible({ resultKey, text, className = "" }: { resultKey: string; text: ReactNode; className?: string }) {
   const { t } = useTranslation("dispatch");
   return (
-    <div className="dispatch-renewed">
+    <div className={`dispatch-renewed ${className}`}>
       <p className="dispatch-warn" role="status">{text}</p>
       <button type="button" className="dispatch-btn" onClick={() => dismissResult(resultKey)}>{t("new.dismiss")}</button>
     </div>
@@ -398,6 +415,7 @@ export function InboxCards() {
   const earlier = items.filter((i) => i.maybe_processed);
   return (
     <>
+      <RefusedInbox />
       <Vanished prefix="inbox::" items={items} />
       {current.some(isOffered) && <TrustNote />}
       {current.map((item) => <InboxCard key={item.id} item={item} />)}

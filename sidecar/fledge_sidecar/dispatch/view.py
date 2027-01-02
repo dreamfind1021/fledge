@@ -47,6 +47,7 @@ class LoadedLaunch:
     fingerprint: str
     digest: str                      # 開不了的不算，是空字串
     stamp: FileStamp | None          # 與 digest 來自同一次讀檔；manual 沒有檔案
+    maybe_processed: bool            # 收件匣的提醒。卡片與開工前的重算都用這一個，不另外算
 
 
 # ---- 設定與專案 ----
@@ -234,8 +235,9 @@ class _Reading:
 
     def _loaded(self, key: RequestKey, title: str, blocked: str | None, snapshot: LaunchSnapshot | None,
                 digest: str, stamp: FileStamp | None) -> LoadedLaunch:
-        mark = fingerprint(key[0], self._run_id_of(key), key[2], title, snapshot)
-        return LoadedLaunch(key, title, blocked, snapshot, mark, digest, stamp)
+        reminded = key[0] == "inbox" and not registry.is_new_inbox(key[2], stamp[3] if stamp else None)
+        mark = fingerprint(key[0], self._run_id_of(key), key[2], title, snapshot, maybe_processed=reminded)
+        return LoadedLaunch(key, title, blocked, snapshot, mark, digest, stamp, reminded)
 
     def judge(self, key: RequestKey, request: Request, stamp: FileStamp | None) -> LoadedLaunch:
         blocked, snapshot = self._blocked(key, request), None
@@ -304,7 +306,7 @@ class _Reading:
             "mtime": mtime_ns / 1e9 if mtime_ns else None,
             "state": "created" if outcome is not None and outcome.outcome == "created" else "pending",
             "blocked": loaded.blocked,
-            "maybe_processed": kind == "inbox" and not registry.is_new_inbox(request_id, mtime_ns),
+            "maybe_processed": loaded.maybe_processed,
             "fingerprint": loaded.fingerprint,
             "snapshot": None if loaded.snapshot is None else {
                 name: getattr(loaded.snapshot, name) for name in _SNAPSHOT_SHOWN},

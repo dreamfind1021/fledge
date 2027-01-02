@@ -44,8 +44,9 @@ describe("開工只有一條路", () => {
   });
 
   it("confirmAsk 只有確認鈕呼叫，帶著這一次與按的位置", () => {
-    expect(found(/\bconfirmAsk\(/g)).toEqual({ [LAUNCH]: 1, [BOX]: 1 });
-    expect(RAW[BOX]).toContain("confirmAsk(ask, pressOf(e))");
+    // 看名字出現幾次，不只看呼叫：當成參數傳出去、存進別的變數、`.bind()` 也會多一次
+    expect(found(/\bconfirmAsk\b/g)).toEqual({ [LAUNCH]: 1, [BOX]: 2 });       // 定義一次；匯入一次、呼叫一次
+    expect(code(RAW[BOX])).toContain("onClick={(e) => confirmAsk(ask, pressOf(e))}");
   });
 
   it("askLaunch 只從一個地方呼叫，四種「同意」都走它", () => {

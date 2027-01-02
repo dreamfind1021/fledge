@@ -819,7 +819,7 @@ describe("按鈕的位置變了", () => {
     const events: (() => Promise<unknown>)[] = [
       () => show(showing([two[1], two[0]])),                                                  // 內容變動
       () => click(document.body),                                                             // 面板外按一下
-      () => act(async () => { useAppStore.setState((s) => ({ menuChanges: s.menuChanges + 1 })); }),      // 選單開或關
+      () => act(async () => { useAppStore.setState((s) => ({ floatChanges: s.floatChanges + 1 })); }),      // 選單開或關
       () => act(async () => { fireEvent.scroll(scroller()); fireEvent(window, new Event("resize")); }),
     ];
     for (const event of events) {
@@ -1411,4 +1411,269 @@ describe("文案", () => {
       expect(en[key].unreadable).toContain("permissions");
     }
   });
+});
+
+// 票 102：後端因為提醒變了而拒絕。卡片這時移到別的地方，不說的話看起來像開成了
+describe("收件匣的請求被拒絕：內容或提醒變了", () => {
+  const plain = inboxItem({ id: "i1", title: "甲", fingerprint: "沒有提醒" });
+  const reminded = { ...plain, maybe_processed: true, fingerprint: "有提醒" };
+  const showing = (inbox: LaunchItem[], over: object = {}, proposals: LaunchItem[] = []) => state({ inbox: { ...folder(inbox), ...over }, runs: [run(proposals)] });
+  const head = () => document.querySelector(".dispatch-head-note")?.textContent ?? null;
+  const inbox = () => screen.getByRole("region", { name: en.inbox.title });
+  /** 收件匣最上面那幾則，各兩行：哪一張（標題與請求編號）、沒有開工。 */
+  const refusals = () => [...inbox().querySelectorAll(".dispatch-refused p")].map((el) => [...el.children].map((line) => line.textContent));
+  const said = (title: string, id: string) => [`${title} ${en.card.request_id} ${id}`, en.status.changed];
+  const SAID = said("甲", "i1");
+  const earlier = (n = 1) => button(fill(en.earlier.title, { n }));
+  const sent = () => launched.map(([i]) => i.fingerprint);
+  let answer!: (over?: Partial<LaunchResult>) => Promise<unknown>;
+  beforeEach(() => {
+    onLaunch = () => new Promise((resolve) => {
+      const [[first]] = launched;
+      answer = (over = failed("stale")) => act(async () => { resolve(reply(200, { boot_id: "b1", results: [result(first.attempt_id, over)] })); });
+    });
+  });
+  const start = async (first = plain) => { await open(showing([first])); await consent(agree("甲")); onLaunch = null; };
+
+  it("送出前就讀到提醒變了：確認框作廢、沒有送出，標題列說（現有行為）", async () => {
+    await open(showing([plain]));
+    await click(agree("甲"));
+    await show(showing([reminded]));
+    expect([box(), head(), refusals(), launched]).toEqual([null, en.status.changed, [], []]);
+    expect(earlier()).not.toBeNull();
+  });
+
+  it("先收到拒絕，再讀到有提醒的新卡片：那一行一直在；重新確認看得到兩句提醒，送的是新的那一版", async () => {
+    await start();
+    await answer();
+    expect(refusals()).toEqual([SAID]);
+    expect(card("甲").textContent).toContain(en.code.stale);
+    await show(showing([reminded]));
+    expect([refusals(), head()]).toEqual([[SAID], null]);
+    await settle();
+    await expand();
+    await click(agree("甲"));
+    expect(box()!.textContent).toContain(en.earlier.ask);
+    expect(box()!.textContent).toContain(en.confirm.renewed);
+    await click(go());
+    expect(sent()).toEqual(["沒有提醒", "有提醒"]);
+    expect(refusals()).toEqual([]);                        // 同一張重新送出就收掉
+  });
+
+  it("重新確認時打開框不按、再取消：過了一分鐘都沒有再送；之後按確認才送", async () => {
+    await start();
+    await answer();
+    await show(showing([reminded]));
+    await settle();
+    await expand();
+    await click(agree("甲"));
+    await wait(60_000);
+    expect([box() !== null, sent()]).toEqual([true, ["沒有提醒"]]);
+    await click(box()!.querySelector<HTMLElement>(".launch-cancel"));
+    await wait(60_000);
+    expect([box(), sent()]).toEqual([null, ["沒有提醒"]]);
+    await click(agree("甲"));                              // 分兩下按：框沒開就送出去的話，這裡看得出來
+    expect([box() !== null, sent()]).toEqual([true, ["沒有提醒"]]);
+    await click(go());
+    expect(sent()).toEqual(["沒有提醒", "有提醒"]);
+  });
+
+  it("先讀到新卡片、結果還沒回來：不說沒有開工；收到拒絕才說", async () => {
+    await start();
+    await show(showing([reminded]));
+    expect([refusals(), head(), earlier() !== null]).toEqual([[], null, true]);
+    await settle();
+    await expand();
+    expect(card("甲").textContent).toContain(en.status.sending);
+    await answer();
+    expect([refusals(), head()]).toEqual([[SAID], null]);
+  });
+
+  it.each(["先收到拒絕", "先讀到新的"])("從有提醒變成沒有，%s：回到一般的收件匣，先按「看過了」才能同意；確認框沒有提醒", async (order) => {
+    await open(showing([reminded]));
+    await expand();
+    await consent(agree("甲"));
+    onLaunch = null;
+    if (order === "先收到拒絕") await answer();
+    await show(showing([plain]));
+    if (order === "先讀到新的") await answer();
+    expect([refusals(), head(), earlier()]).toEqual([[SAID], null, null]);
+    expect(card("甲").textContent).toContain(en.card.renewed);
+    await settle();
+    expect(agree("甲")!.disabled).toBe(true);
+    await click(button(en.card.seen, card("甲")));
+    await click(agree("甲"));
+    expect(box()!.textContent).not.toContain(en.earlier.ask);
+    await click(go());
+    expect(sent()).toEqual(["有提醒", "沒有提醒"]);
+  });
+
+  it.each(["先掉出清單", "先收到拒絕"])("掉出最多列 20 筆的清單，%s：說沒有開工，不說兩次；重新列出之後還在，按「知道了」才收掉", async (order) => {
+    await start();
+    if (order === "先收到拒絕") await answer();
+    await show(showing([], { truncated: true }));
+    if (order === "先掉出清單") {
+      expect(text()).toContain(fill(en.vanished.waiting, { name: "甲" }));
+      await answer();
+    }
+    expect([refusals(), head()]).toEqual([[SAID], null]);
+    expect(text()).toContain(en.truncated);
+    expect(text()).not.toContain(en.code.stale);
+    await show(showing([reminded]));
+    expect([refusals(), earlier() !== null]).toEqual([[SAID], true]);
+    await click(button(en.new.dismiss));
+    expect(refusals()).toEqual([]);
+    await show(showing([reminded]));
+    expect(refusals()).toEqual([]);
+  });
+
+  it("標題當成純文字：裡面的標記與翻譯寫法都照原樣", async () => {
+    const title = "<b>x</b> {{reason}} $t(a)";
+    await open(showing([{ ...plain, title }]));
+    await consent(agree(title));
+    await answer();
+    expect(refusals()).toEqual([said(title, "i1")]);
+    expect(inbox().querySelector(".dispatch-refused bdi")!.children).toHaveLength(0);
+  });
+
+  it("送出前就讀到提醒沒有了：確認框作廢，卡片回到一般的收件匣（現有行為）", async () => {
+    await open(showing([reminded]));
+    await expand();
+    await click(agree("甲"));
+    await show(showing([plain]));
+    expect([box(), head(), refusals(), launched, earlier()]).toEqual([null, en.status.changed, [], [], null]);
+    expect(button(en.card.seen, card("甲"))).not.toBeNull();
+  });
+
+  it("收到拒絕、舊卡片還在：可以馬上再送，送的還是舊的那一版；說明先收掉，再被拒絕又出現", async () => {
+    await start();
+    await answer();
+    answers = () => failed("stale");
+    await click(agree("甲"));
+    onLaunch = () => new Promise((resolve) => { const [, [again]] = launched; answer = () => act(async () => { resolve(reply(200, { boot_id: "b1", results: [result(again.attempt_id, failed("stale"))] })); }); });
+    await click(go());
+    expect([sent(), refusals()]).toEqual([["沒有提醒", "沒有提醒"], []]);
+    await answer();
+    expect(refusals()).toEqual([SAID]);
+  });
+
+  it("送出後斷線、正在重問：寫還不知道有沒有開成，不說沒有開工；問到了才說", async () => {
+    let isStale = false;
+    onLaunch = () => Promise.reject(new TypeError("斷了"));
+    onSettle = () => (isStale ? reply(200, { boot_id: "b1", result: result(launched[0][0].attempt_id, failed("stale")) }) : reply(503, { boot_id: "b1", error: "busy" }));
+    await open(showing([plain]));
+    await consent(agree("甲"));
+    await show(showing([reminded]));
+    await settle();
+    await expand();
+    expect(card("甲").textContent).toContain(en.status.unknown);
+    expect([refusals(), head()]).toEqual([[], null]);
+    isStale = true;
+    await wait(2000);
+    expect(refusals()).toEqual([SAID]);
+  });
+
+  it("收件匣那一區暫時不在：跟著看不到，回來之後還在", async () => {
+    await start();
+    await answer();
+    const config = useAppStore.getState().config!;
+    await act(async () => { useAppStore.setState({ config: { ...config, dispatcher_project: "" } }); });
+    await show(showing([], { status: "absent" }));
+    expect(screen.queryByRole("region", { name: en.inbox.title })).toBeNull();
+    await act(async () => { useAppStore.setState({ config }); });
+    await show(showing([reminded]));
+    expect(refusals()).toEqual([SAID]);
+  });
+
+  describe("同名的請求：靠請求編號分得出來", () => {
+    const first = inboxItem({ id: "x1", title: "週報", fingerprint: "一" });
+    const second = inboxItem({ id: "x2", title: "週報", fingerprint: "二" });
+    const nth = (i: number) => button(en.card.agree, screen.getAllByRole("article", { name: "週報" })[i]);
+
+    it("一張被拒絕、另一張開成：說的是被拒絕的那一張", async () => {
+      answers = (id) => (id === "x1" ? failed("stale") : { role: "dispatcher", run_id: "new2" });
+      onLaunch = null;
+      await open(showing([first, second]));
+      await consent(nth(0));
+      await settle();
+      await consent(nth(1));
+      expect(ids()).toEqual([["x1"], ["x2"]]);
+      expect(refusals()).toEqual([said("週報", "x1")]);
+    });
+
+    it("兩張都被拒絕：按掉一張，留下的是另一張", async () => {
+      answers = () => failed("stale");
+      onLaunch = null;
+      await open(showing([first, second]));
+      for (const i of [0, 1]) { await consent(nth(i)); await settle(); }
+      expect(refusals()).toEqual([said("週報", "x1"), said("週報", "x2")]);
+      await click(within(document.querySelector<HTMLElement>(".dispatch-refused")!).getByRole("button", { name: en.new.dismiss }));
+      expect(refusals()).toEqual([said("週報", "x2")]);
+    });
+
+    it("被拒絕的同時換了標題：寫的是送出時的標題，編號和現在的卡片對得上", async () => {
+      await start();
+      await answer();
+      await show(showing([{ ...reminded, title: "新的標題" }]));
+      await expand();
+      expect(refusals()).toEqual([SAID]);
+      expect([...card("新的標題").querySelectorAll("dd")].map((d) => d.textContent)).toContain("i1");
+    });
+  });
+
+  it("別的原因、別種請求不出現這一行", async () => {
+    await start();
+    await answer(failed("run_quota"));
+    expect(refusals()).toEqual([]);
+    cleanup();
+    launched = [];
+    answers = () => failed("stale");
+    await open(showing([], {}, [item({ id: "p1", title: "提案" })]));
+    await consent(agree("提案"));
+    expect([launched.length, refusals()]).toEqual([1, []]);
+  });
+
+  it("這一行出現、按掉，都會推動下面的按鈕：照現有的位置規則停 1 秒", async () => {
+    fakeLayout();
+    await open(showing([plain, inboxItem({ id: "i2", title: "乙", fingerprint: "乙" })], {}, [item({ id: "p1", title: "提案" })]));
+    await consent(agree("甲"));
+    await wait(2000);
+    const paused = () => [useDispatchStore.getState().isMoving, pick("提案").disabled];
+    expect(paused()).toEqual([false, false]);
+    for (const step of [() => answer(), () => click(button(en.new.dismiss))]) {
+      await step();
+      expect(paused()).toEqual([true, true]);
+      await settle();
+      expect(paused()).toEqual([false, false]);
+    }
+  });
+
+  // 甲的拒絕晚到，使用者已經在看乙
+  const KINDS = ["收件匣", "提案", "手動"] as const;
+  it.each((["乙開框後", "乙送出後"] as const).flatMap((when) => KINDS.flatMap((kind) => (["回應", "重問"] as const).map((via) => [when, kind, via] as const))))(
+    "甲的拒絕在%s才到，乙是%s，甲透過%s收到：甲的失敗有地方看，乙開成了不會被看成沒開工", async (when, kind, via) => {
+      const second = kind === "收件匣" ? inboxItem({ id: "i2", title: "乙", fingerprint: "乙" }) : item({ id: "p2", title: "乙", fingerprint: "乙" });
+      const list = (first: LaunchItem) => showing(kind === "收件匣" ? [first, second] : [first], {}, kind === "提案" ? [second] : []);
+      await open(list(plain));
+      let isStale = false;
+      if (via === "重問") {
+        onLaunch = () => Promise.reject(new TypeError("斷了"));
+        onSettle = () => (isStale ? reply(200, { boot_id: "b1", result: result(launched[0][0].attempt_id, failed("stale")) }) : reply(503, { boot_id: "b1", error: "busy" }));
+      }
+      await consent(agree("甲"));
+      onLaunch = null;
+      const refuse = async () => { if (via === "回應") await answer(); else { isStale = true; await wait(2000); } };
+      if (kind === "手動") { await click(button(en.new.button)); await settle(); }
+      await click(kind === "手動" ? button(en.new.confirm) : agree("乙"));
+      expect(box()).not.toBeNull();
+      if (when === "乙開框後") { await refuse(); expect([box() !== null, refusals()]).toEqual([true, [SAID]]); }
+      await click(go());
+      expect(launched).toHaveLength(2);
+      if (when === "乙送出後") await refuse();
+      expect(Object.values(useDispatchStore.getState().results).map((r) => r.result.outcome).sort()).toEqual(["created", "rejected"]);
+      expect([refusals(), head()]).toEqual([[SAID], null]);
+      await show(list(reminded));
+      expect(refusals()).toEqual([SAID]);
+      expect(head()).not.toBe(en.status.changed);
+    });
 });
