@@ -1,10 +1,13 @@
 // @vitest-environment jsdom
 // 開工確認框掛在真的 App 上：1 秒規則、別的框、快捷鍵、`inert` 與焦點一起看。
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { useLayoutEffect, useRef } from "react";
 import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import i18n from "./i18n";
 import type { DispatchState } from "./lib/dispatchApi";
 import type { Project } from "./lib/sidecar";
+import { useFloatNote } from "./lib/useFloatNote";
+import { useSteadyButtons } from "./lib/useSteadyButtons";
 import en from "./locales/en/dispatch.json";
 import { useAppStore } from "./store/useAppStore";
 import { useDispatchStore } from "./store/useDispatchStore";
@@ -343,11 +346,35 @@ describe("浮在面板上的東西自己出現、消失：會改寫紀錄的操�
       return remove.call(this, child) as T;
     });
     const offs = [
-      useAppStore.subscribe(() => order.push("通知")),
+      useAppStore.subscribe((s, before) => { if (s.floatChanges !== before.floatChanges) order.push("通知"); }),
       useDispatchStore.subscribe((s, before) => { if (s.isMoving && !before.isMoving) order.push("停用"); }),
     ];
     await wait(10);
     offs.forEach((off) => off());
     expect(order).toEqual(["通知", "移除", "停用", "看：停著"]);
+  });
+
+  // 上面那條等整段同步工作結束才看，那時晚一個階段才停的也已經停了。這裡在同一次更新的 layout effect 裡看
+  it("在畫出來之前就已經停用：排在面板後面的 layout effect 看得到", async () => {
+    cleanup();
+    const seen: boolean[] = [];
+    function Panel() {
+      const page = useRef<HTMLDivElement>(null);
+      useSteadyButtons(page, true);
+      const changes = useAppStore((s) => s.floatChanges);
+      useLayoutEffect(() => { seen.push(isPaused()); }, [changes]);
+      return <div ref={page}><button data-guard="pick:x" /></div>;
+    }
+    function Float() {
+      useFloatNote("x");
+      return null;
+    }
+    const page = (isShown: boolean) => <><Panel />{isShown && <Float />}</>;
+    const { rerender } = render(page(true));
+    await wait(1100);
+    expect(isPaused()).toBe(false);
+    seen.length = 0;
+    rerender(page(false));
+    expect(seen).toEqual([true]);
   });
 });

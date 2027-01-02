@@ -17,10 +17,28 @@ const NOTED = ["/src/App.css .app-banner", "/src/App.css .app-banner-stack--bott
 /** 擋不到滑鼠的。 */
 const CLICK_THROUGH = ["/src/components/Onboarding.css .ob-glow", "/src/components/Onboarding.css .ob-glow-two", "/src/components/Splash.css .splash-glow"];
 
-const has = (body: string, prop: string, value: string) => new RegExp(`(?:^|;)\\s*${prop}\\s*:\\s*${value}\\b`, "i").test(body);
-const rules = Object.entries(CSS).flatMap(([path, text]) => [...stripComments(text).matchAll(/([^{}]+)\{([^{}]*)\}/g)]
-  .flatMap(([, selectors, body]) => selectors.split(",").map((s) => ({ name: `${path} ${s.trim().replace(/\s+/g, " ")}`, body }))));
-const fixed = rules.filter((r) => has(r.body, "position", "fixed"));
+const FIXED = /position\s*:\s*fixed\b/i;
+
+/** 每一條宣告與它所在的選擇器，巢狀的把外層接在前面；`@media` 這類不算選擇器。逐字走，不用一條正規表示式配大括號：那樣外層有巢狀規則時，外層自己的宣告會不見。 */
+function declarations(css: string): { selector: string; text: string }[] {
+  const found: { selector: string; text: string }[] = [];
+  const open: string[] = [];
+  let text = "";
+  const end = () => {
+    if (text.trim() !== "") found.push({ selector: open.filter((s) => !s.startsWith("@")).join(" "), text: text.trim() });
+    text = "";
+  };
+  for (const c of stripComments(css)) {
+    if (c === "{") { open.push(text.trim().replace(/\s+/g, " ")); text = ""; }
+    else if (c === "}") { end(); open.pop(); }
+    else if (c === ";") end();
+    else text += c;
+  }
+  return found;
+}
+
+const fixedIn = (css: string) => declarations(css).filter((d) => FIXED.test(d.text)).flatMap((d) => d.selector.split(",").map((s) => s.trim()));
+const fixed = Object.entries(CSS).flatMap(([path, text]) => fixedIn(text).map((selector) => `${path} ${selector}`));
 
 describe("固定在畫面上的東西都歸過類", () => {
   it("每個樣式檔都讀得到內容（讀到空的，下面幾條會空轉）", () => {
@@ -29,12 +47,31 @@ describe("固定在畫面上的東西都歸過類", () => {
     expect(Object.values(CODE).filter((text) => text.includes("useFloatNote(")).length).toBeGreaterThan(1);
   });
 
+  it.each([
+    [".a { position: fixed; }", [".a"]],
+    [".a { position: fixed; & > button { color: red; } }", [".a"]],
+    [".a { & > button { color: red; } position: fixed }", [".a"]],
+    [".a { color: red; .b { top: 0; position: fixed; } }", [".a .b"]],
+    ["@media (min-width: 1px) { .a, .b { position:fixed !important; } }", [".a", ".b"]],
+    ["/* .a { position: fixed; } */ .b { position: sticky; }", []],
+  ])("掃得到：%s", (css, want) => {
+    expect(fixedIn(css)).toEqual(want);
+  });
+
+  it("樣式檔裡寫了幾次固定定位，就掃到幾條宣告", () => {
+    for (const [path, text] of Object.entries(CSS)) {
+      const written = stripComments(text).match(new RegExp(FIXED, "gi"))?.length ?? 0;
+      expect([path, declarations(text).filter((d) => FIXED.test(d.text)).length]).toEqual([path, written]);
+    }
+  });
+
   it("清單和樣式檔裡的一條不多、一條不少", () => {
-    expect([...new Set(fixed.map((r) => r.name))].sort()).toEqual([...COVERS, ...NOTED, ...CLICK_THROUGH].sort());
+    expect([...new Set(fixed)].sort()).toEqual([...COVERS, ...NOTED, ...CLICK_THROUGH].sort());
   });
 
   it("說是擋不到滑鼠的，真的擋不到", () => {
-    expect(fixed.filter((r) => CLICK_THROUGH.includes(r.name) && !has(r.body, "pointer-events", "none"))).toEqual([]);
+    const through = Object.entries(CSS).flatMap(([path, text]) => declarations(text).filter((d) => /^pointer-events\s*:\s*none\b/i.test(d.text)).flatMap((d) => d.selector.split(",").map((s) => `${path} ${s.trim()}`)));
+    expect(CLICK_THROUGH.filter((name) => !through.includes(name))).toEqual([]);
   });
 
   it("元件裡不直接寫固定定位：寫在那裡上面掃不到", () => {
