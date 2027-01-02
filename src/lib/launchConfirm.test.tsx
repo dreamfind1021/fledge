@@ -137,36 +137,41 @@ describe("兩步", () => {
     expect(isOpen()).toBe(true);
   });
 
-  /** 過一分鐘，照樣每 2 秒讀到一份內容相同的新物件（沒有新內容的話，框 6 秒就會自己關掉）。
+  /** 每 2 秒讀到的內容都相同，差別在是不是同一個物件。兩種都要各等一分鐘：只給新物件，看不出「資料還沒換過就自己送出」；
+   *  只給同一個，看不出「讀到新的才自己送出」。 */
+  const READS: Record<string, (same: DispatchState) => DispatchState> = { 每次都是新物件: (same) => structuredClone(same), 一直是同一個物件: (same) => same };
+  const EACH_WAIT = EACH_PATH.flatMap((name) => Object.keys(READS).map((read) => [name, read] as const));
+
+  /** 過一分鐘，照樣每 2 秒讀到一份內容（沒有新內容的話，框 6 秒就會自己關掉）。
    *  一定要等：同步推進時間的話，排在 Promise 後面的動作要到測試按完確認才會跑。 */
-  const passOneMinute = async (isAlways: () => boolean) => {
+  const passOneMinute = async (read: string, isAlways: () => boolean) => {
     const same = store().data!;
     for (let n = 0; n < 30; n++) {
-      arrive(structuredClone(same));
+      arrive(READS[read](same));
       await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
       expect([n, isAlways(), sent()]).toEqual([n, true, []]);
     }
   };
 
   // 開工只能由「確認開工」那一下送出，不能是「同意」時排定、過一會兒自己送出
-  it.each(EACH_PATH)("%s：打開之後一直不按確認，過了一分鐘都沒有送；之後按了才送", async (name) => {
+  it.each(EACH_WAIT)("%s：打開之後一直不按確認，過了一分鐘都沒有送；之後按了才送（%s）", async (name, read) => {
     const { show, button, ids } = PATHS[name];
     await show();
     await settle();
     press(button(), at(AGREE_Y));
-    await passOneMinute(isOpen);
+    await passOneMinute(read, isOpen);
     confirm();
     expect(sent()).toEqual([ids]);
   });
 
-  it.each(EACH_PATH)("%s：打開之後取消，過了一分鐘都沒有送", async (name) => {
+  it.each(EACH_WAIT)("%s：打開之後取消，過了一分鐘都沒有送（%s）", async (name, read) => {
     const { show, button } = PATHS[name];
     await show();
     await settle();
     press(button(), at(AGREE_Y));
     expect(isOpen()).toBe(true);
     press($(".launch-cancel"), at(GO_Y));
-    await passOneMinute(() => $(".launch-overlay") === null);
+    await passOneMinute(read, () => $(".launch-overlay") === null);
   });
 
   it("還在準備的框不能確認", () => {
